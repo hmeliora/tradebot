@@ -272,7 +272,10 @@ const state = {
   tvCandleSeries: null,
   tvEquitySeries: null,
   ws: null,
-  apiToken: localStorage.getItem("tpm_api_token") || "",
+  apiToken: (() => {
+    const saved = localStorage.getItem("tpm_api_token") || "";
+    return saved === "change-me-local-dev-token" ? "" : saved;
+  })(),
 };
 
 function hasAdwinAlert(lrn) {

@@ -2030,19 +2030,19 @@ def create_app(
 
         expected = platform.config.env.dashboard_api_token
         # 1. Explicit X-API-Token header (required for remote clients, scripts, and CLI)
-        if x_api_token:
-            if hmac.compare_digest(x_api_token, expected):
+        if x_api_token and hmac.compare_digest(x_api_token, expected):
+            auth_failures.pop(client_ip, None)
+            auth_lockouts.pop(client_ip, None)
+            return
+
+        # 2. Zero-friction signed HttpOnly+SameSite=Strict session cookie for direct local browser (127.0.0.1 only)
+        # Also gracefully recovers if an older browser tab still had stale default token in localStorage.
+        sess_cookie = (request.cookies.get("tpm_local_session") or "").strip()
+        if sess_cookie and _is_direct_loopback(request):
+            if hmac.compare_digest(sess_cookie, _expected_loopback_session_sig()):
                 auth_failures.pop(client_ip, None)
                 auth_lockouts.pop(client_ip, None)
                 return
-        else:
-            # 2. Zero-friction signed HttpOnly+SameSite=Strict session cookie for direct local browser (127.0.0.1 only)
-            sess_cookie = (request.cookies.get("tpm_local_session") or "").strip()
-            if sess_cookie and _is_direct_loopback(request):
-                if hmac.compare_digest(sess_cookie, _expected_loopback_session_sig()):
-                    auth_failures.pop(client_ip, None)
-                    auth_lockouts.pop(client_ip, None)
-                    return
 
         dq = auth_failures.setdefault(client_ip, deque(maxlen=20))
         dq.append(now_m)
@@ -2941,6 +2941,7 @@ def create_app(
         if not probe.get("token_valid"):
             raise HTTPException(status_code=400, detail=str(probe.get("error") or "Telegram Bot Token không hợp lệ."))
 
+        raw_token = str(probe.get("clean_token") or raw_token).strip()
         bot_username = str(probe.get("bot_username") or "")
         chat_id = explicit_chat or str(probe.get("discovered_chat_id") or "") or env.telegram_chat_id.strip()
         user_id = str(probe.get("discovered_user_id") or "") or chat_id

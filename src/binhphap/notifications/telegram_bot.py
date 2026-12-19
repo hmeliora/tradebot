@@ -71,27 +71,48 @@ class TelegramController:
         self._arg_commands[name.lower().lstrip("/")] = callback
 
     @staticmethod
+    def sanitize_bot_token(raw: str) -> str:
+        """Extract clean BotFather token `<digits>:<alnum_- >` even if user pasted env prefix, quotes, or whole message."""
+        import re
+
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        # Match standard Telegram bot token pattern (handles `TELEGRAM_BOT_TOKEN=...`, `bot123:AA...`, quotes, whitespace)
+        m = re.search(r"(?<![A-Za-z0-9_])(\d{6,15}:[A-Za-z0-9_-]{20,90})(?![A-Za-z0-9_-])", text)
+        if m:
+            return m.group(1)
+        cleaned = text.strip().strip('"').strip("'").strip("`").strip()
+        if cleaned.lower().startswith("bot") and ":" in cleaned:
+            cleaned = cleaned[3:].strip()
+        return cleaned
+
+    @staticmethod
     async def verify_and_discover_chat(token: str) -> Dict[str, object]:
         """Production Telegram Bot API handshake: verify token via /getMe and auto-discover chat_id via /getUpdates."""
-        cleaned = (token or "").strip()
+        cleaned = TelegramController.sanitize_bot_token(token)
         if not cleaned or ":" not in cleaned:
             return {
                 "token_valid": False,
+                "clean_token": "",
                 "bot_username": "",
                 "discovered_chat_id": "",
                 "discovered_user_id": "",
                 "sender_name": "",
-                "error": "Token không đúng định dạng (phải có dấu ':' lấy từ @BotFather).",
+                "error": "Token không đúng định dạng (phải là dạng 1234567890:AA... lấy từ @BotFather).",
             }
         base = f"https://api.telegram.org/bot{cleaned}"
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
+            # Prefer IPv4 transport to prevent Windows/VN ISP IPv6 blackhole timeouts to api.telegram.org
+            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0), transport=transport) as client:
                 me_resp = await client.get(f"{base}/getMe")
                 me_data = me_resp.json() if me_resp.content else {}
                 if me_resp.status_code != 200 or not me_data.get("ok"):
                     desc = str(me_data.get("description") or f"HTTP {me_resp.status_code}")
                     return {
                         "token_valid": False,
+                        "clean_token": cleaned,
                         "bot_username": "",
                         "discovered_chat_id": "",
                         "discovered_user_id": "",
@@ -135,6 +156,7 @@ class TelegramController:
 
                 return {
                     "token_valid": True,
+                    "clean_token": cleaned,
                     "bot_username": bot_username,
                     "discovered_chat_id": discovered_chat_id,
                     "discovered_user_id": discovered_user_id,
@@ -144,6 +166,7 @@ class TelegramController:
         except Exception as exc:
             return {
                 "token_valid": False,
+                "clean_token": cleaned,
                 "bot_username": "",
                 "discovered_chat_id": "",
                 "discovered_user_id": "",
