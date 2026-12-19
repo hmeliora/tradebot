@@ -114,7 +114,10 @@ class RealtimeStreamStatus(BaseModel):
     connected_ticker: bool = False
     connected_cvd: bool = False
     ticker_exchange: str = "binance"
+    cvd_exchange: str = "binance"
+    liq_exchange: str = "binance"
     tracked_symbols_count: int = 0
+    cvd_subscribed_count: int = 0
     total_liq_events: int = 0
     total_ticker_updates: int = 0
     total_agg_trades: int = 0
@@ -423,6 +426,11 @@ class RealtimeMarketStream:
         self._connected_ticker: bool = False
         self._connected_cvd: bool = False
         self._ticker_exchange: str = "binance"
+        self._cvd_exchange: str = "binance"
+        self._liq_exchange: str = "binance"
+        self._symbols_version: int = 0
+        self.max_cvd_symbols: int = 36
+        self._cvd_subscribed_symbols: Set[str] = set()
         self._total_liq_events: int = 0
         self._total_ticker_updates: int = 0
         self._total_agg_trades: int = 0
@@ -435,10 +443,28 @@ class RealtimeMarketStream:
         self._cvd_task: Optional[asyncio.Task[None]] = None
         self._flush_task: Optional[asyncio.Task[None]] = None
 
-    def set_tracked_symbols(self, symbols: Iterable[str]) -> None:
-        self._tracked_symbols = {
-            normalize_exchange_symbol(s) for s in symbols if str(s).strip()
-        }
+    @staticmethod
+    async def _send_bybit_subscribe(ws: Any, topics: List[str], batch_size: int = 10) -> None:
+        """Bybit V5 public WS limits each subscribe frame to <=10 topics; chunk cleanly."""
+        step = max(1, min(10, int(batch_size)))
+        for idx in range(0, len(topics), step):
+            chunk = topics[idx : idx + step]
+            if chunk:
+                await ws.send(json.dumps({"op": "subscribe", "args": chunk}))
+
+    def set_tracked_symbols(self, symbols: Iterable[str]) -> bool:
+        """Update tracked universe & trigger hot re-subscription on CVD/Bybit streams if changed."""
+        normalized = {normalize_exchange_symbol(s) for s in symbols if str(s).strip()}
+        if normalized == self._tracked_symbols:
+            return False
+        self._tracked_symbols = normalized
+        self._symbols_version += 1
+        if self._running and self._cvd_task is None and self._tracked_symbols:
+            try:
+                self._cvd_task = asyncio.create_task(self._agg_trade_loop(), name="realtime-cvd-aggtrade-ws")
+            except RuntimeError:
+                pass
+        return True
 
     def ingest_liquidation_event(self, event: LiquidationEvent) -> None:
         """Record a liquidation event and prune expired entries (thread/test safe)."""
@@ -574,7 +600,15 @@ class RealtimeMarketStream:
             "symbol": norm_sym,
             "connected_cvd": self._connected_cvd,
             "connected_liquidation": self._connected_liq,
+            "cvd_exchange": self._cvd_exchange,
+            "liq_exchange": self._liq_exchange,
             "tracked_symbols_count": len(self._tracked_symbols),
+            "cvd_subscribed_count": len(self._cvd_subscribed_symbols) or min(len(self._tracked_symbols), self.max_cvd_symbols),
+            "symbol_tracked_for_cvd": (
+                norm_sym in self._cvd_subscribed_symbols
+                if self._cvd_subscribed_symbols
+                else norm_sym in self._tracked_symbols
+            ),
             "cvd_60s_usd": cvd["cvd_60s_usd"],
             "cvd_3m_usd": cvd["cvd_3m_usd"],
             "buy_ratio_60s": cvd["buy_ratio_60s"],
@@ -741,7 +775,10 @@ class RealtimeMarketStream:
             connected_ticker=self._connected_ticker,
             connected_cvd=self._connected_cvd,
             ticker_exchange=self._ticker_exchange,
+            cvd_exchange=self._cvd_exchange,
+            liq_exchange=self._liq_exchange,
             tracked_symbols_count=len(self._tracked_symbols),
+            cvd_subscribed_count=len(self._cvd_subscribed_symbols),
             total_liq_events=self._total_liq_events,
             total_ticker_updates=self._total_ticker_updates,
             total_agg_trades=self._total_agg_trades,
@@ -795,50 +832,95 @@ class RealtimeMarketStream:
                 logger.debug("Tick batch callback error: %s", exc)
 
     async def _liquidation_loop(self) -> None:
-        """Auto-reconnecting loop for Binance USD-M `!forceOrder@arr` liquidations."""
+        """Auto-reconnecting Liquidation WS (Binance `!forceOrder@arr` primary, Bybit `allLiquidation` fallback)."""
         backoff = 1.0
+        consecutive_binance_failures = 0
+
+        async def _dispatch_liq(ev: LiquidationEvent) -> None:
+            self.ingest_liquidation_event(ev)
+            if self._on_large_liquidation is not None and ev.notional_usd >= self.large_liquidation_usd:
+                try:
+                    await self._on_large_liquidation(ev)
+                except Exception as cb_exc:
+                    logger.debug("Large liquidation callback skipped: %s", cb_exc)
+
         while self._running:
+            use_bybit = consecutive_binance_failures >= 2 and bool(self._tracked_symbols)
+            resubscribe_requested = False
             try:
                 import websockets  # type: ignore[import-not-found]
 
-                async with websockets.connect(
-                    BINANCE_LIQUIDATION_WS_URL,
-                    ping_interval=20,
-                    ping_timeout=20,
-                    open_timeout=8,
-                    close_timeout=4,
-                    max_size=2**21,
-                ) as ws:
-                    self._connected_liq = True
-                    backoff = 1.0
-                    logger.info("Connected real-time Liquidation WebSocket (Binance !forceOrder@arr)")
-                    async for raw in ws:
-                        if not self._running:
-                            break
-                        try:
-                            msg = json.loads(raw)
-                        except Exception:
-                            continue
-                        ev = parse_binance_force_order(msg)
-                        if ev is not None:
-                            self.ingest_liquidation_event(ev)
-                            if (
-                                self._on_large_liquidation is not None
-                                and ev.notional_usd >= self.large_liquidation_usd
-                            ):
-                                try:
-                                    await self._on_large_liquidation(ev)
-                                except Exception as cb_exc:
-                                    logger.debug("Large liquidation callback skipped: %s", cb_exc)
+                if not use_bybit:
+                    self._liq_exchange = "binance"
+                    async with websockets.connect(
+                        BINANCE_LIQUIDATION_WS_URL,
+                        ping_interval=20,
+                        ping_timeout=20,
+                        open_timeout=8,
+                        close_timeout=4,
+                        max_size=2**21,
+                    ) as ws:
+                        self._connected_liq = True
+                        backoff = 1.0
+                        consecutive_binance_failures = 0
+                        logger.info("Connected real-time Liquidation WebSocket (Binance !forceOrder@arr)")
+                        async for raw in ws:
+                            if not self._running:
+                                break
+                            try:
+                                msg = json.loads(raw)
+                            except Exception:
+                                continue
+                            ev = parse_binance_force_order(msg)
+                            if ev is not None:
+                                await _dispatch_liq(ev)
+                else:
+                    self._liq_exchange = "bybit"
+                    active_ver = self._symbols_version
+                    syms = sorted(self._tracked_symbols)[: self.max_cvd_symbols]
+                    async with websockets.connect(
+                        BYBIT_PUBLIC_LINEAR_WS_URL,
+                        ping_interval=20,
+                        ping_timeout=20,
+                        open_timeout=8,
+                        close_timeout=4,
+                        max_size=2**21,
+                    ) as ws:
+                        self._connected_liq = True
+                        backoff = 1.0
+                        args = [f"allLiquidation.{canonical_to_raw_usdt(s)}" for s in syms]
+                        await self._send_bybit_subscribe(ws, args, batch_size=10)
+                        logger.info("Connected real-time Liquidation WS fallback (Bybit Linear, %d pairs)", len(args))
+                        while self._running:
+                            if self._symbols_version != active_ver:
+                                resubscribe_requested = True
+                                break
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                            except asyncio.TimeoutError:
+                                continue
+                            try:
+                                msg = json.loads(raw)
+                            except Exception:
+                                continue
+                            for ev in parse_bybit_liquidation(msg):
+                                await _dispatch_liq(ev)
             except asyncio.CancelledError:
                 self._connected_liq = False
                 raise
             except Exception as exc:
                 self._connected_liq = False
                 self._reconnect_count += 1
-                logger.debug("Liquidation WS reconnect in %.1fs: %s", backoff, exc)
+                if not use_bybit:
+                    consecutive_binance_failures += 1
+                else:
+                    consecutive_binance_failures = 0
+                logger.debug("Liquidation WS (%s) reconnect in %.1fs: %s", self._liq_exchange, backoff, exc)
                 await asyncio.sleep(backoff)
                 backoff = min(30.0, backoff * 2.0)
+                continue
+            if resubscribe_requested:
+                await asyncio.sleep(0.15)
 
     async def _ticker_loop(self) -> None:
         """Auto-reconnecting 1-second Ticker & Funding WS (Binance primary, Bybit fallback)."""
@@ -847,6 +929,7 @@ class RealtimeMarketStream:
 
         while self._running:
             use_bybit = consecutive_binance_failures >= 2 and bool(self._tracked_symbols)
+            resubscribe_requested = False
             try:
                 import websockets  # type: ignore[import-not-found]
 
@@ -879,6 +962,8 @@ class RealtimeMarketStream:
                                 self.ingest_ticker(upd)
                 else:
                     self._ticker_exchange = "bybit"
+                    active_ver = self._symbols_version
+                    syms = sorted(self._tracked_symbols)[: self.max_cvd_symbols]
                     async with websockets.connect(
                         BYBIT_PUBLIC_LINEAR_WS_URL,
                         ping_interval=20,
@@ -889,12 +974,17 @@ class RealtimeMarketStream:
                     ) as ws:
                         self._connected_ticker = True
                         backoff = 1.0
-                        args = [f"tickers.{canonical_to_raw_usdt(s)}" for s in sorted(self._tracked_symbols)[:30]]
-                        await ws.send(json.dumps({"op": "subscribe", "args": args}))
+                        args = [f"tickers.{canonical_to_raw_usdt(s)}" for s in syms]
+                        await self._send_bybit_subscribe(ws, args, batch_size=10)
                         logger.info("Connected 1s Realtime Ticker WS fallback (Bybit Linear, %d pairs)", len(args))
-                        async for raw in ws:
-                            if not self._running:
+                        while self._running:
+                            if self._symbols_version != active_ver:
+                                resubscribe_requested = True
                                 break
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                            except asyncio.TimeoutError:
+                                continue
                             try:
                                 msg = json.loads(raw)
                             except Exception:
@@ -915,22 +1005,29 @@ class RealtimeMarketStream:
                 logger.debug("Ticker WS (%s) reconnect in %.1fs: %s", self._ticker_exchange, backoff, exc)
                 await asyncio.sleep(backoff)
                 backoff = min(30.0, backoff * 2.0)
+                continue
+            if resubscribe_requested:
+                await asyncio.sleep(0.15)
 
     async def _agg_trade_loop(self) -> None:
-        """Auto-reconnecting public aggTrade WS for real-time CVD (Binance primary, Bybit fallback)."""
+        """Auto-reconnecting public aggTrade WS for real-time CVD (up to 36 pairs + hot re-subscribe on universe change)."""
         backoff = 1.0
         consecutive_binance_failures = 0
 
         while self._running:
-            syms = sorted(self._tracked_symbols)[:24]
+            active_ver = self._symbols_version
+            syms = sorted(self._tracked_symbols)[: self.max_cvd_symbols]
             if not syms:
+                self._cvd_subscribed_symbols = set()
                 await asyncio.sleep(5.0)
                 continue
             use_bybit = consecutive_binance_failures >= 2
+            resubscribe_requested = False
             try:
                 import websockets  # type: ignore[import-not-found]
 
                 if not use_bybit:
+                    self._cvd_exchange = "binance"
                     streams = "/".join(f"{canonical_to_raw_usdt(s).lower()}@aggTrade" for s in syms)
                     url = f"wss://fstream.binance.com/stream?streams={streams}"
                     async with websockets.connect(
@@ -942,12 +1039,24 @@ class RealtimeMarketStream:
                         max_size=2**22,
                     ) as ws:
                         self._connected_cvd = True
+                        self._cvd_subscribed_symbols = set(syms)
                         backoff = 1.0
                         consecutive_binance_failures = 0
                         logger.info("Connected real-time CVD aggTrade WS (Binance Futures, %d pairs)", len(syms))
-                        async for raw in ws:
-                            if not self._running:
+                        while self._running:
+                            if self._symbols_version != active_ver:
+                                resubscribe_requested = True
+                                logger.info(
+                                    "CVD aggTrade WS hot-reloading universe (v%d -> v%d, %d pairs)",
+                                    active_ver,
+                                    self._symbols_version,
+                                    len(self._tracked_symbols),
+                                )
                                 break
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                            except asyncio.TimeoutError:
+                                continue
                             try:
                                 msg = json.loads(raw)
                             except Exception:
@@ -956,6 +1065,7 @@ class RealtimeMarketStream:
                             if ev is not None:
                                 self.ingest_trade(ev)
                 else:
+                    self._cvd_exchange = "bybit"
                     async with websockets.connect(
                         BYBIT_PUBLIC_LINEAR_WS_URL,
                         ping_interval=20,
@@ -965,13 +1075,19 @@ class RealtimeMarketStream:
                         max_size=2**22,
                     ) as ws:
                         self._connected_cvd = True
+                        self._cvd_subscribed_symbols = set(syms)
                         backoff = 1.0
                         args = [f"publicTrade.{canonical_to_raw_usdt(s)}" for s in syms]
-                        await ws.send(json.dumps({"op": "subscribe", "args": args}))
+                        await self._send_bybit_subscribe(ws, args, batch_size=10)
                         logger.info("Connected real-time CVD publicTrade WS fallback (Bybit, %d pairs)", len(args))
-                        async for raw in ws:
-                            if not self._running:
+                        while self._running:
+                            if self._symbols_version != active_ver:
+                                resubscribe_requested = True
                                 break
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                            except asyncio.TimeoutError:
+                                continue
                             try:
                                 msg = json.loads(raw)
                             except Exception:
@@ -988,6 +1104,9 @@ class RealtimeMarketStream:
                     consecutive_binance_failures += 1
                 else:
                     consecutive_binance_failures = 0
-                logger.debug("CVD aggTrade WS reconnect in %.1fs: %s", backoff, exc)
+                logger.debug("CVD aggTrade WS (%s) reconnect in %.1fs: %s", self._cvd_exchange, backoff, exc)
                 await asyncio.sleep(backoff)
                 backoff = min(30.0, backoff * 2.0)
+                continue
+            if resubscribe_requested:
+                await asyncio.sleep(0.15)

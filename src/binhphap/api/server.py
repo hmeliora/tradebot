@@ -355,103 +355,143 @@ class TradingPlatform:
         self._ws_clients: Set[WebSocket] = set()
         self._register_telegram_commands()
 
+    @staticmethod
+    def _adaptive_orderflow_thresholds(symbol: str) -> Tuple[float, float]:
+        """Return (cvd_60s_usd_thresh, whale_net_60s_usd_thresh) scaled to symbol liquidity tier."""
+        sym = symbol.upper().strip()
+        if sym in ("BTC/USDT", "ETH/USDT"):
+            return 150_000.0, 120_000.0
+        if sym in ("SOL/USDT", "XRP/USDT", "BNB/USDT", "DOGE/USDT", "SUI/USDT", "PEPE/USDT", "AVAX/USDT"):
+            return 45_000.0, 40_000.0
+        return 20_000.0, 20_000.0
+
+    async def _fetch_fresh_l2_summary(
+        self,
+        symbol: str,
+        exchange: str = "mexc",
+        ttl_seconds: float = 2.5,
+        depth: int = 20,
+        timeout: float = 2.2,
+    ) -> Dict[str, object]:
+        """Fetch contractSize-normalized Futures L2 walls & OBI with per-(exchange,symbol) TTL cache & failover."""
+        sym = symbol.upper().strip()
+        ex = (exchange or "mexc").lower().strip()
+        cache_key = f"{ex}:{sym}"
+        now_mono = time.monotonic()
+        cached = self._orderflow_l2_cache.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) <= ttl_seconds:
+            return cached[1]
+
+        book = None
+        l2_fresh = False
+        adapters = getattr(self.hub, "_adapters", {}) or {}
+        try_order: List[str] = []
+        for cand in (ex, "binance", "bybit", "mexc"):
+            if cand and cand not in try_order and cand in adapters:
+                try_order.append(cand)
+        for cand_ex in try_order:
+            adapter = adapters.get(cand_ex)
+            if adapter is None:
+                continue
+            try:
+                fetched = await asyncio.wait_for(
+                    adapter.fetch_orderbook(sym, MarketType.FUTURES, depth=depth),
+                    timeout=timeout,
+                )
+                if fetched is not None and fetched.bids and fetched.asks:
+                    book = fetched
+                    l2_fresh = True
+                    break
+            except Exception:
+                continue
+
+        if book is None:
+            for snap in self.latest_snapshots.get(sym, []):
+                if snap.market_type.value == "futures" and snap.orderbook and snap.orderbook.bids and snap.orderbook.asks:
+                    book = snap.orderbook
+                    break
+
+        if book is not None and book.bids and book.asks:
+            mid = book.mid_price
+            spread_bps = ((book.best_ask - book.best_bid) / mid * 10_000.0) if mid > 0.0 else 0.0
+            top_bids = [
+                {"price": lv.price, "usd": round(lv.price * lv.amount, 0)}
+                for lv in book.bids[:12]
+                if lv.price > 0.0 and lv.amount > 0.0
+            ]
+            top_asks = [
+                {"price": lv.price, "usd": round(lv.price * lv.amount, 0)}
+                for lv in book.asks[:12]
+                if lv.price > 0.0 and lv.amount > 0.0
+            ]
+            bid_sum = sum(x["usd"] for x in top_bids)
+            ask_sum = sum(x["usd"] for x in top_asks)
+            tot_depth = bid_sum + ask_sum
+            obi = ((bid_sum - ask_sum) / tot_depth) if tot_depth > 0.0 else 0.0
+            bid_wall = max(top_bids, key=lambda x: x["usd"]) if top_bids else None
+            ask_wall = max(top_asks, key=lambda x: x["usd"]) if top_asks else None
+            l2_data: Dict[str, object] = {
+                "exchange": book.exchange,
+                "l2_fresh": l2_fresh,
+                "mid_price": mid,
+                "spread_bps": round(spread_bps, 2),
+                "obi": round(obi, 4),
+                "bid_depth_usd": round(bid_sum, 0),
+                "ask_depth_usd": round(ask_sum, 0),
+                "bid_avg_usd": round(bid_sum / len(top_bids), 1) if top_bids else 0.0,
+                "ask_avg_usd": round(ask_sum / len(top_asks), 1) if top_asks else 0.0,
+                "bid_wall": bid_wall,
+                "ask_wall": ask_wall,
+                "top_bids": top_bids[:6],
+                "top_asks": top_asks[:6],
+            }
+            if len(self._orderflow_l2_cache) > 96:
+                self._orderflow_l2_cache.clear()
+            self._orderflow_l2_cache[cache_key] = (now_mono, l2_data)
+            return l2_data
+
+        return {
+            "exchange": ex,
+            "l2_fresh": False,
+            "mid_price": self._resolve_latest_price(sym) or 0.0,
+            "spread_bps": 0.0,
+            "obi": 0.0,
+            "bid_depth_usd": 0.0,
+            "ask_depth_usd": 0.0,
+            "bid_avg_usd": 0.0,
+            "ask_avg_usd": 0.0,
+            "bid_wall": None,
+            "ask_wall": None,
+            "top_bids": [],
+            "top_asks": [],
+        }
+
     async def get_live_orderflow(
         self,
         symbol: str,
         exchange: str = "mexc",
     ) -> Dict[str, object]:
-        """Aggregate live Orderflow (CVD, Whale Tape across all 22+ pairs, Liquidations, and L2 Depth Walls)."""
+        """Aggregate live Orderflow (CVD, Whale Tape across all 22-36 pairs, Liquidations, and L2 Depth Walls)."""
         sym = symbol.upper().strip()
         ex = (exchange or "mexc").lower().strip()
         of = self.realtime_stream.get_orderflow_snapshot(sym, limit_symbol=12, limit_global=18)
-
-        # Fetch L2 Orderbook Walls with a short 1.5s TTL cache per (exchange, symbol) to avoid REST spam
-        cache_key = f"{ex}:{sym}"
-        now_mono = time.monotonic()
-        cached = self._orderflow_l2_cache.get(cache_key)
-        l2_data: Optional[Dict[str, object]] = None
-        if cached is not None and (now_mono - cached[0]) <= 1.5:
-            l2_data = cached[1]
-        else:
-            book = None
-            adapters = getattr(self.hub, "_adapters", {}) or {}
-            adapter = adapters.get(ex) or adapters.get("binance") or adapters.get("bybit")
-            if adapter is not None:
-                try:
-                    book = await asyncio.wait_for(
-                        adapter.fetch_orderbook(sym, MarketType.FUTURES, depth=20),
-                        timeout=3.0,
-                    )
-                except Exception:
-                    book = None
-            if book is None:
-                for snap in self.latest_snapshots.get(sym, []):
-                    if snap.orderbook and snap.orderbook.bids and snap.orderbook.asks:
-                        book = snap.orderbook
-                        break
-
-            if book is not None and book.bids and book.asks:
-                mid = book.mid_price
-                spread_bps = ((book.best_ask - book.best_bid) / mid * 10_000.0) if mid > 0.0 else 0.0
-                top_bids = [
-                    {"price": lv.price, "usd": round(lv.price * lv.amount, 0)}
-                    for lv in book.bids[:12]
-                    if lv.price > 0.0 and lv.amount > 0.0
-                ]
-                top_asks = [
-                    {"price": lv.price, "usd": round(lv.price * lv.amount, 0)}
-                    for lv in book.asks[:12]
-                    if lv.price > 0.0 and lv.amount > 0.0
-                ]
-                bid_sum = sum(x["usd"] for x in top_bids)
-                ask_sum = sum(x["usd"] for x in top_asks)
-                tot_depth = bid_sum + ask_sum
-                obi = ((bid_sum - ask_sum) / tot_depth) if tot_depth > 0.0 else 0.0
-                bid_wall = max(top_bids, key=lambda x: x["usd"]) if top_bids else None
-                ask_wall = max(top_asks, key=lambda x: x["usd"]) if top_asks else None
-                l2_data = {
-                    "exchange": book.exchange,
-                    "mid_price": mid,
-                    "spread_bps": round(spread_bps, 2),
-                    "obi": round(obi, 4),
-                    "bid_depth_usd": round(bid_sum, 0),
-                    "ask_depth_usd": round(ask_sum, 0),
-                    "bid_wall": bid_wall,
-                    "ask_wall": ask_wall,
-                    "top_bids": top_bids[:6],
-                    "top_asks": top_asks[:6],
-                }
-                if len(self._orderflow_l2_cache) > 64:
-                    self._orderflow_l2_cache.clear()
-                self._orderflow_l2_cache[cache_key] = (now_mono, l2_data)
-            else:
-                l2_data = {
-                    "exchange": ex,
-                    "mid_price": self._resolve_latest_price(sym) or 0.0,
-                    "spread_bps": 0.0,
-                    "obi": 0.0,
-                    "bid_depth_usd": 0.0,
-                    "ask_depth_usd": 0.0,
-                    "bid_wall": None,
-                    "ask_wall": None,
-                    "top_bids": [],
-                    "top_asks": [],
-                }
+        l2_data = await self._fetch_fresh_l2_summary(sym, exchange=ex, ttl_seconds=2.5, depth=20, timeout=2.5)
 
         cvd_60s = float(of.get("cvd_60s_usd", 0.0) or 0.0)
         buy_r = float(of.get("buy_ratio_60s", 0.5) or 0.5)
         w_net = float(of.get("whale_net_60s_usd", 0.0) or 0.0)
         obi_val = float(l2_data.get("obi", 0.0) or 0.0)
+        cvd_thresh, whale_thresh = self._adaptive_orderflow_thresholds(sym)
 
-        # Synthesize concise 1-line Vietnamese real-time orderflow verdict
+        # Synthesize concise 1-line Vietnamese real-time orderflow verdict (scaled to BTC/ETH vs Altcoin liquidity)
         score_flow = 0
-        if cvd_60s >= 20_000.0 or buy_r >= 0.57:
+        if cvd_60s >= cvd_thresh or (buy_r >= 0.57 and abs(cvd_60s) >= cvd_thresh * 0.25):
             score_flow += 1
-        elif cvd_60s <= -20_000.0 or buy_r <= 0.43:
+        elif cvd_60s <= -cvd_thresh or (buy_r <= 0.43 and abs(cvd_60s) >= cvd_thresh * 0.25):
             score_flow -= 1
-        if w_net >= 25_000.0:
+        if w_net >= whale_thresh:
             score_flow += 1
-        elif w_net <= -25_000.0:
+        elif w_net <= -whale_thresh:
             score_flow -= 1
         if obi_val >= 0.15:
             score_flow += 1
@@ -477,6 +517,10 @@ class TradingPlatform:
         pdh_pdl = self._pdh_pdl_cache.get(sym)
         return {
             **of,
+            "l2_exchange": str(l2_data.get("exchange") or ex),
+            "l2_fresh": bool(l2_data.get("l2_fresh", False)),
+            "cvd_threshold_usd": cvd_thresh,
+            "whale_net_threshold_usd": whale_thresh,
             "orderbook": l2_data,
             "oi_delta_5m_pct": self._oi_delta_cache.get(sym),
             "pdh": pdh_pdl[0] if pdh_pdl else None,
@@ -1201,24 +1245,25 @@ class TradingPlatform:
                 )
                 cvd_snap = self.realtime_stream.get_cvd_snapshot(sym)
                 of_snap = self.realtime_stream.get_orderflow_snapshot(sym, limit_symbol=4, limit_global=4)
+                # Fresh contractSize-normalized L2 walls & OBI for ALL 22-28 pairs (incl. Hot-Money) so #14 WHALE_WALL_BOUNCE never reads stale 60s radar cache!
+                l2_live = await self._fetch_fresh_l2_summary(
+                    sym, exchange=primary_ex, ttl_seconds=8.0, depth=15, timeout=1.5
+                )
                 ob_walls: Optional[Dict[str, float]] = None
-                for v in self.latest_snapshots.get(sym, []):
-                    if v.market_type.value == "futures" and v.orderbook and v.orderbook.bids and v.orderbook.asks:
-                        top_b = [lv.price * lv.amount for lv in v.orderbook.bids[:12] if lv.price > 0 and lv.amount > 0]
-                        top_a = [lv.price * lv.amount for lv in v.orderbook.asks[:12] if lv.price > 0 and lv.amount > 0]
-                        if top_b and top_a:
-                            b_max_idx = max(range(len(top_b)), key=lambda i: top_b[i])
-                            a_max_idx = max(range(len(top_a)), key=lambda i: top_a[i])
-                            ob_walls = {
-                                "bid_wall_price": v.orderbook.bids[b_max_idx].price,
-                                "bid_wall_usd": top_b[b_max_idx],
-                                "bid_avg_usd": sum(top_b) / len(top_b),
-                                "ask_wall_price": v.orderbook.asks[a_max_idx].price,
-                                "ask_wall_usd": top_a[a_max_idx],
-                                "ask_avg_usd": sum(top_a) / len(top_a),
-                                "whale_net_60s_usd": float(of_snap.get("whale_net_60s_usd", 0.0) or 0.0),
-                            }
-                            break
+                bw = l2_live.get("bid_wall")
+                aw = l2_live.get("ask_wall")
+                if isinstance(bw, dict) and isinstance(aw, dict):
+                    if abs(float(l2_live.get("obi") or 0.0)) > 0.0:
+                        obi = float(l2_live["obi"])
+                    ob_walls = {
+                        "bid_wall_price": float(bw.get("price") or 0.0),
+                        "bid_wall_usd": float(bw.get("usd") or 0.0),
+                        "bid_avg_usd": float(l2_live.get("bid_avg_usd") or 0.0),
+                        "ask_wall_price": float(aw.get("price") or 0.0),
+                        "ask_wall_usd": float(aw.get("usd") or 0.0),
+                        "ask_avg_usd": float(l2_live.get("ask_avg_usd") or 0.0),
+                        "whale_net_60s_usd": float(of_snap.get("whale_net_60s_usd", 0.0) or 0.0),
+                    }
                 oi_d5 = self._oi_delta_cache.get(sym.upper())
                 pdh_pdl = self._pdh_pdl_cache.get(sym.upper())
                 pdh_v = pdh_pdl[0] if pdh_pdl else None
@@ -2026,7 +2071,7 @@ def create_app(
         if (request.headers.get("x-forwarded-for") or "").strip():
             return False
         client_ip = (request.client.host if request.client else "") or ""
-        if client_ip not in ("127.0.0.1", "::1"):
+        if client_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
             return False
         req_host = (request.headers.get("host") or "").split(":", 1)[0].strip().lower()
         return req_host in ("", "127.0.0.1", "localhost", "::1")
@@ -2913,7 +2958,9 @@ def create_app(
                 default_cooldown_seconds=env.sniper_symbol_cooldown_seconds,
                 max_per_hour=env.sniper_max_alerts_per_hour,
             )
-            platform.realtime_stream.set_tracked_symbols(env.sniper_symbol_list)
+            platform.realtime_stream.set_tracked_symbols(
+                platform.hot_money.get_active_universe(env.sniper_symbol_list)
+            )
 
         if ai_changed:
             platform.ai.reload_from_env()

@@ -40,13 +40,22 @@ class TelegramController:
             if c.get("command") and c.get("description")
         ]
 
+    @staticmethod
+    def _build_http_client(timeout_sec: float) -> httpx.AsyncClient:
+        """Build an IPv4-preferred AsyncClient so Windows / VN ISP IPv6 blackholes never stall Telegram."""
+        try:
+            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+            return httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec), transport=transport)
+        except Exception:
+            return httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec))
+
     async def sync_bot_commands_menu(self) -> bool:
         """Push the native `/` slash-command menu to Telegram API (`setMyCommands`)."""
         if not (self._env.telegram_bot_token and self._menu_commands):
             return False
         url = f"https://api.telegram.org/bot{self._env.telegram_bot_token}/setMyCommands"
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
+            async with self._build_http_client(8.0) as client:
                 resp = await client.post(url, json={"commands": self._menu_commands})
                 ok = resp.status_code == 200 and bool(resp.json().get("ok"))
                 if ok:
@@ -104,8 +113,7 @@ class TelegramController:
         base = f"https://api.telegram.org/bot{cleaned}"
         try:
             # Prefer IPv4 transport to prevent Windows/VN ISP IPv6 blackhole timeouts to api.telegram.org
-            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0), transport=transport) as client:
+            async with TelegramController._build_http_client(10.0) as client:
                 me_resp = await client.get(f"{base}/getMe")
                 me_data = me_resp.json() if me_resp.content else {}
                 if me_resp.status_code != 200 or not me_data.get("ok"):
@@ -237,7 +245,7 @@ class TelegramController:
 
         url = f"https://api.telegram.org/bot{self._env.telegram_bot_token}/sendMessage"
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+            async with self._build_http_client(10.0) as client:
                 resp = await client.post(
                     url,
                     json={
@@ -320,7 +328,7 @@ class TelegramController:
         base_url = f"https://api.telegram.org/bot{self._env.telegram_bot_token}"
         # Auto-sync native `/` command menu with Telegram on poll startup
         await self.sync_bot_commands_menu()
-        async with httpx.AsyncClient(timeout=httpx.Timeout(35.0)) as client:
+        async with self._build_http_client(35.0) as client:
             while True:
                 try:
                     resp = await client.get(

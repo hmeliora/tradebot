@@ -86,7 +86,24 @@ def atomic_update_env_file(env_path: Path, updates: Dict[str, str]) -> None:
             os.chmod(tmp_path, 0o600)
     except OSError:
         pass
-    tmp_path.replace(env_path)
+    # Retry briefly on Windows when Antivirus/Defender transiently locks newly written .env.tmp
+    last_err: Optional[OSError] = None
+    for attempt in range(4):
+        try:
+            tmp_path.replace(env_path)
+            last_err = None
+            break
+        except PermissionError as exc:
+            last_err = exc
+            import time
+
+            time.sleep(0.08 * (attempt + 1))
+    if last_err is not None:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise last_err
     try:
         if os.name == "posix":
             os.chmod(env_path, 0o600)

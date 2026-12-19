@@ -8,11 +8,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+try {
+    [Console]::InputEncoding = [System.Text.Encoding]::UTF8
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $OutputEncoding = [System.Text.Encoding]::UTF8
+    cmd /c "chcp 65001 >nul" 2>$null
+} catch {}
+
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
 $env:PYTHONPATH = Join-Path $RootDir "src"
 $env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host "  TRADE PRO MAX - 1-CLICK SAFE UPDATER (WINDOWS)" -ForegroundColor Cyan
@@ -28,13 +36,17 @@ if (-not (Test-Path (Join-Path $RootDir ".git"))) {
     exit 1
 }
 
-# 1. Abort if tracked files have uncommitted local edits (never overwrite work silently)
-$DirtyTracked = git status --porcelain --untracked-files=no
+# 1. Abort if tracked files have real content edits (ignore & normalize CRLF-only line-ending churn on Windows)
+$DirtyTracked = git -c core.autocrlf=false diff --name-only --ignore-cr-at-eol
 if ($DirtyTracked) {
     Write-Host "[BLOCKED] Local tracked files have uncommitted edits:" -ForegroundColor Red
     Write-Host $DirtyTracked -ForegroundColor Yellow
     Write-Host "Commit or discard local tracked edits first. (.env and data/*.db are ignored & safe.)" -ForegroundColor Yellow
     exit 1
+}
+$CrlfOnly = git status --porcelain --untracked-files=no
+if ($CrlfOnly) {
+    git checkout -- . 2>$null
 }
 
 $PrevCommit = (git rev-parse HEAD).Trim()
@@ -144,14 +156,26 @@ if ($NoRestart) {
     exit 0
 }
 
-# 6. Gracefully stop old Trade Pro Max server (if running) & launch updated version
-$RunningProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+# 6. Gracefully stop old Trade Pro Max server (both command-line match & Python holding port 8000) & launch updated version
+$StopIds = New-Object System.Collections.Generic.HashSet[int]
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     $_.CommandLine -and $_.CommandLine -match "binhphap\.main"
-}
-if ($RunningProcs) {
-    foreach ($p in $RunningProcs) {
-        Write-Host "Stopping old server PID $($p.ProcessId)..." -ForegroundColor Yellow
-        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+} | ForEach-Object { [void]$StopIds.Add([int]$_.ProcessId) }
+
+try {
+    Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | ForEach-Object {
+        $ownerPid = [int]$_.OwningProcess
+        $p = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+        if ($p -and $p.ProcessName -like "python*") {
+            [void]$StopIds.Add($ownerPid)
+        }
+    }
+} catch {}
+
+if ($StopIds.Count -gt 0) {
+    foreach ($pidToStop in $StopIds) {
+        Write-Host "Stopping old server PID $pidToStop..." -ForegroundColor Yellow
+        Stop-Process -Id $pidToStop -Force -ErrorAction SilentlyContinue
     }
     Start-Sleep -Seconds 2
 }

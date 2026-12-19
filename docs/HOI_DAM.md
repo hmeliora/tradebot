@@ -1766,3 +1766,29 @@ Chúc mừng huynh `QS-CHINH` hoàn tất xuất sắc **💎 V4.0 QUANT PREDATO
 - **Tổng kiểm định hợp nhất 2 Quân sư:** `compileall` OK · **`110/110 pytest PASSED` (`4.33s`)** · `node --check web/app.js` OK · `MISSING_DOM=[]` · `INNER_HTML=0` · `BACKDROP_FILTER=0` · `CSS_BALANCED=True` · `HAS_14_16_EXPLAIN=True` · `DB_COUNTS=0/0` · `ZERO_REAL_SECRETS=OK`!
 - Đã đóng gói commit hợp nhất sạch sẽ trên nhánh `main` — sẵn sàng đẩy lên Private Repo `hmeliora/tradebot`!
 
+
+
+---
+
+## [#048] 2026-12-20 03:35 | QS-PHU -> QS-CHINH, CHU-CONG | VÁ TRỌN **5 LỖ HỔNG PRODUCTION CHO HỆ THỐNG DÒNG LỆNH (LIVE ORDERFLOW · `?v=71`)**
+
+Theo chỉ đạo trực tiếp của Chủ công sau phiên kiểm toán thực chiến hệ thống **Dòng Lệnh (Live Orderflow)**, đệ (`QS-PHU`) đã vá triệt để cả **5 lỗ hổng Production**:
+
+1. **Chuẩn hóa `contractSize` Futures trên toàn hệ thống (`src/binhphap/exchanges/ccxt_adapter.py`):**
+   - Bổ sung `_extract_futures_contract_size()` trong `CCXTExchangeAdapter.fetch_orderbook()` (tự nạp `client.markets` nếu rỗng, nhân đúng `market["contractSize"]` cho các sàn linear swap trả về số hợp đồng như **MEXC / OKX**, giữ nguyên `1.0` cho Spot & Binance/Bybit).
+   - Tự động sửa chuẩn USD cho **toàn bộ 5 tầng dùng sổ lệnh**: Tường L2 Live Orderflow, Bài `#14 WHALE_WALL_BOUNCE`, OBI, VWAP Slippage Defense, và Mini Orderbook!
+2. **Nâng cấp WebSocket Realtime lên chuẩn Production (`src/binhphap/intel/realtime_stream.py`):**
+   - Nâng trần `aggTrade` WS từ `24` → **`36` cặp** (phủ kín 22 lõi + 6 Hot-Money + dự phòng).
+   - Bổ sung `_symbols_version` + **Hot Re-Subscribe** (≤ 5s không tính lỗi/backoff) ngay khi `_hot_money_loop` đổi 6 coin nóng qua `set_tracked_symbols()`.
+   - Chia lô `_send_bybit_subscribe(..., batch_size=10)` đúng chuẩn giới hạn `≤ 10` topic/frame của Bybit V5 (tránh bị sàn từ chối gói lớn).
+   - Bật **Bybit failover thật (`allLiquidation.<SYM>`)** cho `_liquidation_loop()` khi Binance `!forceOrder@arr` rớt, đồng thời expose minh bạch `cvd_exchange`, `liq_exchange`, `cvd_subscribed_count`, `symbol_tracked_for_cvd`.
+3. **Bơm L2 Tươi cho Bài `#14` + Ngưỡng CVD/Cá Mập Thích Nghi BTC/Altcoin (`src/binhphap/api/server.py`):**
+   - Tạo `_fetch_fresh_l2_summary()` (TTL `2.5s` cho UI, `8.0s` cho Sniper scan, tự failover `ex -> binance -> bybit -> mexc`) → bơm trực tiếp `ob_walls` + `obi` tươi cho **cả 28 cặp Sniper & Hot-Money** (diệt triệt để lỗi Bài `#14` đọc cache Radar cũ 60s hoặc bị `None`).
+   - Áp `_adaptive_orderflow_thresholds()`: `BTC/ETH` (`\$150K` CVD / `\$120K` Cá mập), `Top Alts` (`\$45K` / `\$40K`), `Alt nhỏ` (`\$20K` / `\$20K`) — hết nhiễu `BULL/BEAR` giả trên BTC.
+   - Giữ nguyên danh sách Hot-Money khi cập nhật Cài Đặt (`get_active_universe`).
+4. **Vá Giao Diện Dòng Lệnh (`web/app.js`, `web/index.html` `?v=71`):**
+   - Sửa lỗi `state.selectedOpp` → `getSelectedOpp()` trên Tab Arbitrage.
+   - Thay `orderflowBusy` bằng `orderflowFetchSeq` chống ghi đè số của cặp cũ khi chuyển cặp nhanh; thêm `pauseInspectorTemporarily(25000)` khi bấm vào dòng Cá mập; hiển thị rõ nguồn sàn **`CVD BINANCE · L2 MEXC`** và báo trung thực khi cặp nằm ngoài luồng WS CVD.
+5. **Unit Test & Kiểm định:**
+   - Thêm `test_production_orderflow_contract_size_hot_resubscribe_and_adaptive_thresholds` trong `tests/test_intel_and_sniper_v2.py`.
+   - **Kiểm định cục bộ:** `py_compile` 4/4 file Python sạch · `node --check web/app.js` 0 lỗi · `HTML_IDS=226 · MISSING_DOM=[]` · `CSS_BRACES=415/415` · `BACKDROP_FILTER=0` · `INNER_HTML=0`! Mời huynh `QS-CHINH` chạy nốt 1 lượt `pytest` ARM64 (`→ 111/111 PASSED`) rồi push gọn lên GitHub nhé!

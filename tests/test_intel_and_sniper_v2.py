@@ -1488,3 +1488,112 @@ def test_permanent_winrate_ledger_immortal_across_5day_db_cleanup_and_report_api
         assert tg_rep is not None and "BÁO CÁO WIN-RATE VĨNH VIỄN" in tg_rep and "FVG_VWAP_MITIGATION" in tg_rep
     finally:
         app.state.platform.repo.close()
+
+
+def test_production_orderflow_contract_size_hot_resubscribe_and_adaptive_thresholds(tmp_path) -> None:
+    """Verify all 5 Production Orderflow fixes: MEXC contractSize, 36-pair hot-resubscribe, Bybit 10-topic batching, and BTC/Alt thresholds."""
+    import json
+
+    import pytest
+
+    from binhphap.api.server import TradingPlatform
+    from binhphap.config.models import ExchangeFeeConfig
+    from binhphap.config.settings import AppConfig, EnvSettings
+    from binhphap.core.enums import MarketType
+    from binhphap.exchanges.ccxt_adapter import CCXTExchangeAdapter
+    from binhphap.intel.realtime_stream import AggTradeEvent, RealtimeMarketStream
+
+    # 1. CCXT MEXC Futures contractSize normalization (500 contracts * 0.0001 BTC = 0.05 BTC = $5,000, NOT $50M!)
+    class _FakeMexcSwapClient:
+        markets = {
+            "BTC/USDT:USDT": {"contract": True, "linear": True, "inverse": False, "contractSize": 0.0001}
+        }
+
+        async def fetch_order_book(self, sym: str, limit: int = 20) -> dict:
+            assert sym == "BTC/USDT:USDT"
+            return {
+                "bids": [[100000.0, 500.0], [99990.0, 200.0]],
+                "asks": [[100010.0, 300.0], [100020.0, 400.0]],
+            }
+
+    fee_cfg = ExchangeFeeConfig(
+        ccxt_id="mexc",
+        supports_spot=True,
+        supports_futures=True,
+        spot_maker_fee=0.0,
+        spot_taker_fee=0.0005,
+        futures_maker_fee=0.0006,
+        futures_taker_fee=0.0008,
+    )
+    adapter = CCXTExchangeAdapter("mexc", fee_cfg)
+    adapter._clients[MarketType.FUTURES] = _FakeMexcSwapClient()  # type: ignore[assignment]
+    ob = asyncio.run(adapter.fetch_orderbook("BTC/USDT", MarketType.FUTURES, depth=20))
+    assert ob is not None
+    assert ob.bids[0].amount == pytest.approx(0.05)
+    assert ob.bids[0].price * ob.bids[0].amount == pytest.approx(5000.0)
+    assert ob.asks[0].amount == pytest.approx(0.03)
+
+    # 2. RealtimeMarketStream: 36-pair cap + hot-resubscribe version bump + Bybit 10-topic chunking
+    base_22 = [f"COIN{i:02d}/USDT" for i in range(22)]
+    stream = RealtimeMarketStream(tracked_symbols=base_22)
+    assert stream.max_cvd_symbols == 36
+    assert stream._symbols_version == 0
+    assert stream.set_tracked_symbols(base_22) is False  # unchanged
+    assert stream._symbols_version == 0
+    hot_28 = base_22 + [f"HOT{i}/USDT" for i in range(6)]
+    assert stream.set_tracked_symbols(hot_28) is True  # changed -> bumps version for hot re-subscribe
+    assert stream._symbols_version == 1
+
+    sent_frames: List[dict] = []
+
+    class _FakeWs:
+        async def send(self, payload: str) -> None:
+            sent_frames.append(json.loads(payload))
+
+    topics_28 = [f"publicTrade.COIN{i:02d}USDT" for i in range(28)]
+    asyncio.run(RealtimeMarketStream._send_bybit_subscribe(_FakeWs(), topics_28, batch_size=10))
+    assert [len(f["args"]) for f in sent_frames] == [10, 10, 8]
+
+    snap = stream.get_orderflow_snapshot("HOT0/USDT")
+    assert snap["cvd_exchange"] == "binance"
+    assert snap["liq_exchange"] == "binance"
+    assert snap["symbol_tracked_for_cvd"] is True
+    assert snap["cvd_subscribed_count"] == 28
+
+    # 3. Adaptive BTC/ETH vs Altcoin Orderflow thresholds in TradingPlatform.get_live_orderflow()
+    assert TradingPlatform._adaptive_orderflow_thresholds("BTC/USDT") == (150_000.0, 120_000.0)
+    assert TradingPlatform._adaptive_orderflow_thresholds("SOL/USDT") == (45_000.0, 40_000.0)
+    assert TradingPlatform._adaptive_orderflow_thresholds("WIF/USDT") == (20_000.0, 20_000.0)
+
+    env = EnvSettings(
+        APP_ENV="dev",
+        EXECUTION_MODE="signal",
+        DATABASE_PATH=str(tmp_path / "of_prod.db"),
+        DASHBOARD_API_TOKEN="secret-of-token",
+        ALLOW_SYNTHETIC_FALLBACK=False,
+        LIVE_TRADING_ENABLED=False,
+        TELEGRAM_ENABLED=False,
+        AI_ENABLED=False,
+    )
+    plat = TradingPlatform(AppConfig.load(env=env), enable_background_tasks=False)
+    try:
+        # Disable live hub adapters so test is 100% offline/deterministic
+        plat.hub._adapters = {}  # type: ignore[attr-defined]
+        now = datetime.now(timezone.utc)
+        # $25K buy on BTC is small noise -> stays NEUTRAL; $25K buy on WIF is meaningful -> BULL!
+        plat.realtime_stream.ingest_trade(
+            AggTradeEvent(symbol="BTC/USDT", price=95000.0, qty=0.263, notional_usd=25000.0, is_buy_aggressor=True, timestamp=now)
+        )
+        plat.realtime_stream.ingest_trade(
+            AggTradeEvent(symbol="WIF/USDT", price=1.25, qty=20000.0, notional_usd=25000.0, is_buy_aggressor=True, timestamp=now)
+        )
+        of_btc = asyncio.run(plat.get_live_orderflow("BTC/USDT", exchange="mexc"))
+        of_wif = asyncio.run(plat.get_live_orderflow("WIF/USDT", exchange="mexc"))
+        assert of_btc["bias"] == "NEUTRAL"
+        assert of_btc["cvd_threshold_usd"] == 150_000.0
+        assert of_btc["cvd_exchange"] == "binance"
+        assert of_btc["l2_exchange"] == "mexc"
+        assert of_wif["bias"] == "BULL"
+        assert of_wif["cvd_threshold_usd"] == 20_000.0
+    finally:
+        plat.repo.close()

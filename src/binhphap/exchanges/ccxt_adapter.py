@@ -107,6 +107,26 @@ class CCXTExchangeAdapter(ExchangeAdapter):
             logger.debug("fetch_ticker failed [%s %s %s]: %s", self._name, market_type.value, symbol, exc)
             return None
 
+    @staticmethod
+    def _extract_futures_contract_size(client: object, ccxt_symbol: str) -> float:
+        """Convert CCXT linear swap contract counts (MEXC/OKX) into canonical base-coin units."""
+        markets = getattr(client, "markets", None)
+        if not isinstance(markets, dict):
+            return 1.0
+        mkt = markets.get(ccxt_symbol)
+        if not isinstance(mkt, dict):
+            return 1.0
+        if mkt.get("inverse"):
+            return 1.0
+        cs_raw = mkt.get("contractSize")
+        if cs_raw is None:
+            return 1.0
+        try:
+            cs = float(cs_raw)
+            return cs if cs > 0.0 else 1.0
+        except (TypeError, ValueError):
+            return 1.0
+
     async def fetch_orderbook(
         self, symbol: str, market_type: MarketType, depth: int = 20
     ) -> Optional[OrderBookSnapshot]:
@@ -119,15 +139,24 @@ class CCXTExchangeAdapter(ExchangeAdapter):
         ccxt_symbol = self._format_symbol(symbol, market_type)
         try:
             raw = await client.fetch_order_book(ccxt_symbol, limit=depth)
+            contract_size = 1.0
+            if market_type == MarketType.FUTURES:
+                if not getattr(client, "markets", None) and hasattr(client, "load_markets"):
+                    try:
+                        await client.load_markets()
+                    except Exception:
+                        pass
+                contract_size = self._extract_futures_contract_size(client, ccxt_symbol)
+
             bids = [
-                OrderBookLevel(price=float(p), amount=float(a))
-                for p, a in raw.get("bids", [])[:depth]
-                if float(p) > 0.0 and float(a) > 0.0
+                OrderBookLevel(price=float(lv[0]), amount=float(lv[1]) * contract_size)
+                for lv in raw.get("bids", [])[:depth]
+                if len(lv) >= 2 and float(lv[0]) > 0.0 and float(lv[1]) > 0.0
             ]
             asks = [
-                OrderBookLevel(price=float(p), amount=float(a))
-                for p, a in raw.get("asks", [])[:depth]
-                if float(p) > 0.0 and float(a) > 0.0
+                OrderBookLevel(price=float(lv[0]), amount=float(lv[1]) * contract_size)
+                for lv in raw.get("asks", [])[:depth]
+                if len(lv) >= 2 and float(lv[0]) > 0.0 and float(lv[1]) > 0.0
             ]
             if not bids or not asks:
                 return None

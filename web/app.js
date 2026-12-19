@@ -170,9 +170,9 @@ const state = {
   theme: "dark", // Quantum Void 3D (#040711) default per V3.3 Quantum Terminal
   lowGpuMode: localStorage.getItem("tpm_low_gpu") === "1",
   showIndicators: localStorage.getItem("tpm_show_ind") === "1", // Default OFF for maximum lightness; 1-click toggle anytime
-  showOrderflow: localStorage.getItem("tpm_show_of") !== "0", // Default ON: lightweight live CVD + L2 Walls + 22-pair Whale Tape
+  showOrderflow: localStorage.getItem("tpm_show_of") !== "0", // Default ON: lightweight live CVD + L2 Walls + 28-pair Whale Tape
   orderflowTimer: null,
-  orderflowBusy: false,
+  orderflowFetchSeq: 0,
   latestOrderflow: null,
   tvIndSeries: null,
   tvLevelLines: [],
@@ -3978,7 +3978,8 @@ function activeOrderflowSymbol() {
   if (STRATEGIES[state.strategy]?.deck === "dir") {
     return $("dir-symbol")?.value || "BTC/USDT";
   }
-  return state.selectedOpp?.symbol || state.inspector?.currentSymbol || "BTC/USDT";
+  const opp = getSelectedOpp();
+  return (opp && opp.symbol) || state.inspector?.currentSymbol || "BTC/USDT";
 }
 
 function renderOrderflowStrip(data) {
@@ -3991,7 +3992,9 @@ function renderOrderflowStrip(data) {
   const tapeHost = $("of-whale-tape");
   if (!symPill || !wallsHost || !tapeHost) return;
 
-  symPill.textContent = `${data.symbol || "BTC/USDT"} · ${data.tracked_symbols_count || 22} cặp`;
+  const cvdEx = String(data.cvd_exchange || "binance").toUpperCase();
+  const subCnt = Number(data.cvd_subscribed_count || data.tracked_symbols_count || 22);
+  symPill.textContent = `${data.symbol || "BTC/USDT"} · CVD ${cvdEx} (${subCnt} cặp)`;
   const buyPct = Math.max(5, Math.min(95, Math.round(Number(data.buy_ratio_60s ?? 0.5) * 100)));
   if (fill) fill.style.width = `${buyPct}%`;
 
@@ -3999,15 +4002,20 @@ function renderOrderflowStrip(data) {
   const cvd3m = fmtUsdCompact(data.cvd_3m_usd || 0);
   const wNet = fmtUsdCompact(data.whale_net_60s_usd || 0);
   const oiTxt = data.oi_delta_5m_pct != null ? ` · ΔOI ${Number(data.oi_delta_5m_pct) >= 0 ? "+" : ""}${Number(data.oi_delta_5m_pct).toFixed(2)}%` : "";
-  if (met) met.textContent = `Mua ${buyPct}% · CVD60 ${cvd60} · 3p ${cvd3m} · Cá mập ${wNet}${oiTxt}`;
+  if (met) {
+    met.textContent = data.symbol_tracked_for_cvd === false
+      ? `Ngoài luồng WS CVD (${subCnt} cặp) · Đang đọc sổ lệnh L2${oiTxt}`
+      : `Mua ${buyPct}% · CVD60 ${cvd60} · 3p ${cvd3m} · Cá mập ${wNet}${oiTxt}`;
+  }
   if (verd) {
     verd.textContent = data.verdict_vi || "⚪ Đang đồng bộ dòng lệnh...";
     verd.className = `of-verdict ${data.bias === "BULL" ? "pos" : data.bias === "BEAR" ? "neg" : ""}`;
   }
 
-  // Column 2: L2 Orderbook Walls (Top Bid Wall + Top Ask Wall + OBI)
+  // Column 2: L2 Orderbook Walls (contractSize-normalized USD Top Bid/Ask Wall + OBI + exact L2 exchange tag)
   clear(wallsHost);
   const ob = data.orderbook || {};
+  const l2Ex = String(data.l2_exchange || ob.exchange || "mexc").toUpperCase();
   const obi = Number(ob.obi || 0);
   const spr = Number(ob.spread_bps || 0);
   const bidWall = ob.bid_wall;
@@ -4016,24 +4024,24 @@ function renderOrderflowStrip(data) {
     if (askWall) {
       const rAsk = el("div", "of-wall-row wall-ask");
       rAsk.appendChild(el("span", "neg", `Tường BÁN ${fmtPx(askWall.price)}`));
-      rAsk.appendChild(el("span", "", `$${(Number(askWall.usd || 0) / 1000).toFixed(0)}K`));
+      rAsk.appendChild(el("span", "", `$${(Number(askWall.usd || 0) / 1000).toFixed(1)}K`));
       wallsHost.appendChild(rAsk);
     }
     if (bidWall) {
       const rBid = el("div", "of-wall-row wall-bid");
       rBid.appendChild(el("span", "pos", `Tường MUA ${fmtPx(bidWall.price)}`));
-      rBid.appendChild(el("span", "", `$${(Number(bidWall.usd || 0) / 1000).toFixed(0)}K`));
+      rBid.appendChild(el("span", "", `$${(Number(bidWall.usd || 0) / 1000).toFixed(1)}K`));
       wallsHost.appendChild(rBid);
     }
     const rMeta = el("div", "of-wall-row");
-    rMeta.appendChild(el("span", obi >= 0.15 ? "pos" : obi <= -0.15 ? "neg" : "", `OBI ${obi >= 0 ? "+" : ""}${obi.toFixed(2)}`));
-    rMeta.appendChild(el("span", "", `Spread ${spr.toFixed(1)}bps · Bid $${(Number(ob.bid_depth_usd || 0) / 1000).toFixed(0)}K / Ask $${(Number(ob.ask_depth_usd || 0) / 1000).toFixed(0)}K`));
+    rMeta.appendChild(el("span", obi >= 0.15 ? "pos" : obi <= -0.15 ? "neg" : "", `[${l2Ex}] OBI ${obi >= 0 ? "+" : ""}${obi.toFixed(2)}`));
+    rMeta.appendChild(el("span", "", `Spr ${spr.toFixed(1)}bps · B $${(Number(ob.bid_depth_usd || 0) / 1000).toFixed(0)}K / A $${(Number(ob.ask_depth_usd || 0) / 1000).toFixed(0)}K`));
     wallsHost.appendChild(rMeta);
   } else {
-    wallsHost.appendChild(el("div", "of-empty", "Chưa có độ sâu L2 từ sàn — đang kết nối lại..."));
+    wallsHost.appendChild(el("div", "of-empty", `Chưa có độ sâu L2 từ ${l2Ex} — đang kết nối lại...`));
   }
 
-  // Column 3: Global Whale Tape + Liquidations across all 22+ pairs (click any pair to inspect!)
+  // Column 3: Global Whale Tape + Liquidations across all tracked pairs (click any pair to inspect!)
   clear(tapeHost);
   const items = [];
   (Array.isArray(data.global_whales) ? data.global_whales : []).slice(0, 8).forEach((w) => {
@@ -4046,8 +4054,8 @@ function renderOrderflowStrip(data) {
 
   if (!items.length) {
     const statusTxt = data.connected_cvd
-      ? `Đang canh lệnh Cá Mập (≥$${Math.round(Number(data.whale_threshold_usd || 10000) / 1000)}K) & lệnh Cháy trên 22+ cặp...`
-      : "Đang kết nối WebSocket aggTrade & forceOrder 22+ cặp...";
+      ? `Đang canh lệnh Cá Mập (≥$${Math.round(Number(data.whale_threshold_usd || 10000) / 1000)}K) & lệnh Cháy trên ${subCnt} cặp (${cvdEx})...`
+      : `Đang kết nối WebSocket aggTrade & forceOrder (${subCnt} cặp)...`;
     tapeHost.appendChild(el("div", "of-empty", statusTxt));
     return;
   }
@@ -4066,6 +4074,7 @@ function renderOrderflowStrip(data) {
     btn.appendChild(right);
     btn.addEventListener("click", () => {
       if (!it.symbol) return;
+      pauseInspectorTemporarily(25000);
       if ($("sniper-chart-symbol")) {
         ensureSelectHasOption($("sniper-chart-symbol"), it.symbol);
         $("sniper-chart-symbol").value = it.symbol;
@@ -4074,42 +4083,46 @@ function renderOrderflowStrip(data) {
         ensureSelectHasOption($("dir-symbol"), it.symbol);
         $("dir-symbol").value = it.symbol;
       }
-      loadCandlesIntoMainChart("mexc", it.symbol, $("sniper-chart-tf")?.value || "5m");
+      const ex = getCurrentFocusExchange();
+      const tf = state.strategy === "sniper" ? ($("sniper-chart-tf")?.value || "5m") : ($("dir-tf")?.value || "15m");
+      loadCandlesIntoMainChart(ex, it.symbol, tf, true);
       refreshOrderflowStrip(it.symbol);
-      showToast(`Đang soi dòng lệnh ${it.symbol}`);
+      showToast(`Đang soi dòng lệnh ${it.symbol} (${ex.toUpperCase()})`);
     });
     tapeHost.appendChild(btn);
   });
 }
 
 async function refreshOrderflowStrip(symbolOverride = null) {
-  if (!state.showOrderflow || document.hidden || state.orderflowBusy) return;
+  if (!state.showOrderflow || document.hidden) return;
   const sym = symbolOverride || activeOrderflowSymbol();
   if (!sym) return;
-  state.orderflowBusy = true;
+  const ex = getCurrentFocusExchange();
+  const seq = ++state.orderflowFetchSeq;
   try {
-    const data = await apiFetch(`/api/market/orderflow?exchange=mexc&symbol=${encodeURIComponent(sym)}`);
+    const data = await apiFetch(`/api/market/orderflow?exchange=${encodeURIComponent(ex)}&symbol=${encodeURIComponent(sym)}`);
+    if (seq !== state.orderflowFetchSeq) return; // Discard stale response after fast symbol switch!
     state.latestOrderflow = data;
     renderOrderflowStrip(data);
-  } catch (_) {
-  } finally {
-    state.orderflowBusy = false;
-  }
+  } catch (_) { }
 }
 
 async function refreshDedicatedModalOrderflow() {
   const sm = state.signalModal;
   const host = $("scm-orderflow-box");
   if (!sm.open || !sm.sig || !host || document.hidden) return;
+  const targetSym = sm.sig.symbol;
   try {
-    const data = await apiFetch(`/api/market/orderflow?exchange=mexc&symbol=${encodeURIComponent(sm.sig.symbol)}`);
-    if (!sm.open || !$("scm-orderflow-box")) return;
+    const data = await apiFetch(`/api/market/orderflow?exchange=mexc&symbol=${encodeURIComponent(targetSym)}`);
+    if (!sm.open || !sm.sig || sm.sig.symbol !== targetSym || !$("scm-orderflow-box")) return;
     clear(host);
     const sigSide = String(sm.sig.side || "").toUpperCase();
     const aligned = (sigSide === "LONG" && data.bias === "BULL") || (sigSide === "SHORT" && data.bias === "BEAR");
     const opposed = (sigSide === "LONG" && data.bias === "BEAR") || (sigSide === "SHORT" && data.bias === "BULL");
+    const cvdEx = String(data.cvd_exchange || "binance").toUpperCase();
+    const l2Ex = String(data.l2_exchange || data.orderbook?.exchange || "mexc").toUpperCase();
     const head = el("div", "of-head");
-    head.appendChild(el("span", "", `🌊 DÒNG LỆNH LIVE · ${data.symbol}`));
+    head.appendChild(el("span", "", `🌊 DÒNG LỆNH · ${data.symbol} (CVD ${cvdEx} · L2 ${l2Ex})`));
     head.appendChild(
       el(
         "span",
@@ -4127,8 +4140,8 @@ async function refreshDedicatedModalOrderflow() {
     host.appendChild(track);
 
     const ob = data.orderbook || {};
-    const bidW = ob.bid_wall ? `Tường Bid ${fmtPx(ob.bid_wall.price)} ($${(ob.bid_wall.usd / 1000).toFixed(0)}K)` : "Bid —";
-    const askW = ob.ask_wall ? `Tường Ask ${fmtPx(ob.ask_wall.price)} ($${(ob.ask_wall.usd / 1000).toFixed(0)}K)` : "Ask —";
+    const bidW = ob.bid_wall ? `Tường Bid ${fmtPx(ob.bid_wall.price)} ($${(ob.bid_wall.usd / 1000).toFixed(1)}K)` : "Bid —";
+    const askW = ob.ask_wall ? `Tường Ask ${fmtPx(ob.ask_wall.price)} ($${(ob.ask_wall.usd / 1000).toFixed(1)}K)` : "Ask —";
     host.appendChild(
       el(
         "div",
@@ -4136,7 +4149,7 @@ async function refreshDedicatedModalOrderflow() {
         `Mua ${buyPct}% · CVD60 ${fmtUsdCompact(data.cvd_60s_usd)} · Cá mập ${fmtUsdCompact(data.whale_net_60s_usd)} · OBI ${Number(ob.obi || 0) >= 0 ? "+" : ""}${Number(ob.obi || 0).toFixed(2)}`
       )
     );
-    host.appendChild(el("div", "lr-meta mono", `🧱 ${bidW} · ${askW}`));
+    host.appendChild(el("div", "lr-meta mono", `🧱 [${l2Ex}] ${bidW} · ${askW}`));
     host.appendChild(el("div", `of-verdict ${data.bias === "BULL" ? "pos" : data.bias === "BEAR" ? "neg" : ""}`, data.verdict_vi || ""));
 
     const symWhales = Array.isArray(data.symbol_whales) ? data.symbol_whales.slice(0, 3) : [];
