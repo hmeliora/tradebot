@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import csv
+import hashlib
 import hmac
 import io
 import json
@@ -1912,6 +1913,20 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
         return response
 
+    def _is_direct_loopback(request: Request) -> bool:
+        """True ONLY when request arrives directly from local machine (127.0.0.1/::1), never via proxy/LAN."""
+        if (request.headers.get("x-forwarded-for") or "").strip():
+            return False
+        client_ip = (request.client.host if request.client else "") or ""
+        if client_ip not in ("127.0.0.1", "::1"):
+            return False
+        req_host = (request.headers.get("host") or "").split(":", 1)[0].strip().lower()
+        return req_host in ("", "127.0.0.1", "localhost", "::1")
+
+    def _expected_loopback_session_sig() -> str:
+        expected = platform.config.env.dashboard_api_token.encode("utf-8")
+        return hmac.new(expected, b"tpm-loopback-session-v1", hashlib.sha256).hexdigest()
+
     def verify_api_token(
         request: Request,
         x_api_token: Optional[str] = Header(default=None, alias="X-API-Token"),
@@ -1927,30 +1942,41 @@ def create_app(
             )
 
         expected = platform.config.env.dashboard_api_token
-        if not x_api_token or not hmac.compare_digest(x_api_token, expected):
-            dq = auth_failures.setdefault(client_ip, deque(maxlen=20))
-            dq.append(now_m)
-            while dq and (now_m - dq[0]) > 60.0:
-                dq.popleft()
-            if len(dq) >= 10:
-                auth_lockouts[client_ip] = now_m + 60.0
-                dq.clear()
-                platform.repo.add_audit_log(
-                    AuditLogEntry(
-                        level="WARNING",
-                        component="security",
-                        event_type="API_AUTH_LOCKOUT",
-                        message=f"Locked client {client_ip} for 60s after 10 invalid X-API-Token attempts.",
-                    )
-                )
-                raise HTTPException(
-                    status_code=429,
-                    detail="Too many invalid X-API-Token attempts. Locked for 60s.",
-                )
-            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Token header.")
+        # 1. Explicit X-API-Token header (required for remote clients, scripts, and CLI)
+        if x_api_token:
+            if hmac.compare_digest(x_api_token, expected):
+                auth_failures.pop(client_ip, None)
+                auth_lockouts.pop(client_ip, None)
+                return
+        else:
+            # 2. Zero-friction signed HttpOnly+SameSite=Strict session cookie for direct local browser (127.0.0.1 only)
+            sess_cookie = (request.cookies.get("tpm_local_session") or "").strip()
+            if sess_cookie and _is_direct_loopback(request):
+                if hmac.compare_digest(sess_cookie, _expected_loopback_session_sig()):
+                    auth_failures.pop(client_ip, None)
+                    auth_lockouts.pop(client_ip, None)
+                    return
 
-        auth_failures.pop(client_ip, None)
-        auth_lockouts.pop(client_ip, None)
+        dq = auth_failures.setdefault(client_ip, deque(maxlen=20))
+        dq.append(now_m)
+        while dq and (now_m - dq[0]) > 60.0:
+            dq.popleft()
+        if len(dq) >= 10:
+            auth_lockouts[client_ip] = now_m + 60.0
+            dq.clear()
+            platform.repo.add_audit_log(
+                AuditLogEntry(
+                    level="WARNING",
+                    component="security",
+                    event_type="API_AUTH_LOCKOUT",
+                    message=f"Locked client {client_ip} for 60s after 10 invalid X-API-Token attempts.",
+                )
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="Too many invalid X-API-Token attempts. Locked for 60s.",
+            )
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Token header.")
 
     def assert_synthetic_allowed(prefer_live: bool) -> None:
         if prefer_live:
@@ -3562,7 +3588,17 @@ def create_app(
         app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")
 
         @app.get("/")
-        async def serve_dashboard() -> FileResponse:
-            return FileResponse(str(web_dir / "index.html"))
+        async def serve_dashboard(request: Request) -> FileResponse:
+            resp = FileResponse(str(web_dir / "index.html"))
+            # Issue signed HttpOnly + SameSite=Strict session cookie ONLY for direct local machine browsers
+            if _is_direct_loopback(request):
+                resp.set_cookie(
+                    key="tpm_local_session",
+                    value=_expected_loopback_session_sig(),
+                    httponly=True,
+                    samesite="strict",
+                    path="/",
+                )
+            return resp
 
     return app

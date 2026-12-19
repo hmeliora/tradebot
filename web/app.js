@@ -327,8 +327,8 @@ function showToast(msg) {
 
 async function apiFetch(path, options = {}) {
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
-  if (options.auth) headers["X-API-Token"] = state.apiToken;
-  const resp = await fetch(path, { ...options, headers });
+  if (options.auth && state.apiToken) headers["X-API-Token"] = state.apiToken;
+  const resp = await fetch(path, { credentials: "same-origin", ...options, headers });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     if (resp.status === 401 && options.auth) {

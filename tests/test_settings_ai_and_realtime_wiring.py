@@ -1112,6 +1112,51 @@ def test_security_hardening_csrf_origin_and_bruteforce_lockout(tmp_path: Path) -
         assert still_locked.status_code == 429
 
 
+def test_loopback_httponly_session_cookie_security(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    strong_tok = "L" * 32 + "oopbackKey5432"
+    env = EnvSettings(
+        DATABASE_PATH=str(tmp_path / "loopback_cookie.db"),
+        DASHBOARD_API_TOKEN=strong_tok,
+        ALLOW_SYNTHETIC_FALLBACK=False,
+    )
+    app = create_app(config=AppConfig.load(root_dir=root, env=env), enable_background_tasks=False)
+
+    # 1. Direct local browser (127.0.0.1) receives signed HttpOnly+SameSite=Strict cookie on GET /
+    with TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50001)) as local_client:
+        r_page = local_client.get("/")
+        assert r_page.status_code == 200
+        set_cookie = r_page.headers.get("set-cookie", "")
+        assert "tpm_local_session=" in set_cookie
+        assert "httponly" in set_cookie.lower()
+        assert "samesite=strict" in set_cookie.lower()
+        assert strong_tok not in set_cookie  # Never leak raw token into cookie!
+
+        # Same-origin POST works automatically with zero manual copy/paste
+        r_ok = local_client.post(
+            "/api/risk/pause",
+            headers={"Origin": "http://127.0.0.1:8000"},
+            json={"paused": True, "reason": "local-cookie"},
+        )
+        assert r_ok.status_code == 200
+
+        # Cross-origin CSRF attack STILL blocked (403) even with valid cookie!
+        r_csrf = local_client.post(
+            "/api/risk/pause",
+            headers={"Origin": "https://evil.example"},
+            json={"paused": False, "reason": "csrf"},
+        )
+        assert r_csrf.status_code == 403
+
+    # 2. Remote/proxied client (X-Forwarded-For or non-loopback IP) NEVER gets auto-cookie -> 401
+    with TestClient(app, base_url="http://127.0.0.1:8000", client=("192.168.1.55", 50002)) as lan_client:
+        r_lan_page = lan_client.get("/")
+        assert "tpm_local_session=" not in r_lan_page.headers.get("set-cookie", "")
+        r_lan_post = lan_client.post("/api/risk/pause", json={"paused": True, "reason": "lan"})
+        assert r_lan_post.status_code == 401
+
+
+
 
 
 
