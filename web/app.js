@@ -265,7 +265,7 @@ const state = {
   tvCandleSeries: null,
   tvEquitySeries: null,
   ws: null,
-  apiToken: localStorage.getItem("tpm_api_token") || "change-me-local-dev-token",
+  apiToken: localStorage.getItem("tpm_api_token") || "",
 };
 
 function hasAdwinAlert(lrn) {
@@ -330,7 +330,20 @@ async function apiFetch(path, options = {}) {
   if (options.auth) headers["X-API-Token"] = state.apiToken;
   const resp = await fetch(path, { ...options, headers });
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data.detail || `Lỗi ${resp.status}`);
+  if (!resp.ok) {
+    if (resp.status === 401 && options.auth) {
+      setDrawerOpen(true);
+      setTimeout(() => {
+        const inp = $("input-api-token");
+        if (inp) {
+          inp.focus();
+          inp.select();
+        }
+      }, 80);
+      throw new Error("🔒 Cần nhập Mã Bảo Mật API (DASHBOARD_API_TOKEN trong file .env) ở Cài Đặt mục 5!");
+    }
+    throw new Error(data.detail || `Lỗi ${resp.status}`);
+  }
   return data;
 }
 

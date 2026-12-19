@@ -32,7 +32,8 @@ if (-not (Test-Path $VenvPython)) {
 $EnvFile = Join-Path $RootDir ".env"
 if (-not (Test-Path $EnvFile)) {
     Copy-Item (Join-Path $RootDir ".env.example") $EnvFile
-    Write-Host "[Trade Pro Max] Created .env from .env.example (Safe Paper Mode)." -ForegroundColor Green
+    & $VenvPython -c "import secrets; from pathlib import Path; from binhphap.config.settings import atomic_update_env_file; atomic_update_env_file(Path(r'$EnvFile'), {'DASHBOARD_API_TOKEN': secrets.token_urlsafe(36)})"
+    Write-Host "[Trade Pro Max] Created .env with unique strong 48-char DASHBOARD_API_TOKEN." -ForegroundColor Green
 }
 
 Write-Host "[Trade Pro Max] Starting server on http://127.0.0.1:8000 ..." -ForegroundColor Green

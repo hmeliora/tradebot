@@ -1056,6 +1056,63 @@ def test_sniper_outcome_auto_grading_persists_across_restart(tmp_path: Path) -> 
     repo.close()
 
 
+def test_security_hardening_csrf_origin_and_bruteforce_lockout(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    strong_tok = "S" * 32 + "ecretToken9876"
+    env = EnvSettings(
+        DATABASE_PATH=str(tmp_path / "sec_hardening.db"),
+        DASHBOARD_API_TOKEN=strong_tok,
+        ALLOW_SYNTHETIC_FALLBACK=False,
+    )
+    app = create_app(config=AppConfig.load(root_dir=root, env=env), enable_background_tasks=False)
+
+    with TestClient(app) as client:
+        # 1. CSP frame-ancestors 'none' & Permissions-Policy present
+        h = client.get("/api/health")
+        assert h.status_code == 200
+        assert "frame-ancestors 'none'" in h.headers.get("content-security-policy", "")
+        assert "camera=()" in h.headers.get("permissions-policy", "")
+
+        # 2. Cross-origin state-changing write from foreign website MUST be blocked (403 CSRF)
+        csrf_resp = client.post(
+            "/api/risk/pause",
+            headers={"Origin": "https://evil-attacker.example", "X-API-Token": strong_tok},
+            json={"paused": True, "reason": "csrf"},
+        )
+        assert csrf_resp.status_code == 403
+
+        # 3. Same-origin localhost write with valid token succeeds
+        ok_resp = client.post(
+            "/api/risk/pause",
+            headers={"Origin": "http://127.0.0.1:8000", "X-API-Token": strong_tok},
+            json={"paused": True, "reason": "legit"},
+        )
+        assert ok_resp.status_code == 200
+
+        # 4. 10 invalid X-API-Token attempts trigger 60s brute-force lockout (HTTP 429)
+        for attempt in range(9):
+            bad = client.post(
+                "/api/risk/pause",
+                headers={"X-API-Token": f"wrong-token-{attempt}"},
+                json={"paused": False, "reason": "brute"},
+            )
+            assert bad.status_code == 401
+        locked = client.post(
+            "/api/risk/pause",
+            headers={"X-API-Token": "wrong-token-10"},
+            json={"paused": False, "reason": "brute"},
+        )
+        assert locked.status_code == 429
+        # Even a valid token is temporarily locked out during the 60s window
+        still_locked = client.post(
+            "/api/risk/pause",
+            headers={"X-API-Token": strong_tok},
+            json={"paused": False, "reason": "after-lock"},
+        )
+        assert still_locked.status_code == 429
+
+
+
 
 
 

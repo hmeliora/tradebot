@@ -1875,24 +1875,82 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.platform = platform
+    auth_failures: Dict[str, Deque[float]] = {}
+    auth_lockouts: Dict[str, float] = {}
 
     @app.middleware("http")
     async def add_security_and_cache_headers(
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
+        # CSRF / Cross-Origin write guard: block state-changing API calls originating from foreign websites
+        if request.url.path.startswith("/api/") and request.method.upper() in ("POST", "PUT", "DELETE", "PATCH"):
+            origin = (request.headers.get("origin") or "").strip()
+            if origin:
+                from urllib.parse import urlparse
+
+                parsed = urlparse(origin)
+                req_host = (request.headers.get("host") or "").split(":", 1)[0].strip().lower()
+                orig_host = (parsed.hostname or "").strip().lower()
+                allowed_hosts = {"127.0.0.1", "localhost", "::1"}
+                if req_host:
+                    allowed_hosts.add(req_host)
+                if parsed.scheme not in ("http", "https") or orig_host not in allowed_hosts:
+                    return Response(
+                        content=json.dumps({"detail": "Cross-origin write request blocked by CSRF guard."}),
+                        status_code=403,
+                        media_type="application/json",
+                    )
+
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
 
-    def verify_api_token(x_api_token: Optional[str] = Header(default=None, alias="X-API-Token")) -> None:
+    def verify_api_token(
+        request: Request,
+        x_api_token: Optional[str] = Header(default=None, alias="X-API-Token"),
+    ) -> None:
+        client_ip = (request.client.host if request.client else "local") or "local"
+        now_m = time.monotonic()
+        locked_until = auth_lockouts.get(client_ip, 0.0)
+        if locked_until > now_m:
+            retry_s = max(1, int(locked_until - now_m))
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many invalid X-API-Token attempts. Locked for {retry_s}s.",
+            )
+
         expected = platform.config.env.dashboard_api_token
         if not x_api_token or not hmac.compare_digest(x_api_token, expected):
+            dq = auth_failures.setdefault(client_ip, deque(maxlen=20))
+            dq.append(now_m)
+            while dq and (now_m - dq[0]) > 60.0:
+                dq.popleft()
+            if len(dq) >= 10:
+                auth_lockouts[client_ip] = now_m + 60.0
+                dq.clear()
+                platform.repo.add_audit_log(
+                    AuditLogEntry(
+                        level="WARNING",
+                        component="security",
+                        event_type="API_AUTH_LOCKOUT",
+                        message=f"Locked client {client_ip} for 60s after 10 invalid X-API-Token attempts.",
+                    )
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many invalid X-API-Token attempts. Locked for 60s.",
+                )
             raise HTTPException(status_code=401, detail="Invalid or missing X-API-Token header.")
+
+        auth_failures.pop(client_ip, None)
+        auth_lockouts.pop(client_ip, None)
 
     def assert_synthetic_allowed(prefer_live: bool) -> None:
         if prefer_live:
