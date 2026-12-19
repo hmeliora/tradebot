@@ -41,12 +41,44 @@ $PrevCommit = (git rev-parse HEAD).Trim()
 $ReqPath = Join-Path $RootDir "requirements.txt"
 $PrevReqHash = if (Test-Path $ReqPath) { (Get-FileHash $ReqPath -Algorithm SHA256).Hash } else { "" }
 
-# 2. Fetch latest commit metadata from GitHub
+# 2. Fetch latest commit metadata from GitHub (auto-prompts 1-time Read-Only Token if Private)
 Write-Host "[1/5] Checking GitHub (origin/$Branch)..." -ForegroundColor Cyan
-git fetch origin $Branch
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "git fetch failed. Check network or GitHub credentials."
-    exit 1
+$env:GIT_TERMINAL_PROMPT = "0"
+$OldEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+git -c credential.helper= fetch origin $Branch 2>$null
+$FetchCode = $LASTEXITCODE
+$ErrorActionPreference = $OldEap
+
+if ($FetchCode -ne 0) {
+    $OriginUrl = (git remote get-url origin).Trim()
+    if ($OriginUrl -match "^https://([^@/]+@)?(github\.com/([^/]+)/(.+))$") {
+        $RepoPath = $Matches[2]
+        $RepoOwner = $Matches[3]
+        Write-Host ""
+        Write-Host "[AUTH] Repo Private can dan GitHub Read-Only Token 1 LAN DUY NHAT (se tu nho vinh vien):" -ForegroundColor Yellow
+        $RawToken = Read-Host "Dan token (github_pat_...) roi bam Enter"
+        $CleanToken = ($RawToken -replace "\s+", "").Trim()
+        if (-not $CleanToken) {
+            Write-Host "[CANCELLED] Chua nhap token. Khong thay doi gi." -ForegroundColor Red
+            exit 1
+        }
+        $NewUrl = "https://${RepoOwner}:${CleanToken}@${RepoPath}"
+        git remote set-url origin $NewUrl
+        $ErrorActionPreference = "Continue"
+        git -c credential.helper= fetch origin $Branch
+        $RetryCode = $LASTEXITCODE
+        $ErrorActionPreference = $OldEap
+        if ($RetryCode -ne 0) {
+            git remote set-url origin $OriginUrl
+            Write-Host "[ERROR] Token khong dung hoac chua cap quyen Contents: Read-only cho repo nay!" -ForegroundColor Red
+            exit 1
+        }
+        Write-Host "[OK] Da luu token chi-doc thanh cong! Tu lan sau bam dup la tu update luon!" -ForegroundColor Green
+    } else {
+        Write-Error "git fetch failed. Check network or GitHub remote URL."
+        exit 1
+    }
 }
 
 $RemoteCommit = (git rev-parse "origin/$Branch").Trim()
@@ -60,7 +92,7 @@ git log --oneline "$PrevCommit..origin/$Branch"
 
 # 3. Fast-forward pull (never creates surprise merge commits)
 Write-Host "[3/5] Pulling latest code (git pull --ff-only)..." -ForegroundColor Cyan
-git pull --ff-only origin $Branch
+git -c credential.helper= pull --ff-only origin $Branch
 if ($LASTEXITCODE -ne 0) {
     Write-Error "git pull --ff-only failed. Please inspect branch divergence."
     exit 1
