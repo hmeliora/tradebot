@@ -545,12 +545,12 @@ class TradingPlatform:
         # Native Telegram `/` popup menu (auto-synced via setMyCommands)
         self.telegram.set_menu_commands(
             [
-                {"command": "scan", "description": "⚡ Quét ngay 22 cặp (6 bài M1–M5 A+)"},
+                {"command": "scan", "description": "⚡ Quét ngay 22+ cặp (13 bài Quant M1–M5)"},
                 {"command": "pulse", "description": "🤖 AI nhận định nhanh toàn thị trường & 3 kèo sáng"},
                 {"command": "watch", "description": "👀 Xem kèo đang QUAN SÁT & lý do chưa vào"},
                 {"command": "why", "description": "🧠 Giải trình AI cho 1 cặp (vd: /why SOL)"},
                 {"command": "news", "description": "📰 Check Bão Tin & Lịch Mỹ (CPI/FOMC/Hack)"},
-                {"command": "score", "description": "🏆 Xem Win-Rate thật của 6 bài Sniper"},
+                {"command": "score", "description": "🏆 Xem Win-Rate thật của 13 bài Quant Sniper"},
                 {"command": "sniper", "description": "🎯 Bật/Tắt/Xem Sniper (/sniper on|off)"},
                 {"command": "status", "description": "📡 Tổng quan Bot, WebSocket, Cháy 60s & AI"},
                 {"command": "top", "description": "💎 Top 5 kèo Funding / Chênh lệch 5 sàn"},
@@ -569,7 +569,7 @@ class TradingPlatform:
             "✅ TRADE PRO MAX AI — MENU LỆNH PRODUCTION\n"
             f"• Chế độ: {self.router.mode.value.upper()} | Sniper A+: {sniper_state} | AI: {ai_tag}\n\n"
             "📌 Lệnh hay dùng (bấm / để chọn nhanh):\n"
-            "• /scan — Quét ngay 22 cặp (6 bài M1–M5 A+)\n"
+            "• /scan — Quét ngay 22+ cặp (13 bài Quant M1–M5)\n"
             "• /pulse — AI nhận định nhanh toàn cảnh thị trường\n"
             "• /watch — Xem kèo đang QUAN SÁT & lý do đứng ngoài\n"
             "• /why SOL — Giải trình chi tiết AI về 1 cặp coin\n"
@@ -1374,7 +1374,8 @@ class TradingPlatform:
                     )
             sig_dict = _serialize_sniper(sig, is_a_plus=True, sent_tg=sent_tg)
             serialized.append(sig_dict)
-            self.repo.save_sniper_signal(sig_dict, dedup_window_minutes=5)
+            canon_id = self.repo.save_sniper_signal(sig_dict, dedup_window_minutes=5)
+            self.sniper_tracker.drop_duplicate(sig.signal_id, canon_id)
 
         # Persist ALL strong >=70pt setups and also dispatch clean Grade-A (>= SNIPER_TELEGRAM_MIN_SCORE) to Telegram
         min_tg_score = max(70.0, float(self.config.env.sniper_telegram_min_score))
@@ -1409,7 +1410,8 @@ class TradingPlatform:
             sig_dict = _serialize_sniper(sig, is_a_plus=False, sent_tg=sent_tg)
             if sent_tg:
                 serialized.append(sig_dict)
-            self.repo.save_sniper_signal(sig_dict, dedup_window_minutes=5)
+            canon_id = self.repo.save_sniper_signal(sig_dict, dedup_window_minutes=5)
+            self.sniper_tracker.drop_duplicate(sig.signal_id, canon_id)
             persisted_70_new += 1
 
         sniper_days = max(1, int(self.config.env.sniper_journal_retention_days))
@@ -1627,7 +1629,7 @@ class TradingPlatform:
     async def _cmd_scan(self) -> str:
         signals = await self.run_manual_sniper_scan_once(prefer_live=True, dispatch_telegram=False)
         if signals:
-            lines = [f"🏆 PHÁT HIỆN {len(signals)} KÈO HẠNG A+ (≥80đ):"]
+            lines = [f"🏆 PHÁT HIỆN {len(signals)} KÈO SNIPER (≥70đ):"]
             for s in signals[:2]:
                 prev = str(s.get("telegram_preview") or "")
                 if prev:
@@ -1635,7 +1637,7 @@ class TradingPlatform:
             return "\n\n".join(lines)
         watch_rows = [r for r in self.recent_sniper_scan_log if r.get("decision_action") == "QUAN SÁT"][:4]
         lines = [
-            f"🔍 Đã quét xong {len(self.recent_sniper_scan_log)} cặp (6 bài M1/M3/M5):",
+            f"🔍 Đã quét xong {len(self.recent_sniper_scan_log)} cặp (13 bài Quant M1/M3/M5):",
             self.last_sniper_abstention_vi,
         ]
         if watch_rows:
@@ -2733,7 +2735,7 @@ def create_app(
 
         live_ping = (
             f"✅ [PRODUCTION CONNECTED] Trade Pro Max AI (@{bot_username})\n"
-            f"• Đã bật 6 bài Sniper M1–M5 (chuẩn A+ ≥80đ · tự lọc tin CPI/FOMC/Hack)\n"
+            f"• Đã bật 13 bài Quant Sniper M1–M5 (bắn kèo ≥70đ · A+ ≥80đ · tự lọc tin CPI/FOMC/Hack)\n"
             f"• Chat ID: {chat_id} | Chế độ: {platform.router.mode.value.upper()}\n"
             "• Bấm nút Menu (/) để chọn nhanh 14 lệnh (/scan, /pulse, /watch, /why BTC, /news, /status...)."
         )

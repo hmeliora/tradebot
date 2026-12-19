@@ -835,10 +835,10 @@ class SQLiteRepository(StorageRepository):
     # --- Persistent Manual Sniper >=70pt Signal Journal (Never wiped on next scan or restart) ---
     def save_sniper_signal(
         self, signal_dict: Dict[str, Any], dedup_window_minutes: int = 5
-    ) -> None:
+    ) -> Optional[str]:
         score = float(signal_dict.get("confluence_score") or 0.0)
         if score < 70.0:
-            return
+            return None
         sig_id = str(signal_dict.get("signal_id") or "").strip()
         sym = str(signal_dict.get("symbol") or "").upper().strip()
         setup = str(signal_dict.get("setup_name") or "").strip()
@@ -847,7 +847,7 @@ class SQLiteRepository(StorageRepository):
         grade = str(signal_dict.get("grade") or ("A+" if score >= 80.0 else "A")).strip()
         created_iso = str(signal_dict.get("created_at") or datetime.now(timezone.utc).isoformat())
         if not (sig_id and sym and setup and side):
-            return
+            return None
 
         payload = dict(signal_dict)
         payload["confluence_score"] = round(score, 1)
@@ -882,7 +882,7 @@ class SQLiteRepository(StorageRepository):
                             (tf, round(score, 1), grade, json.dumps(payload, ensure_ascii=False), prev_id),
                         )
                         conn.commit()
-                    return
+                    return prev_id
 
             conn.execute(
                 """
@@ -908,6 +908,7 @@ class SQLiteRepository(StorageRepository):
                 ),
             )
             conn.commit()
+            return sig_id
 
     def prune_expired_sniper_signals(self, retention_days: int = 5) -> int:
         """Delete persisted Sniper signals older than `retention_days` days."""

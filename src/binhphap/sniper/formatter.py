@@ -23,6 +23,19 @@ _SETUP_LABELS = {
 }
 
 
+def _fmt_px(value: float) -> str:
+    """Format price without scientific notation (e.g. PEPE 0.00000912 stays readable for manual MEXC entry)."""
+    v = float(value or 0.0)
+    av = abs(v)
+    if av == 0.0:
+        return "0"
+    if av < 0.001:
+        return f"{v:.8f}".rstrip("0").rstrip(".")
+    if av < 1.0:
+        return f"{v:.6f}".rstrip("0").rstrip(".")
+    return f"{v:g}"
+
+
 def format_sniper_telegram_message(signal: SniperSignal) -> str:
     """Format an actionable 2-second manual MEXC 0%-fee fast-scalp alert (strictly separated from Auto-Bot)."""
     side_tag = "🟢 LONG" if signal.side.upper() == "LONG" else "🔴 SHORT"
@@ -48,18 +61,18 @@ def format_sniper_telegram_message(signal: SniperSignal) -> str:
         f"{side_tag} {signal.symbol} | Khung {signal.timeframe.upper()} | Bẩy {signal.suggested_leverage:.0f}x Isolated",
         f"Bài đánh: {setup_label} (Tin cậy {signal.confidence_score * 100:.0f}%)",
         "",
-        f"🎯 Vùng Limit: {signal.entry_low:g} – {signal.entry_high:g}",
-        f"🚫 Không đuổi quá: {signal.max_chase_price:g} | ⏳ Hết hạn: {signal.ttl_seconds}s",
-        f"🛡 Hard SL: {signal.stop_loss:g} ({sl_sign}{signal.sl_distance_pct:.2f}%)",
-        f"💰 TP1 (chốt {tp1_pct}% → Kéo SL hòa vốn): {signal.tp1:g} ({tp_sign}{signal.tp1_distance_pct:.2f}% · ~+{roe1:.1f}% ROE · 1:{signal.rr_tp1:.2f})",
-        f"🚀 TP2 (chốt {tp2_pct}%): {signal.tp2:g} ({tp_sign}{signal.tp2_distance_pct:.2f}% · ~+{roe2:.1f}% ROE · 1:{signal.rr_tp2:.2f})",
+        f"🎯 Vùng Limit: {_fmt_px(signal.entry_low)} – {_fmt_px(signal.entry_high)}",
+        f"🚫 Không đuổi quá: {_fmt_px(signal.max_chase_price)} | ⏳ Hết hạn: {signal.ttl_seconds}s",
+        f"🛡 Hard SL: {_fmt_px(signal.stop_loss)} ({sl_sign}{signal.sl_distance_pct:.2f}%)",
+        f"💰 TP1 (chốt {tp1_pct}% → Kéo SL hòa vốn): {_fmt_px(signal.tp1)} ({tp_sign}{signal.tp1_distance_pct:.2f}% · ~+{roe1:.1f}% ROE · 1:{signal.rr_tp1:.2f})",
+        f"🚀 TP2 (chốt {tp2_pct}%): {_fmt_px(signal.tp2)} ({tp_sign}{signal.tp2_distance_pct:.2f}% · ~+{roe2:.1f}% ROE · 1:{signal.rr_tp2:.2f})",
         f"⏱ Time-Exit: Quá {signal.time_exit_minutes} phút đi ngang -> đóng thoát vốn",
         "",
         f"⚖️ Quản trị vốn (MEXC Web 0% · Isolated · Thanh lý xa >= 5x SL):",
         f"  • Rủi ro {signal.risk_pct:.2f}% vốn -> Size ~${signal.suggested_notional_usd:,.0f} (Margin ~${signal.suggested_margin_usd:,.0f})",
     ]
     if signal.mexc_ref_price is not None:
-        lines.append(f"  • Giá tham chiếu MEXC: {signal.mexc_ref_price:g}")
+        lines.append(f"  • Giá tham chiếu MEXC: {_fmt_px(signal.mexc_ref_price)}")
 
     cvd_usd = float(getattr(signal, "cvd_60s_usd", 0.0) or 0.0)
     cvd_buy = float(getattr(signal, "cvd_buy_ratio_60s", 0.5) or 0.5)
@@ -72,7 +85,7 @@ def format_sniper_telegram_message(signal: SniperSignal) -> str:
     oi_part = f" · ΔOI 5m {oi_d:+.2f}%" if oi_d is not None else ""
     pdh_v = getattr(signal, "pdh_price", None)
     pdl_v = getattr(signal, "pdl_price", None)
-    lvl_part = f" · PDH {pdh_v:g}/PDL {pdl_v:g}" if (pdh_v and pdl_v) else ""
+    lvl_part = f" · PDH {_fmt_px(pdh_v)}/PDL {_fmt_px(pdl_v)}" if (pdh_v and pdl_v) else ""
     lines.append(
         f"📡 Bối cảnh: BTC z={signal.btc_15m_zscore:+.2f} ({signal.btc_shock_state}) · OBI {signal.obi:+.2f}{cvd_part}{oi_part}{lvl_part} · {signal.session_label}"
     )

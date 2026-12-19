@@ -998,6 +998,61 @@ def test_sniper_outcome_auto_grading_persists_across_restart(tmp_path: Path) -> 
     sc = tracker2.get_scorecard()
     assert sc.evaluated_count == 1
     assert sc.overall_win_rate_pct == 100.0
+
+    # Verify 5-min dedup returns canonical signal_id & PEPE sub-cent price never prints scientific notation
+    from binhphap.sniper.formatter import format_sniper_telegram_message
+    from binhphap.sniper.models import SniperSignal
+
+    canon_id = repo.save_sniper_signal(
+        {
+            "signal_id": "snp_pepe_1",
+            "symbol": "PEPE/USDT",
+            "setup_name": "FVG_VWAP_MITIGATION",
+            "side": "LONG",
+            "timeframe": "3m",
+            "confluence_score": 78.0,
+            "grade": "A",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        },
+        dedup_window_minutes=5,
+    )
+    dup_id = repo.save_sniper_signal(
+        {
+            "signal_id": "snp_pepe_2",
+            "symbol": "PEPE/USDT",
+            "setup_name": "FVG_VWAP_MITIGATION",
+            "side": "LONG",
+            "timeframe": "3m",
+            "confluence_score": 81.0,
+            "grade": "A+",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        },
+        dedup_window_minutes=5,
+    )
+    assert canon_id == "snp_pepe_1" and dup_id == "snp_pepe_1"
+
+    pepe_sig = SniperSignal(
+        symbol="PEPE/USDT",
+        timeframe="3m",
+        setup_name="FVG_VWAP_MITIGATION",
+        side="LONG",
+        entry_low=0.00000912,
+        entry_high=0.00000915,
+        max_chase_price=0.00000918,
+        stop_loss=0.00000904,
+        tp1=0.00000922,
+        tp2=0.00000931,
+        sl_distance_pct=0.88,
+        tp1_distance_pct=0.92,
+        tp2_distance_pct=1.85,
+        rr_tp1=1.0,
+        rr_tp2=2.0,
+        confluence_score=81.0,
+        grade="A+",
+    )
+    pepe_msg = format_sniper_telegram_message(pepe_sig)
+    assert "0.00000912" in pepe_msg
+    assert "e-06" not in pepe_msg.lower()
     repo.close()
 
 

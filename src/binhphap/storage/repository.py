@@ -120,8 +120,8 @@ class StorageRepository(ABC):
     # --- Persistent Manual Sniper >=70pt Signal Log (Never auto-wiped across scans/restarts) ---
     def save_sniper_signal(
         self, signal_dict: Dict[str, object], dedup_window_minutes: int = 5
-    ) -> None:
-        """Persist a qualifying (>=70pt) Sniper signal (optional override)."""
+    ) -> Optional[str]:
+        """Persist a qualifying (>=70pt) Sniper signal and return canonical signal_id."""
         return None
 
     def list_sniper_signals(

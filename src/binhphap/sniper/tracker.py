@@ -141,6 +141,11 @@ class SniperHitRateTracker:
         """Return live tracked outcome for a signal_id if present."""
         return self._records.get(signal_id)
 
+    def drop_duplicate(self, duplicate_id: str, canonical_id: Optional[str]) -> None:
+        """Remove a short-window duplicate record when SQLite merged it into `canonical_id`."""
+        if canonical_id and duplicate_id and duplicate_id != canonical_id:
+            self._records.pop(duplicate_id, None)
+
     def _prune(self) -> None:
         if len(self._records) <= self.max_records:
             return

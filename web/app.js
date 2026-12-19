@@ -308,8 +308,10 @@ function fmtSignedUsd(val) {
 function fmtPx(val) {
   const n = Number(val || 0);
   if (n === 0) return "0";
-  if (n >= 1000) return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
-  if (n >= 1) return n.toFixed(4);
+  const abs = Math.abs(n);
+  if (abs >= 1000) return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  if (abs >= 1) return n.toFixed(4);
+  if (abs < 0.001) return n.toFixed(8);
   return n.toFixed(6);
 }
 
@@ -971,7 +973,7 @@ async function runAutonomousInspectorStep() {
       const liqTxt = liqUsd >= 1000 ? ` · Cháy 60s $${(liqUsd / 1000).toFixed(0)}K` : "";
       const pxTxt = loaded2 && loaded2.last_price ? `$${fmtPx(loaded2.last_price)}` : "";
       setInspectorHud(
-        `🧠 [2/3] ${target.symbol} ${pxTxt} · Khung M5 · OBI ${obiVal >= 0 ? "+" : ""}${obiVal.toFixed(2)}${liqTxt} · 6 bài Sniper`,
+        `🧠 [2/3] ${target.symbol} ${pxTxt} · Khung M5 · OBI ${obiVal >= 0 ? "+" : ""}${obiVal.toFixed(2)}${liqTxt} · 13 bài Quant`,
         `Soi ${target.symbol} [2/3]: Khung M5 (Quét râu / Nén / ORB / VWAP)`
       );
       renderSniperDeck();
@@ -2390,11 +2392,11 @@ class ChartAITradingOverlay {
             const tier = sc >= 80 && sig.grade !== "REJECTED" ? "🏆 A+" : `🔥 ${sc}đ`;
             badge.textContent = `${tier} · ${sig.symbol} ${viSide(sig.side)} (${sig.suggested_leverage}×) · Vào ${fmtPx(sig.entry_low)}–${fmtPx(sig.entry_high)} | TP1 ${fmtPx(sig.tp1)} | SL ${fmtPx(sig.stop_loss)}`;
           } else {
-            badge.textContent = state.liveScanNote || `⚛ QUANT SCAN · ${curChartSym || "22 CẶP"} · 8 BÀI M1–M5 (${savedCnt} KÈO ≥70đ)`;
+            badge.textContent = state.liveScanNote || `⚛ QUANT SCAN · ${curChartSym || "22 CẶP"} · 13 BÀI QUANT (${savedCnt} KÈO ≥70đ)`;
           }
         }
       } else if (badge) {
-        badge.textContent = state.liveScanNote || "⚛ QUANT SCAN · 22 CẶP · 8 BÀI M1–M5 (BINARY GATE 0/1)";
+        badge.textContent = state.liveScanNote || "⚛ QUANT SCAN · 22+ CẶP · 13 BÀI QUANT (BINARY GATE 0/1)";
       }
     } else {
       const meta = STRATEGIES[state.strategy];
@@ -5253,7 +5255,7 @@ function renderSniperDeck() {
     const quietFoot = el(
       "div",
       "lr-meta mono",
-      "Chưa xuất hiện kèo ≥70đ nào. Ngay khi 1 trong 8 bài đạt ≥70đ sẽ tự lưu cố định tại đây (không bị xóa) để bạn bấm xem biểu đồ & TP/SL!"
+      "Chưa xuất hiện kèo ≥70đ nào. Ngay khi 1 trong 13 bài Quant đạt ≥70đ sẽ tự lưu 5 ngày tại đây & bắn Telegram để bạn bấm xem biểu đồ & TP/SL!"
     );
     quietFoot.style.padding = "8px 12px";
     quietFoot.style.opacity = "0.78";
@@ -5481,7 +5483,7 @@ function updateKineticOverlay() {
     big.textContent = sel ? `${sel.suggested_leverage}× ISO` : (enabled ? "SNIPER ON" : "SNIPER OFF");
     cap.textContent = sel
       ? `${sel.symbol} · ${viSide(sel.side)} · ${sel.timeframe}`
-      : `${curSym} · ${(state.inspector.currentTf || "5m").toUpperCase()} · 9 BÀI A+`;
+      : `${curSym} · ${(state.inspector.currentTf || "5m").toUpperCase()} · 13 BÀI QUANT`;
     pill.textContent = enabled ? "ĐANG CANH" : "CHỜ BẬT";
     pill.className = `lux-pill mono ${enabled ? "pill-pass" : "pill-warn"}`;
     [
@@ -5512,8 +5514,8 @@ function updateKineticOverlay() {
       },
       {
         agent_name: "EXECUTOR",
-        vote: curScore >= 80 ? "YES" : "CAUTION",
-        reason: "AI Bull vs Bear duyệt cuối → Chỉ bắn Telegram bấm tay MEXC 0% khi ≥80đ.",
+        vote: curScore >= 70 ? "YES" : "CAUTION",
+        reason: "AI Bull vs Bear duyệt cuối → Bắn Telegram MEXC 0% từ ≥70đ (A+ ≥80đ mạnh · A 70–79đ nhẹ vốn).",
       },
     ].forEach((v) => appendAgentChip(strip, v, weights));
     return;
