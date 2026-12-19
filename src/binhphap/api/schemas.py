@@ -49,7 +49,7 @@ class SettingsUpdateRequest(BaseModel):
     telegram_allowed_user_ids: Optional[str] = Field(default=None, max_length=256)
     sniper_alerts_enabled: Optional[bool] = None
     sniper_symbols: Optional[str] = Field(default=None, max_length=512)
-    sniper_max_alerts_per_hour: Optional[int] = Field(default=None, ge=1, le=30)
+    sniper_max_alerts_per_hour: Optional[int] = Field(default=None, ge=0, le=500)
     sniper_symbol_cooldown_seconds: Optional[int] = Field(default=None, ge=60, le=3600)
 
     # Block 2: Exchange API Keys (optional; Withdraw MUST be OFF)

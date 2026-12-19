@@ -75,11 +75,43 @@ def canonical_to_raw_usdt(symbol: str) -> str:
 
 
 def whale_trade_threshold_usd(symbol: str) -> float:
-    """Adaptive whale print threshold: $40k for BTC/ETH majors, $10k for altcoins."""
+    """Institutional 4-tier whale/sweep threshold scaled by real futures liquidity."""
     norm = normalize_exchange_symbol(symbol)
-    if norm in ("BTC/USDT", "ETH/USDT"):
-        return 40_000.0
-    return 10_000.0
+    if norm == "BTC/USDT":
+        return 80_000.0
+    if norm == "ETH/USDT":
+        return 60_000.0
+    if norm in ("SOL/USDT", "XRP/USDT", "BNB/USDT", "DOGE/USDT", "SUI/USDT", "AVAX/USDT", "LINK/USDT", "PEPE/USDT"):
+        return 25_000.0
+    return 15_000.0
+
+
+def mega_whale_threshold_usd(symbol: str) -> float:
+    """Mega-whale institutional block/sweep threshold."""
+    norm = normalize_exchange_symbol(symbol)
+    if norm == "BTC/USDT":
+        return 350_000.0
+    if norm == "ETH/USDT":
+        return 250_000.0
+    if norm in ("SOL/USDT", "XRP/USDT", "BNB/USDT", "DOGE/USDT", "SUI/USDT", "AVAX/USDT", "LINK/USDT", "PEPE/USDT"):
+        return 100_000.0
+    return 60_000.0
+
+
+class WhaleSweepEvent(BaseModel):
+    """Institutional single block or 350ms aggregated multi-tick directional sweep."""
+
+    sweep_id: str
+    exchange: str = "binance"
+    symbol: str
+    is_buy_aggressor: bool
+    price: float  # end/latest execution price
+    start_price: float = 0.0
+    notional_usd: float
+    fills_count: int = 1
+    impact_bps: float = 0.0
+    tier: str = "WHALE"  # 'WHALE' | 'SWEEP' | 'MEGA' | 'MEGA_SWEEP'
+    timestamp: datetime = Field(default_factory=_utc_now)
 
 
 class LiquidationEvent(BaseModel):
@@ -418,8 +450,12 @@ class RealtimeMarketStream:
         self._tickers: Dict[str, RealtimeTickerPoint] = {}
         self._dirty_tickers: Dict[str, RealtimeTickerPoint] = {}
         self._trades_by_symbol: Dict[str, Deque[Tuple[float, float]]] = {}
-        self._whales_global: Deque[AggTradeEvent] = deque(maxlen=120)
-        self._whales_by_symbol: Dict[str, Deque[AggTradeEvent]] = {}
+        self._whales_global: Deque[WhaleSweepEvent] = deque(maxlen=150)
+        self._whales_by_symbol: Dict[str, Deque[WhaleSweepEvent]] = {}
+        self._active_sweeps: Dict[str, Dict[str, Any]] = {}
+        self._sweep_seq: int = 0
+        self.sweep_window_seconds: float = 0.35
+        self.whale_tape_ttl_seconds: float = 900.0
 
         self._running: bool = False
         self._connected_liq: bool = False
@@ -517,10 +553,47 @@ class RealtimeMarketStream:
         self._last_ticker_at = _ensure_utc(merged.updated_at)
         return merged
 
+    def _classify_whale_tier(self, symbol: str, total_usd: float, fills_count: int) -> str:
+        is_mega = total_usd >= mega_whale_threshold_usd(symbol)
+        is_sweep = fills_count >= 2
+        if is_mega and is_sweep:
+            return "MEGA_SWEEP"
+        if is_mega:
+            return "MEGA"
+        if is_sweep:
+            return "SWEEP"
+        return "WHALE"
+
+    def _upsert_whale_sweep(self, sym: str, sweep_ev: WhaleSweepEvent) -> None:
+        """Insert or update an in-progress institutional sweep in-place (zero duplicate spam, <50ms latency)."""
+        wdq = self._whales_by_symbol.get(sym)
+        if wdq is None:
+            wdq = deque(maxlen=45)
+            self._whales_by_symbol[sym] = wdq
+
+        updated_sym = False
+        for idx in range(len(wdq) - 1, max(-1, len(wdq) - 6), -1):
+            if wdq[idx].sweep_id == sweep_ev.sweep_id:
+                wdq[idx] = sweep_ev
+                updated_sym = True
+                break
+        if not updated_sym:
+            wdq.append(sweep_ev)
+
+        updated_glob = False
+        for idx in range(len(self._whales_global) - 1, max(-1, len(self._whales_global) - 12), -1):
+            if self._whales_global[idx].sweep_id == sweep_ev.sweep_id:
+                self._whales_global[idx] = sweep_ev
+                updated_glob = True
+                break
+        if not updated_glob:
+            self._whales_global.append(sweep_ev)
+
     def ingest_trade(self, event: AggTradeEvent) -> None:
-        """Record a real-time aggressive trade into bounded 180s CVD ring buffer."""
+        """Record aggressive trade into 180s CVD ring buffer & aggregate 350ms same-side institutional sweeps."""
         sym = normalize_exchange_symbol(event.symbol)
-        ts_sec = _ensure_utc(event.timestamp).timestamp()
+        ev_dt = _ensure_utc(event.timestamp)
+        ts_sec = ev_dt.timestamp()
         signed_usd = event.notional_usd if event.is_buy_aggressor else -event.notional_usd
         dq = self._trades_by_symbol.get(sym)
         if dq is None:
@@ -534,15 +607,54 @@ class RealtimeMarketStream:
         while len(dq) > 4000:
             dq.popleft()
 
-        # Track significant Whale / Large Aggressive Prints across all 22+ symbols (0 extra WS/REST)
-        if event.notional_usd >= whale_trade_threshold_usd(sym):
-            norm_ev = event if event.symbol == sym else event.model_copy(update={"symbol": sym})
-            self._whales_global.append(norm_ev)
-            wdq = self._whales_by_symbol.get(sym)
-            if wdq is None:
-                wdq = deque(maxlen=35)
-                self._whales_by_symbol[sym] = wdq
-            wdq.append(norm_ev)
+        # Institutional 350ms Sweep Aggregator: merges split market-order fills in the same direction
+        acc = self._active_sweeps.get(sym)
+        if (
+            acc is not None
+            and acc["is_buy"] == event.is_buy_aggressor
+            and 0.0 <= (ts_sec - float(acc["last_ts"])) <= self.sweep_window_seconds
+        ):
+            acc["total_usd"] = float(acc["total_usd"]) + event.notional_usd
+            acc["fills_count"] = int(acc["fills_count"]) + 1
+            acc["end_price"] = event.price
+            acc["last_ts"] = ts_sec
+            acc["last_dt"] = ev_dt
+        else:
+            self._sweep_seq += 1
+            acc = {
+                "sweep_id": f"swp_{self._sweep_seq}",
+                "exchange": event.exchange,
+                "is_buy": event.is_buy_aggressor,
+                "start_price": event.price,
+                "end_price": event.price,
+                "total_usd": event.notional_usd,
+                "fills_count": 1,
+                "last_ts": ts_sec,
+                "last_dt": ev_dt,
+            }
+            self._active_sweeps[sym] = acc
+
+        thresh = whale_trade_threshold_usd(sym)
+        tot_usd = float(acc["total_usd"])
+        if tot_usd >= thresh:
+            s_px = float(acc["start_price"])
+            e_px = float(acc["end_price"])
+            impact_bps = round(((e_px - s_px) / s_px) * 10_000.0, 2) if s_px > 0.0 else 0.0
+            fills_n = int(acc["fills_count"])
+            sw_ev = WhaleSweepEvent(
+                sweep_id=str(acc["sweep_id"]),
+                exchange=str(acc["exchange"]),
+                symbol=sym,
+                is_buy_aggressor=bool(acc["is_buy"]),
+                price=e_px,
+                start_price=s_px,
+                notional_usd=round(tot_usd, 2),
+                fills_count=fills_n,
+                impact_bps=impact_bps,
+                tier=self._classify_whale_tier(sym, tot_usd, fills_n),
+                timestamp=acc["last_dt"],
+            )
+            self._upsert_whale_sweep(sym, sw_ev)
 
     def get_orderflow_snapshot(
         self,
@@ -551,37 +663,55 @@ class RealtimeMarketStream:
         limit_global: int = 18,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        """Return live Orderflow tape (CVD, Whale Prints for symbol & all 22+ pairs, Liquidations)."""
+        """Return live Orderflow tape (CVD, 350ms Institutional Whale Sweeps with live age, and Liquidations)."""
         ref = _ensure_utc(now) if now is not None else _utc_now()
         ref_sec = ref.timestamp()
         norm_sym = normalize_exchange_symbol(symbol)
         cvd = self.get_cvd_snapshot(norm_sym, now=ref)
 
         cutoff_60s = ref_sec - 60.0
+        cutoff_ttl = ref_sec - self.whale_tape_ttl_seconds
         sym_whales_dq = self._whales_by_symbol.get(norm_sym) or deque()
         whale_buy_60s = 0.0
         whale_sell_60s = 0.0
         whale_cnt_60s = 0
+        whale_sweeps_60s = 0
         for ev in sym_whales_dq:
             if _ensure_utc(ev.timestamp).timestamp() >= cutoff_60s:
                 whale_cnt_60s += 1
+                if ev.fills_count >= 2:
+                    whale_sweeps_60s += 1
                 if ev.is_buy_aggressor:
                     whale_buy_60s += ev.notional_usd
                 else:
                     whale_sell_60s += ev.notional_usd
 
-        def _fmt_whale(ev: AggTradeEvent) -> Dict[str, Any]:
+        def _fmt_whale(ev: WhaleSweepEvent) -> Dict[str, Any]:
+            ev_ts = _ensure_utc(ev.timestamp)
+            age_s = max(0, int(round(ref_sec - ev_ts.timestamp())))
             return {
+                "sweep_id": ev.sweep_id,
                 "symbol": ev.symbol,
                 "side": "BUY" if ev.is_buy_aggressor else "SELL",
                 "price": ev.price,
+                "start_price": ev.start_price or ev.price,
                 "notional_usd": round(ev.notional_usd, 0),
+                "fills_count": int(ev.fills_count),
+                "impact_bps": round(float(ev.impact_bps), 2),
+                "tier": ev.tier,
+                "age_seconds": age_s,
                 "exchange": ev.exchange,
-                "timestamp": _ensure_utc(ev.timestamp).isoformat(),
+                "timestamp": ev_ts.isoformat(),
             }
 
-        symbol_whales = [_fmt_whale(ev) for ev in list(sym_whales_dq)[-max(1, limit_symbol) :][::-1]]
-        global_whales = [_fmt_whale(ev) for ev in list(self._whales_global)[-max(1, limit_global) :][::-1]]
+        fresh_sym_whales = [
+            ev for ev in list(sym_whales_dq) if _ensure_utc(ev.timestamp).timestamp() >= cutoff_ttl
+        ]
+        fresh_global_whales = [
+            ev for ev in list(self._whales_global) if _ensure_utc(ev.timestamp).timestamp() >= cutoff_ttl
+        ]
+        symbol_whales = [_fmt_whale(ev) for ev in fresh_sym_whales[-max(1, limit_symbol) :][::-1]]
+        global_whales = [_fmt_whale(ev) for ev in fresh_global_whales[-max(1, limit_global) :][::-1]]
 
         self._prune_liquidations(now=ref)
         recent_liqs = [
@@ -590,6 +720,7 @@ class RealtimeMarketStream:
                 "liquidated_side": ev.liquidated_side,
                 "price": ev.price,
                 "notional_usd": round(ev.notional_usd, 0),
+                "age_seconds": max(0, int(round(ref_sec - _ensure_utc(ev.timestamp).timestamp()))),
                 "exchange": ev.exchange,
                 "timestamp": _ensure_utc(ev.timestamp).isoformat(),
             }
@@ -614,10 +745,12 @@ class RealtimeMarketStream:
             "buy_ratio_60s": cvd["buy_ratio_60s"],
             "trade_count_60s": cvd["trade_count_60s"],
             "whale_threshold_usd": whale_trade_threshold_usd(norm_sym),
+            "mega_whale_threshold_usd": mega_whale_threshold_usd(norm_sym),
             "whale_buy_60s_usd": round(whale_buy_60s, 0),
             "whale_sell_60s_usd": round(whale_sell_60s, 0),
             "whale_net_60s_usd": round(whale_buy_60s - whale_sell_60s, 0),
             "whale_count_60s": whale_cnt_60s,
+            "whale_sweeps_60s": whale_sweeps_60s,
             "symbol_whales": symbol_whales,
             "global_whales": global_whales,
             "symbol_liq_60s_usd": self.get_liquidation_burst(norm_sym, window_seconds=60, now=ref),

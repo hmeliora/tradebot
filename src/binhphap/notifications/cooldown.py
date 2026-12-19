@@ -49,6 +49,13 @@ class AlertCooldownGuard:
         self._sent_timestamps.append(ref_now)
         return True
 
+    def record_sent(self, key: str, now: Optional[datetime] = None) -> None:
+        """Record a confirmed outbound alert for hourly telemetry without rejecting."""
+        ref_now = now or datetime.now(timezone.utc)
+        self._prune_hour(ref_now)
+        self._last_sent[key] = ref_now
+        self._sent_timestamps.append(ref_now)
+
     def clear(self) -> None:
         self._last_sent.clear()
         self._sent_timestamps.clear()

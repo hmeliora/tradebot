@@ -6,6 +6,7 @@ import asyncio
 import csv
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -90,7 +91,22 @@ class HistoricalCandleStore:
             for ts_ms in ordered_ts:
                 c = dedup[ts_ms]
                 writer.writerow([ts_ms, c.open, c.high, c.low, c.close, c.volume])
-        tmp_path.replace(path)
+        # Retry briefly on Windows when Antivirus/Defender transiently locks newly written .csv.tmp
+        last_err: Optional[OSError] = None
+        for attempt in range(4):
+            try:
+                tmp_path.replace(path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.08 * (attempt + 1))
+        if last_err is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise last_err
         return len(ordered_ts)
 
     async def _fetch_span_paginated(

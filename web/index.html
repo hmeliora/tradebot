@@ -4,15 +4,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Trade Pro Max — Quantum AI Terminal 3D · V3.4 AUTO</title>
+  <title>Trade Pro Max — Quantum AI Terminal 3D · V4.0 PREDATOR</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
     rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=70" />
-  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
-    defer></script>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link rel="stylesheet" href="/static/styles.css?v=72" />
+  <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
+    defer onerror="var s=document.createElement('script');s.src='https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js';document.head.appendChild(s);"></script>
 </head>
 
 <body>
@@ -34,7 +35,7 @@
           </svg>
         </div>
         <span class="brand-name">Trade Pro Max</span>
-        <span class="version-chip mono">3D · V3.4 AI AUTO</span>
+        <span class="version-chip mono">3D · V4.0 PREDATOR</span>
         <span id="badge-data-source" class="data-badge mono">TRỰC TIẾP · 5 SÀN</span>
       </div>
 
@@ -274,19 +275,20 @@
           <div class="of-col of-col-l2">
             <div class="of-head">
               <span>🧱 TƯỜNG SỔ LỆNH L2</span>
-              <span class="of-sub">BID / ASK ±0.5%</span>
+              <span id="of-l2-meta-pill" class="of-sub">CỤM ±0.65% · CHỐNG SPOOF</span>
             </div>
             <div id="of-l2-walls" class="of-l2-list">
-              <div class="of-empty">Đang quét tường L2...</div>
+              <div class="of-empty">Đang quét cụm tường L2 (depth=100)...</div>
             </div>
           </div>
           <div class="of-col of-col-tape">
             <div class="of-head">
-              <span>🐋 CÁ MẬP &amp; CHÁY (22+ CẶP)</span>
-              <span class="of-sub">Bấm cặp để soi</span>
+              <span>🐋 CÁ MẬP SWEEP &amp; CHÁY</span>
+              <button id="btn-of-tape-scope" class="of-scope-btn mono" type="button"
+                title="Đổi giữa xem Cá Mập toàn sàn (28+ cặp) hoặc chỉ cặp đang soi">Tất cả cặp</button>
             </div>
             <div id="of-whale-tape" class="of-tape-list">
-              <div class="of-empty">Đang nghe lệnh lớn &amp; thanh lý toàn sàn...</div>
+              <div class="of-empty">Đang gom Sweep Cá Mập (350ms) &amp; thanh lý toàn sàn...</div>
             </div>
           </div>
         </div>
@@ -499,13 +501,13 @@
       <article class="card panel-col">
         <div class="col-head">
           <div>
-            <h2 class="col-title">Sổ Kèo ≥70đ &amp; A+ (13 Bài · Lưu 5 Ngày)</h2>
+            <h2 class="col-title">Sổ Kèo ≥70đ · A+ · S-Tier (16 Bài · Lưu 5 Ngày)</h2>
             <span id="sniper-list-sub" class="col-sub mono">0 kèo ≥70đ đã lưu</span>
           </div>
           <span id="sniper-status-pill" class="lux-pill pill-warn mono">ĐANG TẮT</span>
         </div>
         <div id="sniper-signal-list" class="col-scroll">
-          <div class="empty-msg">AI đang tự quét 22+ cặp trên 13 bài Quant M1/M3/M5 mỗi phút — mọi kèo ≥70đ sẽ tự lưu tại đây &amp; bắn Telegram...</div>
+          <div class="empty-msg">AI đang tự quét 22–28 cặp trên 16 bài Quant V4.0 M1/M3/M5 mỗi phút — mọi kèo ≥70đ sẽ tự lưu tại đây &amp; bắn Telegram...</div>
         </div>
       </article>
 
@@ -527,9 +529,9 @@
         <div class="col-head">
           <div>
             <h2 class="col-title">Trạng Thái Sniper Tự Động</h2>
-            <span class="col-sub mono">13 bài Quant MEXC 0% · TP1 70% @ 0.90R</span>
+            <span class="col-sub mono">16 bài Quant V4.0 MEXC 0% · TP1 70% @ 0.90R</span>
           </div>
-          <span id="sniper-quota-pill" class="lux-pill mono">0/6 TIN/H</span>
+          <span id="sniper-quota-pill" class="lux-pill mono">100% ≥70đ · TELE</span>
         </div>
         <div class="exec-body">
           <div id="sniper-abstention-banner" class="sniper-iso-banner mono">
@@ -557,7 +559,7 @@
           </div>
 
           <div class="sniper-symbols-wrap">
-            <div class="insp-sub mono">22 CẶP THANH KHOẢN SÂU AI ĐANG CANH</div>
+            <div class="insp-sub mono">22–28 CẶP THANH KHOẢN SÂU + TIỀN NÓNG AI ĐANG CANH</div>
             <div id="sniper-symbols-chips" class="sniper-chip-list mono"></div>
           </div>
 
@@ -577,7 +579,7 @@
   <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
   <aside id="setup-drawer" class="setup-drawer hidden" aria-label="Cài đặt Bot">
     <div class="drawer-head">
-      <h2 class="col-title">Cài Đặt &amp; Quản Trị Production V3.4</h2>
+      <h2 class="col-title">Cài Đặt &amp; Quản Trị Production V4.0</h2>
       <button id="btn-close-drawer" class="lux-btn-sm" type="button">Đóng ✕</button>
     </div>
 
@@ -640,7 +642,7 @@
             </select>
           </div>
           <div>
-            <span class="qo-lbl">Model AI (Groq: llama-3.3-70b-versatile · Gemini: gemini-2.5-flash)</span>
+            <span class="qo-lbl">Model AI (Groq: openai/gpt-oss-120b · Tự dò model sống · Gemini: gemini-2.5-flash)</span>
             <input id="set-ai-model" class="lux-input-sm mono qo-full" type="text" value="gemini-2.5-flash" />
           </div>
           <div>
@@ -872,7 +874,7 @@
     </div>
   </section>
 
-  <script type="module" src="/static/app.js?v=71"></script>
+  <script type="module" src="/static/app.js?v=79"></script>
 </body>
 
 </html>

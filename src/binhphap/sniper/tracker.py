@@ -54,7 +54,7 @@ class SniperHitRateTracker:
         min_win_rate_pct: float = 52.0,
         min_expectancy_r: float = 0.05,
         rolling_window_per_setup: int = 40,
-        max_records: int = 400,
+        max_records: int = 5000,
     ) -> None:
         self.min_samples_for_suspension = max(3, min_samples_for_suspension)
         self.min_win_rate_pct = min_win_rate_pct
@@ -167,6 +167,25 @@ class SniperHitRateTracker:
         """Return live tracked outcome for a signal_id if present."""
         return self._records.get(signal_id)
 
+    def get_pending_outcomes(
+        self,
+        only_expired: bool = False,
+        now: Optional[datetime] = None,
+    ) -> List[SniperTrackedOutcome]:
+        """Return PENDING tracked outcomes sorted oldest-first for startup/historical catch-up grading."""
+        ref = _ensure_utc(now) if now is not None else datetime.now(timezone.utc)
+        out: List[SniperTrackedOutcome] = []
+        for rec in self._records.values():
+            if rec.status != "PENDING":
+                continue
+            if only_expired:
+                deadline = _ensure_utc(rec.created_at) + timedelta(minutes=max(3, rec.time_exit_minutes) + 1)
+                if ref < deadline:
+                    continue
+            out.append(rec)
+        out.sort(key=lambda r: _ensure_utc(r.created_at))
+        return out
+
     def drop_duplicate(self, duplicate_id: str, canonical_id: Optional[str]) -> None:
         """Remove a short-window duplicate record when SQLite merged it into `canonical_id`."""
         if canonical_id and duplicate_id and duplicate_id != canonical_id:
@@ -201,6 +220,7 @@ class SniperHitRateTracker:
 
         norm_sym = symbol.upper().strip()
         sorted_bars = sorted(candles_m1, key=lambda c: _ensure_utc(c.timestamp))
+        earliest_ts = _ensure_utc(sorted_bars[0].timestamp)
         latest_ts = _ensure_utc(sorted_bars[-1].timestamp)
         newly_resolved: List[SniperTrackedOutcome] = []
 
@@ -212,6 +232,11 @@ class SniperHitRateTracker:
             deadline = created + timedelta(minutes=max(3, rec.time_exit_minutes))
             sl_dist = abs(rec.entry_mid - rec.stop_loss)
             if sl_dist <= 1e-12:
+                continue
+
+            # Coverage guard: NEVER grade an old signal using a recent slice that starts AFTER its entry window!
+            max_entry_gap = timedelta(minutes=max(3, min(5, rec.time_exit_minutes // 2)))
+            if earliest_ts > created + max_entry_gap:
                 continue
 
             fee_r = ((assumed_round_trip_fee_pct / 100.0) * rec.entry_mid) / sl_dist

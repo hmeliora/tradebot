@@ -227,7 +227,7 @@ def test_intel_sniper_scorecard_and_realtime_endpoints_wired(tmp_path: Path) -> 
         assert r_tick.status_code == 200
         assert r_tick.json()["is_synthetic"] is False
         assert r_tick.json()["price"] == 42.75
-        assert r_tick.json()["source"] == "live_ws"
+        assert str(r_tick.json()["source"]).startswith("live_ws")
 
 
 def test_production_hardening_adwin_hydration_pending_cache_and_headers(tmp_path: Path) -> None:

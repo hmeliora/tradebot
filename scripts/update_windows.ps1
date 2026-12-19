@@ -102,30 +102,47 @@ if ($PrevCommit -eq $RemoteCommit) {
 Write-Host "[2/5] New update found: $($PrevCommit.Substring(0, 7)) -> $($RemoteCommit.Substring(0, 7))" -ForegroundColor Green
 git log --oneline "$PrevCommit..origin/$Branch"
 
-# 3. Fast-forward pull (never creates surprise merge commits)
+# 3. Fast-forward pull (never creates surprise merge commits; safe against PS 5.1 stderr progress lines)
 Write-Host "[3/5] Pulling latest code (git pull --ff-only)..." -ForegroundColor Cyan
+$ErrorActionPreference = "Continue"
 git -c credential.helper= pull --ff-only origin $Branch
-if ($LASTEXITCODE -ne 0) {
+$PullCode = $LASTEXITCODE
+$ErrorActionPreference = $OldEap
+if ($PullCode -ne 0) {
     Write-Error "git pull --ff-only failed. Please inspect branch divergence."
     exit 1
 }
 
-# 4. Ensure .venv exists & update packages ONLY if requirements.txt changed
-$VenvPython = Join-Path $RootDir ".venv\Scripts\python.exe"
+# 4. Ensure .venv exists & update packages ONLY if requirements.txt changed (or missing core deps)
+$VenvDir = Join-Path $RootDir ".venv"
+$VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 $NewReqHash = if (Test-Path $ReqPath) { (Get-FileHash $ReqPath -Algorithm SHA256).Hash } else { "" }
 
+$ErrorActionPreference = "Continue"
 if (-not (Test-Path $VenvPython)) {
+    if (Test-Path $VenvDir) {
+        Write-Host "[4/5] Removing incompatible non-Windows .venv..." -ForegroundColor Yellow
+        Remove-Item -Recurse -Force $VenvDir
+    }
     Write-Host "[4/5] Creating Windows virtual environment (.venv)..." -ForegroundColor Cyan
     if (Get-Command py -ErrorAction SilentlyContinue) {
-        & py -3 -m venv (Join-Path $RootDir ".venv")
+        & py -3 -m venv $VenvDir
     } else {
-        & python -m venv (Join-Path $RootDir ".venv")
+        & python -m venv $VenvDir
     }
     & $VenvPython -m pip install --upgrade pip
     & $VenvPython -m pip install -r $ReqPath
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[ERROR] pip install failed!" -ForegroundColor Red
+        exit 1
+    }
 } elseif ($NewReqHash -ne $PrevReqHash) {
     Write-Host "[4/5] requirements.txt changed -> installing updated packages..." -ForegroundColor Cyan
     & $VenvPython -m pip install -r $ReqPath
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[ERROR] pip install failed!" -ForegroundColor Red
+        exit 1
+    }
 } else {
     Write-Host "[4/5] Dependencies unchanged -> skipped pip install (fast update)." -ForegroundColor DarkGray
 }
@@ -133,7 +150,8 @@ if (-not (Test-Path $VenvPython)) {
 # 5. Pre-restart integrity check with AUTOMATIC ROLLBACK if syntax/tests fail
 Write-Host "[5/5] Verifying Python syntax before restarting..." -ForegroundColor Cyan
 & $VenvPython -m compileall -q (Join-Path $RootDir "src")
-if ($LASTEXITCODE -ne 0) {
+$CompileCode = $LASTEXITCODE
+if ($CompileCode -ne 0) {
     Write-Host "[ERROR] Syntax check failed! Auto-rolling back to $PrevCommit..." -ForegroundColor Red
     git reset --hard $PrevCommit
     exit 1
@@ -142,12 +160,14 @@ if ($LASTEXITCODE -ne 0) {
 if ($RunTests) {
     Write-Host "[5/5] Running pytest suite..." -ForegroundColor Cyan
     & $VenvPython -m pytest -q tests
-    if ($LASTEXITCODE -ne 0) {
+    $TestCode = $LASTEXITCODE
+    if ($TestCode -ne 0) {
         Write-Host "[ERROR] Tests failed! Auto-rolling back to $PrevCommit..." -ForegroundColor Red
         git reset --hard $PrevCommit
         exit 1
     }
 }
+$ErrorActionPreference = $OldEap
 
 Write-Host "[OK] Verification passed! (.env & data/binhphap.db preserved 100%)" -ForegroundColor Green
 
@@ -181,10 +201,11 @@ if ($StopIds.Count -gt 0) {
 }
 
 Write-Host "Starting updated Trade Pro Max server in new window..." -ForegroundColor Green
+$LauncherScript = Join-Path $PSScriptRoot "run_windows.ps1"
 Start-Process -FilePath "powershell.exe" -ArgumentList @(
     "-NoExit",
     "-NoProfile",
     "-ExecutionPolicy", "Bypass",
-    "-File", (Join-Path $PSScriptRoot "run_windows.ps1")
+    "-File", "`"$LauncherScript`""
 )
 Write-Host "[DONE] Update complete! Press Ctrl+Shift+R on browser to load latest UI." -ForegroundColor Green

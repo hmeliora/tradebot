@@ -870,8 +870,9 @@ def test_groq_and_hybrid_auto_pool_rotation() -> None:
             payload = json or {}
             calls.append(url)
             if "api.groq.com" in url:
-                # Verify Groq auto-selected llama model instead of passing gemini-2.5-flash
-                assert str(payload.get("model", "")).startswith("llama")
+                # Verify Groq auto-selected active Groq model instead of passing gemini-2.5-flash
+                model_used = str(payload.get("model", ""))
+                assert model_used and not model_used.startswith("gemini")
                 assert hdrs.get("Authorization") == "Bearer gsk_GroqKeyOne1111"
                 return _MockResp(429, {}, "rate_limit_exceeded")
             assert "generativelanguage.googleapis.com" in url
@@ -1595,5 +1596,528 @@ def test_production_orderflow_contract_size_hot_resubscribe_and_adaptive_thresho
         assert of_btc["l2_exchange"] == "mexc"
         assert of_wif["bias"] == "BULL"
         assert of_wif["cvd_threshold_usd"] == 20_000.0
+    finally:
+        plat.repo.close()
+
+
+def test_institutional_l2_wall_clustering_spoof_detection_and_350ms_whale_sweep() -> None:
+    """Verify Production L2 zone clustering (±0.65%), Anti-Spoof wall persistence/pull detection, and 350ms Whale Sweep aggregation."""
+    import pytest
+
+    from binhphap.core.domain import OrderBookLevel, OrderBookSnapshot
+    from binhphap.core.enums import MarketType
+    from binhphap.exchanges.orderflow import L2WallTracker, cluster_l2_liquidity_zones
+    from binhphap.intel.realtime_stream import AggTradeEvent, RealtimeMarketStream
+
+    # 1. Clustered L2 Liquidity Zones: 3 adjacent ticks near $99,700 merge into 1 institutional $900K Bid Wall (-0.30%)
+    btc_book = OrderBookSnapshot(
+        exchange="binance",
+        symbol="BTC/USDT",
+        market_type=MarketType.FUTURES,
+        bids=[
+            OrderBookLevel(price=99_995.0, amount=0.4),   # ~$40K near touch
+            OrderBookLevel(price=99_900.0, amount=0.5),   # ~$50K
+            OrderBookLevel(price=99_800.0, amount=0.5),   # ~$50K
+            OrderBookLevel(price=99_705.0, amount=3.0),   # ~$299K  \
+            OrderBookLevel(price=99_700.0, amount=3.5),   # ~$349K   |-- SAME 4bps ($40) liquidity zone!
+            OrderBookLevel(price=99_695.0, amount=2.5),   # ~$249K  /
+        ],
+        asks=[
+            OrderBookLevel(price=100_005.0, amount=0.5),
+            OrderBookLevel(price=100_120.0, amount=0.6),
+            OrderBookLevel(price=100_250.0, amount=1.0),
+        ],
+    )
+    clustered = cluster_l2_liquidity_zones(btc_book, max_dist_pct=0.0065)
+    bw = clustered["bid_wall"]
+    assert bw is not None
+    assert bw["levels_count"] == 3
+    assert bw["usd"] >= 890_000.0
+    assert bw["ratio"] >= 2.5
+    assert -0.35 <= bw["dist_pct"] <= -0.25
+
+    # 2. Anti-Spoof Wall Persistence Tracker: NEW -> RELOADING on growth; SPOOF PULLED if vanished untouched!
+    tracker = L2WallTracker()
+    enr_t0 = tracker.update("binance", "BTC/USDT", clustered, now_mono=1000.0)
+    assert enr_t0["bid_wall"]["status"] == "NEW"
+    assert enr_t0["bid_spoof_pulled"] is False
+
+    # Same wall still standing & grew +25% after 18s -> RELOADING
+    clustered_bigger = dict(clustered)
+    clustered_bigger["bid_wall"] = {**clustered["bid_wall"], "usd": clustered["bid_wall"]["usd"] * 1.25}
+    enr_t18 = tracker.update("binance", "BTC/USDT", clustered_bigger, now_mono=1018.0)
+    assert enr_t18["bid_wall"]["status"] == "RELOADING"
+    assert enr_t18["bid_wall"]["age_sec"] == 18
+
+    # Spoof pull test on ETH: big $360K Bid Wall at $3,000 disappears after 6s while mid stays at $3,010!
+    eth_spoof = OrderBookSnapshot(
+        exchange="binance",
+        symbol="ETH/USDT",
+        market_type=MarketType.FUTURES,
+        bids=[
+            OrderBookLevel(price=3009.5, amount=10.0),
+            OrderBookLevel(price=3005.0, amount=10.0),
+            OrderBookLevel(price=3002.0, amount=10.0),
+            OrderBookLevel(price=3000.0, amount=120.0),  # $360K wall
+        ],
+        asks=[OrderBookLevel(price=3010.5, amount=10.0), OrderBookLevel(price=3015.0, amount=10.0)],
+    )
+    eth_pulled = OrderBookSnapshot(
+        exchange="binance",
+        symbol="ETH/USDT",
+        market_type=MarketType.FUTURES,
+        bids=[
+            OrderBookLevel(price=3009.5, amount=10.0),
+            OrderBookLevel(price=3005.0, amount=10.0),
+            OrderBookLevel(price=3002.0, amount=10.0),
+            OrderBookLevel(price=3000.0, amount=5.0),  # Pulled from $360K -> $15K without price touching $3000!
+        ],
+        asks=[OrderBookLevel(price=3010.5, amount=10.0), OrderBookLevel(price=3015.0, amount=10.0)],
+    )
+    tracker.update("binance", "ETH/USDT", cluster_l2_liquidity_zones(eth_spoof), now_mono=2000.0)
+    after_pull = tracker.update("binance", "ETH/USDT", cluster_l2_liquidity_zones(eth_pulled), now_mono=2006.0)
+    assert after_pull["bid_spoof_pulled"] is True
+    assert "Rút tường MUA" in after_pull["spoof_alert_vi"]
+
+    # 3. 350ms Institutional Whale Sweep Aggregator: 5 split $21K BTC buys (<$80K each!) merge into ONE $105K SWEEP!
+    stream = RealtimeMarketStream(tracked_symbols=["BTC/USDT"])
+    t0 = datetime(2026, 12, 20, 3, 50, 0, tzinfo=timezone.utc)
+    # Seed a stale 20-minute-old whale print first -> MUST be pruned from live tape!
+    stream.ingest_trade(
+        AggTradeEvent(
+            symbol="BTC/USDT",
+            price=94_800.0,
+            qty=1.2,
+            notional_usd=113_760.0,
+            is_buy_aggressor=False,
+            timestamp=t0 - timedelta(minutes=20),
+        )
+    )
+    for i, (px, usd) in enumerate(
+        [(95_000.0, 20_000.0), (95_008.0, 22_000.0), (95_015.0, 18_000.0), (95_026.0, 25_000.0), (95_038.0, 20_000.0)]
+    ):
+        stream.ingest_trade(
+            AggTradeEvent(
+                symbol="BTC/USDT",
+                price=px,
+                qty=usd / px,
+                notional_usd=usd,
+                is_buy_aggressor=True,
+                timestamp=t0 + timedelta(milliseconds=60 * i),
+            )
+        )
+
+    snap = stream.get_orderflow_snapshot("BTC/USDT", now=t0 + timedelta(seconds=5))
+    assert snap["whale_count_60s"] == 1
+    assert snap["whale_sweeps_60s"] == 1
+    assert snap["whale_net_60s_usd"] == pytest.approx(105_000.0)
+    assert len(snap["symbol_whales"]) == 1  # Stale 20m print pruned; 5 split fills merged into 1 crisp sweep!
+    sw = snap["symbol_whales"][0]
+    assert sw["tier"] == "SWEEP"
+    assert sw["fills_count"] == 5
+    assert sw["impact_bps"] == pytest.approx(4.0, abs=0.05)
+    assert sw["age_seconds"] == 5
+
+
+def test_fast_public_kline_parsers_failover_and_ram_cache() -> None:
+    """Verify fast direct MEXC/Binance/Bybit kline parsers, instant exchange failover, and RAM TTL cache."""
+    from binhphap.exchanges.fast_klines import (
+        FastPublicKlineClient,
+        parse_binance_fapi_klines,
+        parse_bybit_v5_klines,
+        parse_mexc_contract_klines,
+    )
+
+    mexc_c = parse_mexc_contract_klines(
+        {
+            "success": True,
+            "data": {
+                "time": [1700000300, 1700000000],
+                "open": [101.0, 100.0],
+                "high": [103.0, 102.0],
+                "low": [100.5, 99.5],
+                "close": [102.5, 101.0],
+                "vol": [500.0, 400.0],
+            },
+        }
+    )
+    assert len(mexc_c) == 2 and mexc_c[0].open == 100.0 and mexc_c[1].close == 102.5
+
+    bin_c = parse_binance_fapi_klines(
+        [
+            [1700000000000, "100", "102", "99", "101", "250"],
+            [1700000300000, "101", "104", "100", "103", "310"],
+        ]
+    )
+    assert len(bin_c) == 2 and bin_c[1].close == 103.0
+
+    # Bybit returns newest-first -> parser must sort ascending!
+    bb_c = parse_bybit_v5_klines(
+        {
+            "retCode": 0,
+            "result": {
+                "list": [
+                    ["1700000300000", "101", "105", "100", "104", "300", "30000"],
+                    ["1700000000000", "100", "102", "99", "101", "200", "20000"],
+                ]
+            },
+        }
+    )
+    assert len(bb_c) == 2 and bb_c[0].open == 100.0 and bb_c[1].close == 104.0
+
+    # Verify failover MEXC -> Binance and RAM cache hit on second call (0 extra calls)
+    client = FastPublicKlineClient(timeout_seconds=2.0)
+    calls: List[str] = []
+
+    async def _fake_single(ex: str, sym: str, tf: str, limit: int):
+        calls.append(ex)
+        if ex == "mexc":
+            return []  # Simulate MEXC timeout/failure -> must immediately failover to Binance!
+        return [
+            Candle(
+                timestamp=datetime.fromtimestamp(1700000000 + i * 300, tz=timezone.utc),
+                open=100.0 + i,
+                high=101.0 + i,
+                low=99.0 + i,
+                close=100.5 + i,
+                volume=100.0,
+            )
+            for i in range(80)
+        ]
+
+    client._fetch_single_exchange = _fake_single  # type: ignore[method-assign]
+    c1, ex1 = asyncio.run(client.fetch_klines_fast("mexc", "SOL/USDT", "5m", limit=80))
+    assert len(c1) == 80 and ex1 == "binance"
+    assert calls == ["mexc", "binance"]
+
+    # Second call within 10s TTL hits RAM cache immediately (no new HTTP calls!)
+    c2, ex2 = asyncio.run(client.fetch_klines_fast("mexc", "SOL/USDT", "5m", limit=80))
+    assert len(c2) == 80 and ex2 == "binance"
+    assert calls == ["mexc", "binance"]
+
+
+def test_startup_reconcile_grades_old_pending_signals_after_restart_without_false_unfilled(tmp_path) -> None:
+    """Prove pre-restart PENDING signals from >2h ago are NEVER falsely marked UNFILLED and get accurately graded on restart."""
+    from binhphap.api.server import TradingPlatform
+    from binhphap.config.settings import AppConfig, EnvSettings
+    from binhphap.storage.sqlite_repo import SQLiteRepository
+
+    db_path = tmp_path / "restart_catchup.db"
+    repo = SQLiteRepository(db_path)
+    repo.initialize()
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    created_5h_ago = now - timedelta(hours=5)
+
+    # 1. Save a PENDING signal from 5 hours ago (e.g., user exited app before TP/SL hit)
+    repo.save_sniper_signal(
+        {
+            "signal_id": "old_pending_sol_5h",
+            "symbol": "SOL/USDT",
+            "setup_name": "BREAK_AND_RETEST_FLIP",
+            "side": "LONG",
+            "timeframe": "3m",
+            "confluence_score": 84.0,
+            "grade": "A+",
+            "entry_low": 149.9,
+            "entry_high": 150.1,
+            "stop_loss": 149.0,
+            "tp1": 150.9,
+            "tp2": 151.6,
+            "tp1_close_pct": 70,
+            "suggested_leverage": 12.0,
+            "time_exit_minutes": 12,
+            "created_at": created_5h_ago.isoformat(),
+        },
+        dedup_window_minutes=0,
+    )
+    repo.close()
+
+    # 2. Simulate app restart 5 hours later (even with SNIPER_ALERTS_ENABLED=false!)
+    env = EnvSettings(
+        APP_ENV="dev",
+        EXECUTION_MODE="signal",
+        DATABASE_PATH=str(db_path),
+        DASHBOARD_API_TOKEN="secret-catchup-token",
+        ALLOW_SYNTHETIC_FALLBACK=False,
+        LIVE_TRADING_ENABLED=False,
+        SNIPER_ALERTS_ENABLED=False,
+        TELEGRAM_ENABLED=False,
+        AI_ENABLED=False,
+    )
+    plat = TradingPlatform(AppConfig.load(env=env), enable_background_tasks=False)
+    try:
+        # 2a. Coverage guard: passing only the latest 2h M1 candles MUST NOT falsely mark the 5h-old signal UNFILLED!
+        recent_2h_bars = [
+            Candle(
+                timestamp=now - timedelta(minutes=120 - i),
+                open=160.0,
+                high=160.5,
+                low=159.5,
+                close=160.2,
+                volume=100.0,
+            )
+            for i in range(120)
+        ]
+        false_res = plat.sniper_tracker.evaluate_with_candles("SOL/USDT", recent_2h_bars)
+        assert false_res == []
+        out_before = plat.sniper_tracker.get_outcome("old_pending_sol_5h")
+        assert out_before is not None and out_before.status == "PENDING"
+
+        # 2b. Startup historical window catch-up fetches exact [created_5h_ago -> +14m] M1 bars & records HIT_TP2 permanently!
+        async def _fake_window(symbol, start_dt, end_dt, timeframe="1m", preferred_exchange="binance"):
+            assert symbol == "SOL/USDT"
+            assert start_dt <= created_5h_ago + timedelta(seconds=5)
+            bars = [
+                Candle(timestamp=created_5h_ago, open=150.2, high=150.3, low=150.1, close=150.15, volume=100.0),
+                # t+1m fills entry at 150.0 without touching SL 149.0
+                Candle(timestamp=created_5h_ago + timedelta(minutes=1), open=150.15, high=150.4, low=149.95, close=150.35, volume=120.0),
+                # t+4m hits TP1 (150.9) and TP2 (151.6) cleanly!
+                Candle(timestamp=created_5h_ago + timedelta(minutes=4), open=150.35, high=151.9, low=150.3, close=151.7, volume=220.0),
+            ]
+            return bars, "binance"
+
+        plat.fast_klines.fetch_klines_window = _fake_window  # type: ignore[method-assign]
+        res = asyncio.run(plat.reconcile_pending_sniper_outcomes(max_signals=50, only_expired=False))
+        assert res["checked"] == 1
+        assert res["resolved"] == 1
+        assert res["remaining_pending"] == 0
+
+        # Verify immortal permanent report AND sniper_signals journal BOTH recorded HIT_TP2!
+        rep = plat.repo.build_permanent_winrate_report(days=None)
+        assert rep["overall"]["evaluated"] == 1
+        assert rep["overall"]["pending"] == 0
+        assert rep["overall"]["tp2_hits"] == 1
+        assert rep["overall"]["win_rate_pct"] == 100.0
+
+        saved_cards = plat.repo.list_sniper_signals(min_score=70.0, limit=20)
+        assert len(saved_cards) == 1
+        assert saved_cards[0]["outcome_status"] == "HIT_TP2"
+        assert float(saved_cards[0]["realized_r"]) > 0.9
+    finally:
+        plat.repo.close()
+
+
+def test_groq_retired_model_auto_upgrade_and_live_404_model_discovery() -> None:
+    """Verify retired llama-3.x models auto-upgrade and HTTP 404 triggers live GET /openai/v1/models discovery."""
+    from binhphap.ai.advisor import AIAdvisor, DEFAULT_GROQ_MODEL
+    from binhphap.config.settings import EnvSettings
+
+    # 1. Retired llama-3.3-70b-versatile in old .env auto-upgrades to DEFAULT_GROQ_MODEL (openai/gpt-oss-120b)
+    env_old = EnvSettings(
+        AI_ENABLED=True,
+        AI_PROVIDER="groq",
+        AI_MODEL="llama-3.3-70b-versatile",
+        AI_API_KEY="",
+        AI_API_KEYS="gsk_TestRetiredUpgrade1234",
+    )
+    advisor = AIAdvisor(env_old)
+    assert advisor.active_model == DEFAULT_GROQ_MODEL
+
+    class _MockResp:
+        def __init__(self, status_code: int, body: dict, text: str = "") -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = text
+            self.headers = {}
+
+        def json(self) -> dict:
+            return self._body
+
+    # 2. Simulate HTTP 404 on default model -> live GET /openai/v1/models skips whisper/tts/guard & recovers on Qwen!
+    posted_models: List[str] = []
+    get_urls: List[str] = []
+
+    class _DiscoveryClient:
+        async def get(self, url: str, headers: dict = None) -> _MockResp:
+            get_urls.append(url)
+            return _MockResp(
+                200,
+                {
+                    "data": [
+                        {"id": "whisper-large-v3", "active": True},
+                        {"id": "playai-tts", "active": True},
+                        {"id": "meta-llama/llama-guard-4-12b", "active": True},
+                        {"id": "qwen/qwen3-32b", "active": True},
+                        {"id": "inactive-chat-model", "active": False},
+                    ]
+                },
+            )
+
+        async def post(self, url: str, headers: dict = None, json: dict = None) -> _MockResp:
+            model = str((json or {}).get("model", ""))
+            posted_models.append(model)
+            if model == "qwen/qwen3-32b":
+                # Include <think> block to prove thinking tags are cleanly stripped before returning!
+                return _MockResp(
+                    200,
+                    {"choices": [{"message": {"content": "<think>checking</think>\nOK"}}]},
+                )
+            return _MockResp(
+                404,
+                {"error": {"message": f"The model `{model}` does not exist or you do not have access to it."}},
+                f'{{"error":{{"message":"The model `{model}` does not exist or you do not have access to it."}}}}',
+            )
+
+    client = _DiscoveryClient()
+    reply1 = asyncio.run(advisor._call_groq_with_rotation(client, "Reply OK"))  # type: ignore[arg-type]
+    assert reply1 == "OK"
+    assert any(u.endswith("/models") for u in get_urls)
+    assert posted_models == [DEFAULT_GROQ_MODEL, "qwen/qwen3-32b"]
+    assert advisor.active_model == "qwen/qwen3-32b"
+
+    # Second call uses cached working model directly (zero extra 404 roundtrips!)
+    posted_models.clear()
+    reply2 = asyncio.run(advisor._call_groq_with_rotation(client, "Reply OK"))  # type: ignore[arg-type]
+    assert reply2 == "OK"
+    assert posted_models == ["qwen/qwen3-32b"]
+
+    # 3. If Groq /models returns zero usable chat models -> crystal-clear Vietnamese Model Access guidance
+    advisor_locked = AIAdvisor(env_old)
+
+    class _RestrictedClient:
+        async def get(self, url: str, headers: dict = None) -> _MockResp:
+            return _MockResp(200, {"data": [{"id": "whisper-large-v3", "active": True}]})
+
+        async def post(self, url: str, headers: dict = None, json: dict = None) -> _MockResp:
+            return _MockResp(404, {}, '{"error":{"message":"model_not_found"}}')
+
+    reply3 = asyncio.run(advisor_locked._call_groq_with_rotation(_RestrictedClient(), "Reply OK"))  # type: ignore[arg-type]
+    assert reply3 is None
+    pool = advisor_locked.get_key_pool_status()
+    assert "console.groq.com/settings/limits" in str(pool[0]["last_error"])
+
+
+def test_sniper_all_70_plus_signals_sent_to_telegram_without_caps_and_no_duplicates(tmp_path) -> None:
+    """Verify EVERY non-rejected >=70pt signal is sent to Telegram (ignoring old 6/hr & 2/wave caps) with 0 duplicates."""
+    from binhphap.api.server import TradingPlatform
+    from binhphap.config.settings import AppConfig, EnvSettings
+    from binhphap.sniper.detector import APlusWaveResult
+
+    db_path = tmp_path / "sniper_all_70_tg.db"
+    env = EnvSettings(
+        APP_ENV="dev",
+        EXECUTION_MODE="signal",
+        DATABASE_PATH=str(db_path),
+        DASHBOARD_API_TOKEN="secret-test-token-tg-all70",
+        ALLOW_SYNTHETIC_FALLBACK=False,
+        LIVE_TRADING_ENABLED=False,
+        SNIPER_ALERTS_ENABLED=True,
+        SNIPER_MAX_ALERTS_PER_HOUR=6,  # simulate old .env cap=6 -> MUST NOT block valid >=70pt alerts!
+        SNIPER_SYMBOL_COOLDOWN_SECONDS=540,
+        SNIPER_TELEGRAM_MIN_SCORE=70.0,
+        TELEGRAM_ENABLED=True,
+        TELEGRAM_BOT_TOKEN="123456:TESTTOKEN",
+        TELEGRAM_CHAT_ID="999999",
+        AI_ENABLED=False,
+    )
+    plat = TradingPlatform(AppConfig.load(env=env), enable_background_tasks=False)
+    try:
+        now = datetime.now(timezone.utc)
+        # 8 valid >=70pt signals (2 approved S/A+ + 6 Grade-A 70-78pt) + 1 AI-rejected 78pt + 1 weak 65pt
+        syms = [
+            ("BTC/USDT", 92.0, "S", None),
+            ("ETH/USDT", 84.0, "A+", None),
+            ("SOL/USDT", 78.0, "A", None),
+            ("BNB/USDT", 76.0, "A", None),
+            ("XRP/USDT", 74.0, "A", None),
+            ("DOGE/USDT", 73.0, "A", None),
+            ("SUI/USDT", 71.5, "A", None),
+            ("AVAX/USDT", 70.0, "A", None),
+            ("LINK/USDT", 78.0, "REJECTED", "REJECT"),  # AI vetoed -> MUST NOT save/send
+            ("ARB/USDT", 65.0, "B", None),  # <70pt -> MUST NOT save/send
+        ]
+        all_sigs: List[SniperSignal] = []
+        for idx, (sym, sc, gr, aiv) in enumerate(syms):
+            all_sigs.append(
+                SniperSignal(
+                    signal_id=f"sig_all70_{idx}",
+                    symbol=sym,
+                    timeframe="3m",
+                    setup_name="SFP_LIQUIDITY_SWEEP",
+                    side="LONG",
+                    grade=gr,
+                    confluence_score=sc,
+                    entry_low=100.0,
+                    entry_high=100.2,
+                    max_chase_price=100.3,
+                    stop_loss=99.4,
+                    tp1=100.9,
+                    tp2=101.6,
+                    suggested_leverage=10.0,
+                    sl_distance_pct=0.7,
+                    rr_tp1=1.2,
+                    rr_tp2=2.2,
+                    confidence_score=0.8,
+                    ai_verdict=aiv,
+                    created_at=now,
+                )
+            )
+
+        # Save all 8 valid cards directly via repo and test exact delivery parity + dedup + retry catch-up
+        from binhphap.sniper import format_sniper_telegram_message
+
+        sent_texts: List[str] = []
+        fail_once_for_avax = {"armed": True}
+
+        async def _fake_send(text: str, category: str = "system", chat_id_override: Optional[str] = None) -> bool:
+            if "AVAX/USDT" in text and fail_once_for_avax["armed"]:
+                fail_once_for_avax["armed"] = False
+                return False  # simulate transient network blip on AVAX!
+            sent_texts.append(text)
+            return True
+
+        plat.telegram.send_message = _fake_send  # type: ignore[method-assign]
+
+        # Stub market/candle fetch & wave evaluator inside run_manual_sniper_scan_once (zero network calls!)
+        import binhphap.sniper as snp_pkg
+
+        orig_eval = snp_pkg.evaluate_a_plus_sniper_wave
+
+        async def _fake_eval(*args, **kwargs):
+            return APlusWaveResult(
+                approved_signals=all_sigs[:2],
+                rejected_signals=all_sigs[2:],
+                total_scanned_candidates=len(all_sigs),
+                abstention_summary_vi="test wave",
+            )
+
+        async def _no_fetch_ohlcv(*args, **kwargs):
+            return ([], False)
+
+        # Monkeypatch symbols & BTC fetch so scan runs instantaneously offline while wave yields our 10 signals
+        plat.config.env.sniper_symbols = ""
+        plat.hot_money.get_active_universe = lambda base: []  # type: ignore[method-assign]
+        plat.hub.fetch_ohlcv = _no_fetch_ohlcv  # type: ignore[method-assign]
+        snp_pkg.evaluate_a_plus_sniper_wave = _fake_eval  # type: ignore[assignment]
+        try:
+            # Wave 1: 7 delivered immediately (all 8 tried, AVAX simulated 1 transient blip -> stays telegram_sent=False)
+            res1 = asyncio.run(plat.run_manual_sniper_scan_once(prefer_live=False, dispatch_telegram=True))
+            assert len(res1) == 8  # LINK (REJECTED) & ARB (65pt) excluded!
+            assert len(sent_texts) == 7  # exceeds old cap of 6/hr AND old cap of 2/wave!
+            assert any("SUI/USDT" in t for t in sent_texts)
+            assert not any("LINK/USDT" in t for t in sent_texts)
+            assert not any("ARB/USDT" in t for t in sent_texts)
+
+            # Verify SQLite persistence: 7 marked telegram_sent=True, AVAX still False (ready for catch-up!)
+            cards_after_1 = {c["symbol"]: c for c in plat.repo.list_sniper_signals(min_score=70.0, limit=20)}
+            assert len(cards_after_1) == 8
+            assert cards_after_1["SUI/USDT"]["telegram_sent"] is True
+            assert cards_after_1["AVAX/USDT"]["telegram_sent"] is False
+
+            # Wave 2 (same signals 1 minute later): ZERO duplicates for the 7 sent cards, AND AVAX catches up cleanly!
+            sent_texts.clear()
+            asyncio.run(plat.run_manual_sniper_scan_once(prefer_live=False, dispatch_telegram=True))
+            assert len(sent_texts) == 1
+            assert "AVAX/USDT" in sent_texts[0]
+
+            # Wave 3: ALL 8/8 already delivered -> ZERO messages sent!
+            sent_texts.clear()
+            asyncio.run(plat.run_manual_sniper_scan_once(prefer_live=False, dispatch_telegram=True))
+            assert len(sent_texts) == 0
+
+            cards_after_3 = {c["symbol"]: c for c in plat.repo.list_sniper_signals(min_score=70.0, limit=20)}
+            assert all(c["telegram_sent"] is True for c in cards_after_3.values())
+        finally:
+            snp_pkg.evaluate_a_plus_sniper_wave = orig_eval  # type: ignore[assignment]
     finally:
         plat.repo.close()

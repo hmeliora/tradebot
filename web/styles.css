@@ -1678,29 +1678,105 @@ html[data-theme="light"] .orderflow-strip {
 }
 
 .of-wall-row {
+  position: relative;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
   font-size: 10.5px;
-  padding: 2px 5px;
+  padding: 2.5px 6px;
   border-radius: 5px;
   background: rgba(148, 163, 184, 0.08);
+}
+
+.of-wall-row > span {
+  position: relative;
+  z-index: 1;
+}
+
+.of-wall-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 0;
+  pointer-events: none;
 }
 
 .of-wall-row.wall-bid {
   border-left: 2px solid #34d399;
 }
 
+.of-wall-row.wall-bid .of-wall-bar {
+  background: rgba(52, 211, 153, 0.14);
+}
+
 .of-wall-row.wall-ask {
   border-left: 2px solid #fb7185;
+}
+
+.of-wall-row.wall-ask .of-wall-bar {
+  background: rgba(251, 113, 133, 0.14);
+}
+
+.of-wall-tag {
+  font-size: 9.5px;
+  padding: 0.5px 4px;
+  border-radius: 4px;
+  margin-left: 4px;
+  background: rgba(148, 163, 184, 0.15);
+  color: var(--text-secondary);
+}
+
+.of-wall-tag.tag-real {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+}
+
+.of-wall-tag.tag-reload {
+  background: rgba(56, 189, 248, 0.2);
+  color: #38bdf8;
+}
+
+.of-wall-tag.tag-new {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
+
+.of-spoof-warn {
+  font-size: 10px;
+  padding: 2.5px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(251, 113, 133, 0.45);
+  background: rgba(244, 63, 94, 0.14);
+  color: #fb7185;
+  font-weight: 600;
+}
+
+.of-scope-btn {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(148, 163, 184, 0.1);
+  color: var(--text-secondary);
+  font-size: 9.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.of-scope-btn:hover,
+.of-scope-btn.active {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--text);
 }
 
 .of-tape-list {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  max-height: 82px;
+  max-height: 92px;
   overflow-y: auto;
 }
 
@@ -1710,7 +1786,7 @@ html[data-theme="light"] .orderflow-strip {
   justify-content: space-between;
   gap: 6px;
   font-size: 10.5px;
-  padding: 2px 6px;
+  padding: 2.5px 6px;
   border-radius: 5px;
   border: 1px solid transparent;
   background: rgba(148, 163, 184, 0.08);
@@ -1728,6 +1804,22 @@ html[data-theme="light"] .orderflow-strip {
 
 .of-tape-row.tape-liq {
   border-left: 2px solid #f59e0b;
+}
+
+.of-tape-row.tape-mega {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.1);
+  font-weight: 600;
+}
+
+.of-tape-row.tape-stale {
+  opacity: 0.62;
+}
+
+.of-age {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  margin-left: 4px;
 }
 
 .of-empty {

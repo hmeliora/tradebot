@@ -113,6 +113,13 @@ async def run_live_backtests(
 
 
 def main() -> int:
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="Run 100% live 1-year historical backtest (zero mock).")
     parser.add_argument("--exchange", default="mexc", help="Exchange ID (mexc, bybit, binance, okx)")
     parser.add_argument(

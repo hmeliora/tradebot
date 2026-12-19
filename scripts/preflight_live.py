@@ -161,6 +161,13 @@ def evaluate_preflight(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="Trade Pro Max Production Preflight Checker")
     parser.add_argument(
         "--check-network",

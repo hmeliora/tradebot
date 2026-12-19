@@ -173,6 +173,7 @@ const state = {
   showOrderflow: localStorage.getItem("tpm_show_of") !== "0", // Default ON: lightweight live CVD + L2 Walls + 28-pair Whale Tape
   orderflowTimer: null,
   orderflowFetchSeq: 0,
+  orderflowTapeScope: localStorage.getItem("tpm_of_scope") === "symbol" ? "symbol" : "all",
   latestOrderflow: null,
   tvIndSeries: null,
   tvLevelLines: [],
@@ -191,6 +192,7 @@ const state = {
     candles: [],
     tickTimer: null,
     fetchSeq: 0,
+    lastMexcTickAt: 0,
   },
   reportModal: {
     open: false,
@@ -338,7 +340,7 @@ function showToast(msg) {
 async function apiFetch(path, options = {}) {
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
   if (options.auth && state.apiToken) headers["X-API-Token"] = state.apiToken;
-  const resp = await fetch(path, { credentials: "same-origin", ...options, headers });
+  const resp = await fetch(path, { credentials: "same-origin", cache: "no-store", ...options, headers });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     if (resp.status === 401 && options.auth) {
@@ -1012,7 +1014,7 @@ async function runAutonomousInspectorStep() {
       const liqTxt = liqUsd >= 1000 ? ` · Cháy 60s $${(liqUsd / 1000).toFixed(0)}K` : "";
       const pxTxt = loaded2 && loaded2.last_price ? `$${fmtPx(loaded2.last_price)}` : "";
       setInspectorHud(
-        `🧠 [2/3] ${target.symbol} ${pxTxt} · Khung M5 · OBI ${obiVal >= 0 ? "+" : ""}${obiVal.toFixed(2)}${liqTxt} · 13 bài Quant`,
+        `🧠 [2/3] ${target.symbol} ${pxTxt} · Khung M5 · OBI ${obiVal >= 0 ? "+" : ""}${obiVal.toFixed(2)}${liqTxt} · 16 bài Quant V4.0`,
         `Soi ${target.symbol} [2/3]: Khung M5 (Quét râu / Nén / ORB / VWAP)`
       );
       renderSniperDeck();
@@ -2428,14 +2430,17 @@ class ChartAITradingOverlay {
           const savedCnt = ((state.sniper && Array.isArray(state.sniper.signals)) ? state.sniper.signals.length : 0);
           if (sig.symbol === curChartSym) {
             const sc = Math.round(Number(sig.confluence_score || 0));
-            const tier = sc >= 80 && sig.grade !== "REJECTED" ? "🏆 A+" : `🔥 ${sc}đ`;
+            const grUp = String(sig.grade || "").toUpperCase();
+            const tier = (grUp === "S" || sc >= 90) && grUp !== "REJECTED"
+              ? "💎 S-TIER"
+              : (sc >= 80 && grUp !== "REJECTED" ? "🏆 A+" : `🔥 ${sc}đ`);
             badge.textContent = `${tier} · ${sig.symbol} ${viSide(sig.side)} (${sig.suggested_leverage}×) · Vào ${fmtPx(sig.entry_low)}–${fmtPx(sig.entry_high)} | TP1 ${fmtPx(sig.tp1)} | SL ${fmtPx(sig.stop_loss)}`;
           } else {
-            badge.textContent = state.liveScanNote || `⚛ QUANT SCAN · ${curChartSym || "22 CẶP"} · 13 BÀI QUANT (${savedCnt} KÈO ≥70đ)`;
+            badge.textContent = state.liveScanNote || `⚛ QUANT SCAN · ${curChartSym || "28 CẶP"} · 16 BÀI QUANT V4.0 (${savedCnt} KÈO ≥70đ)`;
           }
         }
       } else if (badge) {
-        badge.textContent = state.liveScanNote || "⚛ QUANT SCAN · 22+ CẶP · 13 BÀI QUANT (BINARY GATE 0/1)";
+        badge.textContent = state.liveScanNote || "⚛ QUANT SCAN · 28 CẶP · 16 BÀI QUANT V4.0 (BINARY GATE 0/1)";
       }
     } else {
       const meta = STRATEGIES[state.strategy];
@@ -3249,19 +3254,38 @@ async function switchStrategy(stratKey) {
     renderDirectionalDeck();
     await loadDirectionalView();
   } else {
-    await refreshSniperStatus();
-    const selSig = getSelectedSniperSignal();
-    const sym = (selSig && selSig.symbol) || $("sniper-chart-symbol")?.value || "BTC/USDT";
-    const tf = (selSig && ["1m", "3m", "5m", "15m"].includes(String(selSig.timeframe || "").toLowerCase()))
-      ? String(selSig.timeframe).toLowerCase()
+    // Fast parallel startup: fetch initial chart candles simultaneously with Sniper journal so chart paints <0.5s!
+    const initSig = getSelectedSniperSignal();
+    const initSym = (initSig && initSig.symbol) || $("sniper-chart-symbol")?.value || "BTC/USDT";
+    const initTf = (initSig && ["1m", "3m", "5m", "15m"].includes(String(initSig.timeframe || "").toLowerCase()))
+      ? String(initSig.timeframe).toLowerCase()
       : ($("sniper-chart-tf")?.value || "5m");
     if ($("sniper-chart-symbol")) {
-      addCustomSymbolToDropdowns(sym);
-      $("sniper-chart-symbol").value = sym;
+      addCustomSymbolToDropdowns(initSym);
+      $("sniper-chart-symbol").value = initSym;
     }
-    if ($("sniper-chart-tf")) $("sniper-chart-tf").value = tf;
-    $("strat-focus-chip").textContent = `${sym} · MEXC 0% · ${tf.toUpperCase()}`;
-    await loadCandlesIntoMainChart("mexc", sym, tf, true);
+    if ($("sniper-chart-tf")) $("sniper-chart-tf").value = initTf;
+    $("strat-focus-chip").textContent = `${initSym} · MEXC 0% · ${initTf.toUpperCase()}`;
+
+    await Promise.all([
+      refreshSniperStatus(),
+      loadCandlesIntoMainChart("mexc", initSym, initTf, true),
+    ]);
+
+    const selSig = getSelectedSniperSignal();
+    const sym = (selSig && selSig.symbol) || initSym;
+    const tf = (selSig && ["1m", "3m", "5m", "15m"].includes(String(selSig.timeframe || "").toLowerCase()))
+      ? String(selSig.timeframe).toLowerCase()
+      : initTf;
+    if (sym !== initSym || tf !== initTf) {
+      if ($("sniper-chart-symbol")) {
+        addCustomSymbolToDropdowns(sym);
+        $("sniper-chart-symbol").value = sym;
+      }
+      if ($("sniper-chart-tf")) $("sniper-chart-tf").value = tf;
+      $("strat-focus-chip").textContent = `${sym} · MEXC 0% · ${tf.toUpperCase()}`;
+      await loadCandlesIntoMainChart("mexc", sym, tf, true);
+    }
     if (selSig) syncSniperSignalOnChart(selSig);
     renderSniperDeck();
   }
@@ -3475,12 +3499,12 @@ function clearDedicatedSignalLines() {
     for (const pl of sm.priceLines) {
       try {
         sm.candleSeries.removePriceLine(pl);
-      } catch (_) {}
+      } catch (_) { }
     }
     if (typeof sm.candleSeries.setMarkers === "function") {
       try {
         sm.candleSeries.setMarkers([]);
-      } catch (_) {}
+      } catch (_) { }
     }
   }
   sm.priceLines = [];
@@ -3618,7 +3642,7 @@ function drawDedicatedSignalLinesAndMarkers(sig, candles, levels) {
               text: `${isLong ? "VÀO MUA" : "VÀO BÁN"} ${score}đ`,
             },
           ]);
-        } catch (_) {}
+        } catch (_) { }
       }
     }
   }
@@ -3632,13 +3656,75 @@ function updateDedicatedModalLivePriceBadge(livePx) {
   const eLow = Number(sig.entry_low || 0);
   const eHigh = Number(sig.entry_high || 0);
   const entryMid = Number(sig.entry_price || 0) || (eLow > 0 && eHigh > 0 ? (eLow + eHigh) / 2 : eLow || eHigh);
+  const tp1 = Number(sig.tp1 || 0);
+  const tp2 = Number(sig.tp2 || 0);
+  const sl = Number(sig.stop_loss || 0);
   const isLong = String(sig.side || "").toLowerCase() === "long";
   const diffPct = entryMid > 0 ? ((px - entryMid) / entryMid) * 100 : 0;
   const favorable = isLong ? diffPct >= 0 : diffPct <= 0;
   const inZone = eLow > 0 && eHigh > 0 && px >= eLow * 0.9995 && px <= eHigh * 1.0005;
-  const tag = inZone ? " · 🎯 TRONG VÙNG VÀO" : "";
-  elPx.textContent = `Giá LIVE: $${fmtPx(px)} (${diffPct >= 0 ? "+" : ""}${diffPct.toFixed(2)}% vs Entry)${tag}`;
-  elPx.className = `scm-live-price mono ${inZone ? "q-accent" : favorable ? "pos" : "neg"}`;
+  const hitSl = sl > 0 && (isLong ? px <= sl : px >= sl);
+  const hitTp2 = tp2 > 0 && (isLong ? px >= tp2 : px <= tp2);
+  const hitTp1 = tp1 > 0 && (isLong ? px >= tp1 : px <= tp1);
+  let tag = "";
+  let cls = favorable ? "pos" : "neg";
+  if (hitSl) {
+    tag = " · ❌ DƯỚI SL";
+    cls = "neg";
+  } else if (hitTp2) {
+    tag = " · 🏆 VƯỢT TP2";
+    cls = "pos";
+  } else if (hitTp1) {
+    tag = " · ✅ VƯỢT TP1";
+    cls = "pos";
+  } else if (inZone) {
+    tag = " · 🎯 TRONG VÙNG VÀO";
+    cls = "q-accent";
+  }
+  elPx.textContent = `LIVE ${fmtVnClock()}: $${fmtPx(px)} (${diffPct >= 0 ? "+" : ""}${diffPct.toFixed(2)}% vs Entry)${tag}`;
+  elPx.className = `scm-live-price mono ${cls}`;
+}
+
+function applyLivePriceToDedicatedModal(livePx, sourceTag = "LIVE") {
+  const sm = state.signalModal;
+  const px = Number(livePx || 0);
+  if (!sm.open || !sm.sig || !(px > 0)) return;
+  updateDedicatedModalLivePriceBadge(px);
+
+  if (sm.candleSeries && Array.isArray(sm.candles) && sm.candles.length) {
+    const tfSec = _tfToSeconds(sm.tf || "5m");
+    const lastBar = sm.candles[sm.candles.length - 1];
+    const lastTime = Number(lastBar.time || 0);
+    const nowBucket = Math.max(lastTime, Math.floor(Date.now() / 1000 / tfSec) * tfSec);
+    if (nowBucket > lastTime) {
+      const freshBar = {
+        time: nowBucket,
+        open: Number(lastBar.close),
+        high: Math.max(Number(lastBar.close), px),
+        low: Math.min(Number(lastBar.close), px),
+        close: px,
+        volume: 0,
+      };
+      sm.candles.push(freshBar);
+      if (sm.candles.length > 400) sm.candles.shift();
+      try {
+        sm.candleSeries.update({ ...freshBar });
+      } catch (_) { }
+    } else {
+      const updatedBar = {
+        time: lastTime,
+        open: Number(lastBar.open),
+        high: Math.max(Number(lastBar.high), px),
+        low: Math.min(Number(lastBar.low), px),
+        close: px,
+        volume: Number(lastBar.volume || 0),
+      };
+      sm.candles[sm.candles.length - 1] = updatedBar;
+      try {
+        sm.candleSeries.update({ ...updatedBar });
+      } catch (_) { }
+    }
+  }
 }
 
 function stopDedicatedModalLiveTick() {
@@ -3650,7 +3736,7 @@ function stopDedicatedModalLiveTick() {
 
 function startDedicatedModalLiveTick() {
   stopDedicatedModalLiveTick();
-  state.signalModal.tickTimer = setInterval(async () => {
+  const pullTick = async () => {
     const sm = state.signalModal;
     if (!sm.open || !sm.sig || document.hidden) return;
     try {
@@ -3659,31 +3745,15 @@ function startDedicatedModalLiveTick() {
       );
       const px = Number(tick?.price || 0);
       if (!(px > 0) || !sm.open) return;
-      updateDedicatedModalLivePriceBadge(px);
-      refreshDedicatedModalOrderflow();
-      if (sm.candleSeries && sm.candles.length) {
-        const tfSec = _tfToSeconds(sm.tf || "5m");
-        const nowBucket = Math.floor(Date.now() / 1000 / tfSec) * tfSec;
-        let last = sm.candles[sm.candles.length - 1];
-        if (nowBucket > Number(last.time)) {
-          last = {
-            time: nowBucket,
-            open: Number(last.close),
-            high: Math.max(Number(last.close), px),
-            low: Math.min(Number(last.close), px),
-            close: px,
-            volume: 0,
-          };
-          sm.candles.push(last);
-        } else {
-          last.close = px;
-          if (px > Number(last.high)) last.high = px;
-          if (px < Number(last.low)) last.low = px;
-        }
-        sm.candleSeries.update(last);
+      if (String(tick?.source || "").toLowerCase() === "live_mexc") {
+        sm.lastMexcTickAt = Date.now();
       }
-    } catch (_) {}
-  }, 2500);
+      applyLivePriceToDedicatedModal(px, tick?.source || "LIVE");
+      refreshDedicatedModalOrderflow();
+    } catch (_) { }
+  };
+  setTimeout(pullTick, 150);
+  state.signalModal.tickTimer = setInterval(pullTick, 1500);
 }
 
 async function loadDedicatedSignalChartCandles(tfOverride = null) {
@@ -3707,7 +3777,8 @@ async function loadDedicatedSignalChartCandles(tfOverride = null) {
     if (seq !== sm.fetchSeq || !sm.open) return;
 
     const chart = ensureDedicatedSignalChart();
-    const candles = Array.isArray(data.candles) ? data.candles : [];
+    const rawCandles = Array.isArray(data.candles) ? data.candles : [];
+    const candles = rawCandles.map((c) => ({ ...c }));
     sm.candles = candles;
     if (chart && sm.candleSeries) {
       sm.candleSeries.setData(candles);
@@ -3720,6 +3791,9 @@ async function loadDedicatedSignalChartCandles(tfOverride = null) {
         sm.indSeries.bbLower.setData(Array.isArray(ind.bb_lower) ? ind.bb_lower : []);
       }
       drawDedicatedSignalLinesAndMarkers(sig, candles, data.levels || null);
+      try {
+        chart.priceScale("right").applyOptions({ autoScale: true });
+      } catch (_) { }
       chart.timeScale().fitContent();
     }
 
@@ -3923,14 +3997,16 @@ async function openDedicatedSignalChart(sig, standalone = false) {
   $("sniper-chart-modal")?.classList.remove("hidden");
 
   const score = Math.round(Number(sig.confluence_score || 0));
-  const isRejected = String(sig.grade || "").toUpperCase() === "REJECTED";
-  const isAPlus = !isRejected && (sig.is_a_plus || score >= 80);
-  const icon = isAPlus ? "🏆" : isRejected ? "🛑" : "🔥";
+  const gradeUp = String(sig.grade || "").toUpperCase();
+  const isRejected = gradeUp === "REJECTED";
+  const isSTier = !isRejected && (gradeUp === "S" || score >= 90);
+  const isAPlus = !isRejected && !isSTier && (sig.is_a_plus || score >= 80);
+  const icon = isSTier ? "💎" : isAPlus ? "🏆" : isRejected ? "🛑" : "🔥";
   if ($("scm-title")) $("scm-title").textContent = `${icon} ${sig.symbol} · ${viSide(sig.side)}`;
   const scPill = $("scm-score-pill");
   if (scPill) {
-    scPill.textContent = `${isAPlus ? "A+" : isRejected ? "AI CHẶN" : "≥70đ"} · ${score}/100đ`;
-    scPill.className = `lux-pill mono ${isRejected ? "pill-veto" : isAPlus ? "pill-pass" : "pill-warn"}`;
+    scPill.textContent = `${isSTier ? "S-TIER" : isAPlus ? "A+" : isRejected ? "AI CHẶN" : "≥70đ"} · ${score}/100đ`;
+    scPill.className = `lux-pill mono ${isRejected ? "pill-veto" : (isSTier || isAPlus) ? "pill-pass" : "pill-warn"}`;
   }
   if ($("scm-lev-pill")) $("scm-lev-pill").textContent = `${sig.suggested_leverage || 10}× ISO`;
   const outPill = $("scm-outcome-pill");
@@ -3982,6 +4058,21 @@ function activeOrderflowSymbol() {
   return (opp && opp.symbol) || state.inspector?.currentSymbol || "BTC/USDT";
 }
 
+function _fmtWallStatusTag(wall) {
+  const st = String(wall?.status || "").toUpperCase();
+  const lbl = wall?.status_vi || "";
+  if (!lbl) return null;
+  const cls = st === "REAL" ? "tag-real" : st === "RELOADING" ? "tag-reload" : st === "NEW" ? "tag-new" : "";
+  return el("span", `of-wall-tag ${cls}`.trim(), lbl);
+}
+
+function _fmtAgeShort(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return `${m}p`;
+}
+
 function renderOrderflowStrip(data) {
   if (!data) return;
   const symPill = $("of-symbol-pill");
@@ -3993,7 +4084,7 @@ function renderOrderflowStrip(data) {
   if (!symPill || !wallsHost || !tapeHost) return;
 
   const cvdEx = String(data.cvd_exchange || "binance").toUpperCase();
-  const subCnt = Number(data.cvd_subscribed_count || data.tracked_symbols_count || 22);
+  const subCnt = Number(data.cvd_subscribed_count || data.tracked_symbols_count || 28);
   symPill.textContent = `${data.symbol || "BTC/USDT"} · CVD ${cvdEx} (${subCnt} cặp)`;
   const buyPct = Math.max(5, Math.min(95, Math.round(Number(data.buy_ratio_60s ?? 0.5) * 100)));
   if (fill) fill.style.width = `${buyPct}%`;
@@ -4004,7 +4095,7 @@ function renderOrderflowStrip(data) {
   const oiTxt = data.oi_delta_5m_pct != null ? ` · ΔOI ${Number(data.oi_delta_5m_pct) >= 0 ? "+" : ""}${Number(data.oi_delta_5m_pct).toFixed(2)}%` : "";
   if (met) {
     met.textContent = data.symbol_tracked_for_cvd === false
-      ? `Ngoài luồng WS CVD (${subCnt} cặp) · Đang đọc sổ lệnh L2${oiTxt}`
+      ? `Ngoài luồng WS CVD (${subCnt} cặp) · Đang đọc cụm L2${oiTxt}`
       : `Mua ${buyPct}% · CVD60 ${cvd60} · 3p ${cvd3m} · Cá mập ${wNet}${oiTxt}`;
   }
   if (verd) {
@@ -4012,7 +4103,7 @@ function renderOrderflowStrip(data) {
     verd.className = `of-verdict ${data.bias === "BULL" ? "pos" : data.bias === "BEAR" ? "neg" : ""}`;
   }
 
-  // Column 2: L2 Orderbook Walls (contractSize-normalized USD Top Bid/Ask Wall + OBI + exact L2 exchange tag)
+  // Column 2: Clustered L2 Orderbook Walls (±0.65% depth=100, ContractSize normalized, Anti-Spoof tagged)
   clear(wallsHost);
   const ob = data.orderbook || {};
   const l2Ex = String(data.l2_exchange || ob.exchange || "mexc").toUpperCase();
@@ -4020,18 +4111,31 @@ function renderOrderflowStrip(data) {
   const spr = Number(ob.spread_bps || 0);
   const bidWall = ob.bid_wall;
   const askWall = ob.ask_wall;
+  if ($("of-l2-meta-pill")) {
+    const cov = Number(ob.coverage_pct || 0);
+    $("of-l2-meta-pill").textContent = cov > 0 ? `[${l2Ex}] ±${cov.toFixed(2)}% · CHỐNG SPOOF` : `[${l2Ex}] CỤM ±0.65%`;
+  }
   if (bidWall || askWall) {
-    if (askWall) {
-      const rAsk = el("div", "of-wall-row wall-ask");
-      rAsk.appendChild(el("span", "neg", `Tường BÁN ${fmtPx(askWall.price)}`));
-      rAsk.appendChild(el("span", "", `$${(Number(askWall.usd || 0) / 1000).toFixed(1)}K`));
-      wallsHost.appendChild(rAsk);
-    }
-    if (bidWall) {
-      const rBid = el("div", "of-wall-row wall-bid");
-      rBid.appendChild(el("span", "pos", `Tường MUA ${fmtPx(bidWall.price)}`));
-      rBid.appendChild(el("span", "", `$${(Number(bidWall.usd || 0) / 1000).toFixed(1)}K`));
-      wallsHost.appendChild(rBid);
+    const maxWallUsd = Math.max(1, Number(askWall?.usd || 0), Number(bidWall?.usd || 0));
+    const appendWallRow = (w, isBid) => {
+      const r = el("div", `of-wall-row ${isBid ? "wall-bid" : "wall-ask"}`);
+      const bar = el("div", "of-wall-bar");
+      bar.style.width = `${Math.min(100, Math.max(8, Math.round((Number(w.usd || 0) / maxWallUsd) * 100)))}%`;
+      r.appendChild(bar);
+      const distTxt = w.dist_pct != null ? ` (${Number(w.dist_pct) >= 0 ? "+" : ""}${Number(w.dist_pct).toFixed(2)}%)` : "";
+      const left = el("span", isBid ? "pos" : "neg", `${isBid ? "Tường MUA" : "Tường BÁN"} ${fmtPx(w.price)}${distTxt}`);
+      const tag = _fmtWallStatusTag(w);
+      if (tag) left.appendChild(tag);
+      const ratioTxt = w.ratio != null ? `${Number(w.ratio).toFixed(1)}× · ` : "";
+      const right = el("span", "", `${ratioTxt}$${(Number(w.usd || 0) / 1000).toFixed(1)}K`);
+      r.appendChild(left);
+      r.appendChild(right);
+      wallsHost.appendChild(r);
+    };
+    if (askWall) appendWallRow(askWall, false);
+    if (bidWall) appendWallRow(bidWall, true);
+    if (ob.spoof_alert_vi) {
+      wallsHost.appendChild(el("div", "of-spoof-warn", ob.spoof_alert_vi));
     }
     const rMeta = el("div", "of-wall-row");
     rMeta.appendChild(el("span", obi >= 0.15 ? "pos" : obi <= -0.15 ? "neg" : "", `[${l2Ex}] OBI ${obi >= 0 ? "+" : ""}${obi.toFixed(2)}`));
@@ -4041,20 +4145,56 @@ function renderOrderflowStrip(data) {
     wallsHost.appendChild(el("div", "of-empty", `Chưa có độ sâu L2 từ ${l2Ex} — đang kết nối lại...`));
   }
 
-  // Column 3: Global Whale Tape + Liquidations across all tracked pairs (click any pair to inspect!)
+  // Column 3: Institutional Whale Sweeps (350ms aggregated) + Liquidations (All pairs OR Current Symbol only)
+  const scopeBtn = $("btn-of-tape-scope");
+  const scopeSym = state.orderflowTapeScope === "symbol";
+  const shortFocus = String(data.symbol || "BTC/USDT").replace("/USDT", "");
+  if (scopeBtn) {
+    scopeBtn.textContent = scopeSym ? `Chỉ ${shortFocus}` : `Tất cả (${subCnt})`;
+    scopeBtn.classList.toggle("active", scopeSym);
+  }
+
   clear(tapeHost);
+  const srcWhales = scopeSym
+    ? (Array.isArray(data.symbol_whales) ? data.symbol_whales : [])
+    : (Array.isArray(data.global_whales) ? data.global_whales : []);
+  const srcLiqs = (Array.isArray(data.recent_liquidations) ? data.recent_liquidations : [])
+    .filter((lq) => !scopeSym || lq.symbol === data.symbol);
+
   const items = [];
-  (Array.isArray(data.global_whales) ? data.global_whales : []).slice(0, 8).forEach((w) => {
-    items.push({ kind: "whale", ts: w.timestamp || "", symbol: w.symbol, side: w.side, price: w.price, usd: Number(w.notional_usd || 0) });
+  srcWhales.slice(0, 10).forEach((w) => {
+    items.push({
+      kind: "whale",
+      ts: w.timestamp || "",
+      symbol: w.symbol,
+      side: w.side,
+      price: w.price,
+      usd: Number(w.notional_usd || 0),
+      tier: String(w.tier || "WHALE"),
+      fills: Number(w.fills_count || 1),
+      impact: Number(w.impact_bps || 0),
+      age: Number(w.age_seconds || 0),
+    });
   });
-  (Array.isArray(data.recent_liquidations) ? data.recent_liquidations : []).slice(0, 5).forEach((lq) => {
-    items.push({ kind: "liq", ts: lq.timestamp || "", symbol: lq.symbol, side: lq.liquidated_side, price: lq.price, usd: Number(lq.notional_usd || 0) });
+  srcLiqs.slice(0, 5).forEach((lq) => {
+    items.push({
+      kind: "liq",
+      ts: lq.timestamp || "",
+      symbol: lq.symbol,
+      side: lq.liquidated_side,
+      price: lq.price,
+      usd: Number(lq.notional_usd || 0),
+      tier: "LIQ",
+      fills: 1,
+      impact: 0,
+      age: Number(lq.age_seconds || 0),
+    });
   });
   items.sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
 
   if (!items.length) {
     const statusTxt = data.connected_cvd
-      ? `Đang canh lệnh Cá Mập (≥$${Math.round(Number(data.whale_threshold_usd || 10000) / 1000)}K) & lệnh Cháy trên ${subCnt} cặp (${cvdEx})...`
+      ? `Đang gom Sweep Cá Mập ≥$${Math.round(Number(data.whale_threshold_usd || 15000) / 1000)}K (${scopeSym ? shortFocus : `${subCnt} cặp`})...`
       : `Đang kết nối WebSocket aggTrade & forceOrder (${subCnt} cặp)...`;
     tapeHost.appendChild(el("div", "of-empty", statusTxt));
     return;
@@ -4063,13 +4203,26 @@ function renderOrderflowStrip(data) {
   items.slice(0, 6).forEach((it) => {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = `of-tape-row ${it.kind === "liq" ? "tape-liq" : ""}`;
+    const isMega = it.tier.includes("MEGA");
+    const isStale = it.age > 120;
+    btn.className = `of-tape-row ${it.kind === "liq" ? "tape-liq" : isMega ? "tape-mega" : ""}${isStale ? " tape-stale" : ""}`.trim();
     const isBuy = it.side === "BUY" || it.side === "SHORT";
-    const badge = it.kind === "liq"
-      ? `🔥 CHÁY ${it.side}`
-      : (it.side === "BUY" ? "🐋 MÚC" : "🐋 XẢ");
+    let badge = "";
+    if (it.kind === "liq") {
+      badge = `🔥 CHÁY ${it.side}`;
+    } else if (it.tier === "MEGA_SWEEP") {
+      badge = `🐳 MEGA ${it.fills}× ${isBuy ? "MÚC" : "XẢ"}`;
+    } else if (it.tier === "MEGA") {
+      badge = `🐳 MEGA ${isBuy ? "MÚC" : "XẢ"}`;
+    } else if (it.tier === "SWEEP") {
+      badge = `⚡ SWEEP ${it.fills}× ${isBuy ? "MÚC" : "XẢ"}`;
+    } else {
+      badge = isBuy ? "🐋 MÚC" : "🐋 XẢ";
+    }
     const left = el("span", it.kind === "liq" ? "warn" : (isBuy ? "pos" : "neg"), `${badge} ${String(it.symbol || "").replace("/USDT", "")}`);
-    const right = el("span", "", `$${(it.usd / 1000).toFixed(0)}K @ ${fmtPx(it.price)}`);
+    const impTxt = it.fills >= 2 && Math.abs(it.impact) >= 0.5 ? ` (${it.impact >= 0 ? "+" : ""}${it.impact.toFixed(1)}bp)` : "";
+    const right = el("span", "", `$${(it.usd / 1000).toFixed(0)}K @ ${fmtPx(it.price)}${impTxt}`);
+    right.appendChild(el("span", "of-age", _fmtAgeShort(it.age)));
     btn.appendChild(left);
     btn.appendChild(right);
     btn.addEventListener("click", () => {
@@ -4140,8 +4293,10 @@ async function refreshDedicatedModalOrderflow() {
     host.appendChild(track);
 
     const ob = data.orderbook || {};
-    const bidW = ob.bid_wall ? `Tường Bid ${fmtPx(ob.bid_wall.price)} ($${(ob.bid_wall.usd / 1000).toFixed(1)}K)` : "Bid —";
-    const askW = ob.ask_wall ? `Tường Ask ${fmtPx(ob.ask_wall.price)} ($${(ob.ask_wall.usd / 1000).toFixed(1)}K)` : "Ask —";
+    const bwSt = ob.bid_wall?.status_vi ? ` [${ob.bid_wall.status_vi}]` : "";
+    const awSt = ob.ask_wall?.status_vi ? ` [${ob.ask_wall.status_vi}]` : "";
+    const bidW = ob.bid_wall ? `Tường Bid ${fmtPx(ob.bid_wall.price)} ($${(ob.bid_wall.usd / 1000).toFixed(1)}K${bwSt})` : "Bid —";
+    const askW = ob.ask_wall ? `Tường Ask ${fmtPx(ob.ask_wall.price)} ($${(ob.ask_wall.usd / 1000).toFixed(1)}K${awSt})` : "Ask —";
     host.appendChild(
       el(
         "div",
@@ -4150,22 +4305,29 @@ async function refreshDedicatedModalOrderflow() {
       )
     );
     host.appendChild(el("div", "lr-meta mono", `🧱 [${l2Ex}] ${bidW} · ${askW}`));
+    if (ob.spoof_alert_vi) {
+      host.appendChild(el("div", "of-spoof-warn", ob.spoof_alert_vi));
+    }
     host.appendChild(el("div", `of-verdict ${data.bias === "BULL" ? "pos" : data.bias === "BEAR" ? "neg" : ""}`, data.verdict_vi || ""));
 
     const symWhales = Array.isArray(data.symbol_whales) ? data.symbol_whales.slice(0, 3) : [];
     if (symWhales.length) {
       symWhales.forEach((w) => {
         const isBuy = w.side === "BUY";
+        const fills = Number(w.fills_count || 1);
+        const kindTag = String(w.tier || "").includes("MEGA")
+          ? `🐳 MEGA${fills >= 2 ? ` ${fills}×` : ""}`
+          : (fills >= 2 ? `⚡ SWEEP ${fills}×` : "🐋");
         host.appendChild(
           el(
             "div",
             `lr-meta mono ${isBuy ? "pos" : "neg"}`,
-            `• ${isBuy ? "🐋 MÚC" : "🐋 XẢ"} $${(Number(w.notional_usd || 0) / 1000).toFixed(0)}K @ ${fmtPx(w.price)}`
+            `• ${kindTag} ${isBuy ? "MÚC" : "XẢ"} $${(Number(w.notional_usd || 0) / 1000).toFixed(0)}K @ ${fmtPx(w.price)} (${_fmtAgeShort(w.age_seconds || 0)} trước)`
           )
         );
       });
     }
-  } catch (_) {}
+  } catch (_) { }
 }
 
 function syncOrderflowStripVisibility() {
@@ -4255,9 +4417,9 @@ async function loadWinrateReport(days = 0) {
   if (state.reportModal.loading) return;
   state.reportModal.loading = true;
   const upd = $("rep-updated-at");
-  if (upd) upd.textContent = "Đang tải từ SQLite vĩnh viễn...";
+  if (upd) upd.textContent = "Đang tải & đối soát lịch sử M1 từ SQLite vĩnh viễn...";
   try {
-    const data = await apiFetch(`/api/sniper/report?days=${d}`);
+    const data = await apiFetch(`/api/sniper/report?days=${d}&reconcile=true`);
     state.reportModal.data = data;
     renderWinrateReport(data);
   } catch (err) {
@@ -4835,7 +4997,7 @@ async function loadCandlesIntoMainChart(exchange, symbol, timeframe, preferLive)
       // Force right price scale autoScale on every symbol/TF switch so price range never sticks to previous coin
       try {
         chart.priceScale("right").applyOptions({ autoScale: true });
-      } catch (_) {}
+      } catch (_) { }
       chart.timeScale().fitContent();
     } else if (fbCanvas && chartAIOverlay && Array.isArray(data.candles) && data.candles.length) {
       tvHost.classList.add("hidden");
@@ -5651,7 +5813,8 @@ function renderSniperDeck() {
       : "0 kèo ≥70đ — tự lưu ngay khi phát hiện";
   }
   if ($("sniper-quota-pill")) {
-    $("sniper-quota-pill").textContent = `${sn ? sn.alerts_sent_last_hour : 0}/${sn ? sn.max_alerts_per_hour : 6} TIN/H`;
+    const sent1h = Number(sn ? sn.alerts_sent_last_hour : 0);
+    $("sniper-quota-pill").textContent = `✈ ĐÃ BẮN ${sent1h} TIN/1H (100% ≥70đ)`;
   }
   if ($("sniper-last-scan")) {
     $("sniper-last-scan").textContent = sn && sn.last_scan ? `${fmtVnClock(sn.last_scan)} VN` : "Chưa quét";
@@ -5748,6 +5911,9 @@ function renderSniperDeck() {
     );
     if (outcome) {
       symLine.appendChild(el("span", `lux-pill ${outcome.cls}`, outcome.text));
+    }
+    if (!isRejected && sig.telegram_sent) {
+      symLine.appendChild(el("span", "lux-pill pill-pass", "✈ Tele"));
     }
     left.appendChild(symLine);
     left.appendChild(
@@ -6044,7 +6210,7 @@ function renderSniperDeck() {
     $("sn-detail-title").textContent = `${selScan.symbol} · ${act}`;
     $("sn-detail-sub").textContent = score > 0
       ? `Bài gần nhất: ${selScan.best_setup || "—"} (${selScan.best_tf || "5m"}) · ${score.toFixed(0)}/80đ`
-      : `Giá $${fmtPx(selScan.price)} · Soi đủ 13 bài Quant M1/M3/M5`;
+      : `Giá $${fmtPx(selScan.price)} · Soi đủ 16 bài Quant V4.0 M1/M3/M5`;
     $("sn-detail-lev").textContent = act === "QUAN SÁT" ? "RÌNH VÀO" : "ĐỨNG NGOÀI";
 
     // If Sổ Kèo already has >=70pt signals while user is inspecting a live scan pair, keep 1-click access to the latest signal chart!
@@ -6138,7 +6304,7 @@ function updateKineticOverlay() {
     big.textContent = sel ? `${sel.suggested_leverage}× ISO` : (enabled ? "SNIPER ON" : "SNIPER OFF");
     cap.textContent = sel
       ? `${sel.symbol} · ${viSide(sel.side)} · ${sel.timeframe}`
-      : `${curSym} · ${(state.inspector.currentTf || "5m").toUpperCase()} · 13 BÀI QUANT`;
+      : `${curSym} · ${(state.inspector.currentTf || "5m").toUpperCase()} · 16 BÀI QUANT V4.0`;
     pill.textContent = enabled ? "ĐANG CANH" : "CHỜ BẬT";
     pill.className = `lux-pill mono ${enabled ? "pill-pass" : "pill-warn"}`;
     [
@@ -6882,13 +7048,14 @@ async function dispatchDirectional(strategyKind, executePaper) {
 
 async function triggerSniperScanNow() {
   try {
-    const res = await apiFetch("/api/sniper/scan?prefer_live=true&dispatch_telegram=false", {
+    const shouldDispatch = state.sniper?.enabled !== false;
+    const res = await apiFetch(`/api/sniper/scan?prefer_live=true&dispatch_telegram=${shouldDispatch}`, {
       method: "POST",
       auth: true,
     });
     await refreshSniperStatus();
     pulsePanels("scan", `⚡ SNIPER (${res.scanned_count || 0} KÈO)`);
-    showToast(`Đã quét Sniper M1–M5: tìm thấy ${res.scanned_count || 0} kèo A+.`);
+    showToast(`Đã quét Sniper V4.0 M1–M5: tìm thấy ${res.scanned_count || 0} kèo ≥70đ.`);
   } catch (err) {
     showToast(`Lỗi quét Sniper: ${err.message}`);
   }
@@ -6969,10 +7136,17 @@ function connectWebSocket() {
             $("kpi-liq-60s").className = liq >= 500000 ? "neg" : liq >= 100000 ? "warn" : "";
           }
           // Consistency guard: only apply Binance/Bybit WS ticks directly onto chart when exchange matches
-          // (MEXC charts stay 100% pure MEXC via 2s /api/market/live-tick, preventing cross-exchange price jitter!)
+          // (MEXC charts stay 100% pure MEXC via /api/market/live-tick, preventing cross-exchange price jitter!)
           const focusEx = getCurrentFocusExchange();
           if (msg.ticker_exchange && focusEx === String(msg.ticker_exchange).toLowerCase()) {
             applyLiveTickToChart(msg.prices, `${focusEx.toUpperCase()} WS`);
+          }
+          // Live-update Dedicated Signal Modal price/candle when MEXC REST hasn't ticked in the last 2.5s
+          const sm = state.signalModal;
+          if (sm.open && sm.sig && msg.prices && Number(msg.prices[sm.sig.symbol] || 0) > 0) {
+            if (Date.now() - Number(sm.lastMexcTickAt || 0) > 2500) {
+              applyLivePriceToDedicatedModal(Number(msg.prices[sm.sig.symbol]), `${String(msg.ticker_exchange || "WS").toUpperCase()} WS`);
+            }
           }
           return;
         }
@@ -6993,6 +7167,9 @@ function connectWebSocket() {
         }
         if (msg.type === "sniper_update") {
           refreshSniperStatus();
+          if (state.reportModal.open && Number(msg.reconciled_count || 0) > 0) {
+            loadWinrateReport(state.reportModal.days);
+          }
           if (!state.replay.active && msg.latest_signal) {
             // Immediate priority interrupt whenever a real A+ signal fires!
             interruptInspectorForAPlus(msg.latest_signal);
@@ -7201,6 +7378,11 @@ function bindEvents() {
     syncOrderflowStripVisibility();
     showToast(state.showOrderflow ? "Đã bật bảng Dòng Lệnh Trực Tiếp (CVD · L2 · Cá Mập)" : "Đã thu gọn bảng Dòng Lệnh");
   });
+  $("btn-of-tape-scope")?.addEventListener("click", () => {
+    state.orderflowTapeScope = state.orderflowTapeScope === "symbol" ? "all" : "symbol";
+    localStorage.setItem("tpm_of_scope", state.orderflowTapeScope);
+    if (state.latestOrderflow) renderOrderflowStrip(state.latestOrderflow);
+  });
   $("btn-bot-inspector")?.addEventListener("click", () => {
     const ins = state.inspector;
     ins.enabled = !ins.enabled;
@@ -7357,6 +7539,15 @@ function bindEvents() {
       if (btn) { btn.disabled = false; btn.textContent = "🔗 Kết Nối & Tự Lấy ID"; }
     }
   });
+  const RETIRED_GROQ_CLIENT_MODELS = new Set([
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "llama-3.1-70b-versatile",
+    "llama3-70b-8192",
+    "llama3-8b-8192",
+    "mixtral-8x7b-32768",
+    "gemma2-9b-it",
+  ]);
   const saveAISettings = async (autoTestAfter = false) => {
     const rawKeys = ($("set-ai-keys")?.value || "").trim();
     let aiEnabled = Boolean($("set-ai-enabled")?.checked);
@@ -7373,13 +7564,20 @@ function bindEvents() {
         provider = "auto";
       } else if (hasGroq) {
         provider = "groq";
-        if (!model || model.startsWith("gemini")) model = "llama-3.3-70b-versatile";
+        if (!model || model.startsWith("gemini") || RETIRED_GROQ_CLIENT_MODELS.has(model.toLowerCase())) {
+          model = "openai/gpt-oss-120b";
+        }
       } else if (hasGemini && provider === "groq") {
         provider = "gemini";
-        if (!model || model.startsWith("llama")) model = "gemini-2.5-flash";
+        if (!model || model.startsWith("llama") || model.startsWith("openai/")) model = "gemini-2.5-flash";
       }
       if ($("set-ai-provider")) $("set-ai-provider").value = provider;
       if ($("set-ai-model") && model) $("set-ai-model").value = model;
+    }
+
+    if ((provider === "groq" || provider === "auto") && RETIRED_GROQ_CLIENT_MODELS.has(model.toLowerCase())) {
+      model = "openai/gpt-oss-120b";
+      if ($("set-ai-model")) $("set-ai-model").value = model;
     }
 
     const res = await apiFetch("/api/settings/update", {
@@ -7388,7 +7586,7 @@ function bindEvents() {
       body: JSON.stringify({
         ai_enabled: aiEnabled,
         ai_provider: provider,
-        ai_model: model || (provider === "groq" ? "llama-3.3-70b-versatile" : "gemini-2.5-flash"),
+        ai_model: model || (provider === "groq" ? "openai/gpt-oss-120b" : "gemini-2.5-flash"),
         ai_api_keys: rawKeys || null,
       }),
     });
@@ -7397,14 +7595,16 @@ function bindEvents() {
     if (autoTestAfter && aiEnabled) {
       const testRes = await apiFetch("/api/settings/test-ai", { method: "POST", auth: true });
       renderAIKeyPoolBadges(testRes.key_pool || []);
+      const usedModel = testRes.model || model || "";
+      if (usedModel && $("set-ai-model")) $("set-ai-model").value = usedModel;
       if ($("ai-prod-status")) {
         $("ai-prod-status").textContent = testRes.ok
-          ? `✅ Đã lưu & kết nối AI thành công (Key #${testRes.active_key_index} ${testRes.masked_key} · ${testRes.provider.toUpperCase()})!`
+          ? `✅ Đã lưu & kết nối AI thành công (Key #${testRes.active_key_index} ${testRes.masked_key} · ${testRes.provider.toUpperCase()} · ${usedModel})!`
           : `⚠ Đã lưu vào .env nhưng Test AI báo: ${testRes.error}`;
       }
       showToast(
         testRes.ok
-          ? `✅ Lưu & Kết nối AI OK (Key #${testRes.active_key_index} ${testRes.masked_key})!`
+          ? `✅ Lưu & Kết nối AI OK (Key #${testRes.active_key_index} ${testRes.masked_key} · ${usedModel})!`
           : `Đã lưu .env · AI chưa sẵn sàng: ${testRes.error}`
       );
       return testRes;
@@ -7441,12 +7641,14 @@ function bindEvents() {
       } else {
         const res = await apiFetch("/api/settings/test-ai", { method: "POST", auth: true });
         renderAIKeyPoolBadges(res.key_pool || []);
+        const usedModel = res.model || "";
+        if (usedModel && $("set-ai-model")) $("set-ai-model").value = usedModel;
         if ($("ai-prod-status")) {
           $("ai-prod-status").textContent = res.ok
-            ? `✅ AI OK (Key #${res.active_key_index} ${res.masked_key} · ${res.provider.toUpperCase()}): ${res.reply}`
+            ? `✅ AI OK (Key #${res.active_key_index} ${res.masked_key} · ${res.provider.toUpperCase()} · ${usedModel}): ${res.reply}`
             : `❌ AI chưa sẵn sàng: ${res.error}`;
         }
-        showToast(res.ok ? `AI OK (Key #${res.active_key_index} ${res.masked_key}): ${res.reply}` : `AI chưa sẵn sàng: ${res.error}`);
+        showToast(res.ok ? `AI OK (Key #${res.active_key_index} ${res.masked_key} · ${usedModel}): ${res.reply}` : `AI chưa sẵn sàng: ${res.error}`);
       }
     } catch (err) {
       if ($("ai-prod-status")) $("ai-prod-status").textContent = `❌ Lỗi Test AI: ${err.message}`;
@@ -7470,9 +7672,9 @@ function bindEvents() {
     const prov = $("set-ai-provider").value;
     const modInp = $("set-ai-model");
     if (!modInp) return;
-    if (prov === "groq" && (!modInp.value || modInp.value.startsWith("gemini"))) {
-      modInp.value = "llama-3.3-70b-versatile";
-    } else if (prov === "gemini" && (!modInp.value || modInp.value.startsWith("llama"))) {
+    if (prov === "groq" && (!modInp.value || modInp.value.startsWith("gemini") || RETIRED_GROQ_CLIENT_MODELS.has(modInp.value.toLowerCase()))) {
+      modInp.value = "openai/gpt-oss-120b";
+    } else if (prov === "gemini" && (!modInp.value || modInp.value.startsWith("llama") || modInp.value.startsWith("openai/"))) {
       modInp.value = "gemini-2.5-flash";
     }
   });
@@ -7647,6 +7849,7 @@ async function boot() {
     state.lowGpuMode = true;
     document.documentElement.setAttribute("data-effects", "sleep");
     bindEvents();
+    connectWebSocket();
     const targetId = urlParams.get("signal") || "";
     try {
       const sn = await apiFetch("/api/sniper/latest").catch(() => null);
@@ -7695,13 +7898,13 @@ async function boot() {
     if (!document.hidden) refreshSniperStatus();
   }, 30000);
   await Promise.all([
-    refreshHealthAndReadiness(),
+    switchStrategy("sniper"),
     refreshPositionsAndRisk(),
+    refreshHealthAndReadiness(),
     refreshDbStats(),
     refreshAIPulse(),
-    refreshRadar(false),
-    switchStrategy("sniper"),
   ]);
+  refreshRadar(false);
   updateKineticOverlay();
   syncAgentMesh();
   syncOrderflowStripVisibility();

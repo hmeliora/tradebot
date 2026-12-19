@@ -949,8 +949,18 @@ class SQLiteRepository(StorageRepository):
                     # Keep the original signal_id to avoid duplicate clutter while upgrading score/metadata
                     prev_id = str(existing["signal_id"])
                     prev_score = float(existing["confluence_score"] or 0.0)
+                    try:
+                        prev_payload = json.loads(existing["payload_json"] or "{}")
+                        if not isinstance(prev_payload, dict):
+                            prev_payload = {}
+                    except Exception:
+                        prev_payload = {}
+                    was_sent = bool(prev_payload.get("telegram_sent", False))
+                    now_sent = bool(payload.get("telegram_sent", False))
+                    merged_sent = was_sent or now_sent
                     if score >= prev_score:
                         payload["signal_id"] = prev_id
+                        payload["telegram_sent"] = merged_sent
                         conn.execute(
                             """
                             UPDATE sniper_signals
@@ -960,6 +970,13 @@ class SQLiteRepository(StorageRepository):
                             (tf, round(score, 1), grade, created_iso, json.dumps(payload, ensure_ascii=False), prev_id),
                         )
                         self._upsert_permanent_ledger_row(conn, payload)
+                        conn.commit()
+                    elif now_sent and not was_sent:
+                        prev_payload["telegram_sent"] = True
+                        conn.execute(
+                            "UPDATE sniper_signals SET payload_json = ? WHERE signal_id = ?",
+                            (json.dumps(prev_payload, ensure_ascii=False), prev_id),
+                        )
                         conn.commit()
                     return prev_id
 
@@ -991,6 +1008,53 @@ class SQLiteRepository(StorageRepository):
             self._upsert_permanent_ledger_row(conn, payload)
             conn.commit()
             return sig_id
+
+    def is_sniper_signal_telegram_sent(self, signal_id: str) -> bool:
+        """Check persistent SQLite delivery flag for a canonical Sniper signal card."""
+        sig_id = str(signal_id or "").strip()
+        if not sig_id:
+            return False
+        with self._lock:
+            row = self._get_conn().execute(
+                "SELECT payload_json FROM sniper_signals WHERE signal_id = ?",
+                (sig_id,),
+            ).fetchone()
+            if not row:
+                return False
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+                return bool(isinstance(payload, dict) and payload.get("telegram_sent", False))
+            except Exception:
+                return False
+
+    def mark_sniper_signal_telegram_sent(self, signal_id: str) -> bool:
+        """Atomically persist telegram_sent=True after confirmed Telegram Bot API delivery."""
+        sig_id = str(signal_id or "").strip()
+        if not sig_id:
+            return False
+        with self._lock:
+            conn = self._get_conn()
+            row = conn.execute(
+                "SELECT payload_json FROM sniper_signals WHERE signal_id = ?",
+                (sig_id,),
+            ).fetchone()
+            if not row:
+                return False
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+                if not isinstance(payload, dict):
+                    payload = {}
+            except Exception:
+                payload = {}
+            if payload.get("telegram_sent") is True:
+                return True
+            payload["telegram_sent"] = True
+            conn.execute(
+                "UPDATE sniper_signals SET payload_json = ? WHERE signal_id = ?",
+                (json.dumps(payload, ensure_ascii=False), sig_id),
+            )
+            conn.commit()
+            return True
 
     def prune_expired_sniper_signals(self, retention_days: int = 5) -> int:
         """Delete persisted Sniper signals older than `retention_days` days."""

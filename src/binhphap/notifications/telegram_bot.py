@@ -244,29 +244,50 @@ class TelegramController:
             return False
 
         url = f"https://api.telegram.org/bot{self._env.telegram_bot_token}/sendMessage"
-        try:
-            async with self._build_http_client(10.0) as client:
-                resp = await client.post(
-                    url,
-                    json={
-                        "chat_id": target_chat_id,
-                        "text": text[:4000],
-                        "disable_web_page_preview": True,
-                    },
-                )
-                resp.raise_for_status()
-            return True
-        except Exception as exc:
-            logger.warning("Failed sending Telegram message: %s", exc)
-            self._repo.add_audit_log(
-                AuditLogEntry(
-                    level="WARNING",
-                    component="telegram",
-                    event_type="SEND_FAILED",
-                    message=str(exc),
-                )
+        payload = {
+            "chat_id": target_chat_id,
+            "text": text[:4000],
+            "disable_web_page_preview": True,
+        }
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                async with self._build_http_client(10.0) as client:
+                    resp = await client.post(url, json=payload)
+                    if resp.status_code == 200:
+                        return True
+                    if resp.status_code == 429 and attempt == 0:
+                        retry_after = 1.5
+                        try:
+                            data = resp.json()
+                            ra = float((data.get("parameters") or {}).get("retry_after", 1.5))
+                            retry_after = max(1.0, min(5.0, ra))
+                        except Exception:
+                            retry_after = 1.5
+                        await asyncio.sleep(retry_after)
+                        continue
+                    if resp.status_code >= 500 and attempt == 0:
+                        await asyncio.sleep(1.0)
+                        continue
+                    resp.raise_for_status()
+                return True
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0 and isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
+                    await asyncio.sleep(1.0)
+                    continue
+                break
+
+        logger.warning("Failed sending Telegram message: %s", last_exc)
+        self._repo.add_audit_log(
+            AuditLogEntry(
+                level="WARNING",
+                component="telegram",
+                event_type="SEND_FAILED",
+                message=str(last_exc or "Telegram send failed"),
             )
-            return False
+        )
+        return False
 
     async def handle_incoming_command(self, user_id: int, raw_text: str) -> Optional[str]:
         """Authorize user against strict allowlist and dispatch remote commands."""

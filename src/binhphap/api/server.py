@@ -63,11 +63,16 @@ from binhphap.core.enums import DefenseSeverity, ExecutionMode, OrderSide, Posit
 from binhphap.core.events import EventBus
 from binhphap.core.logging import configure_logging
 from binhphap.defenses.orderbook_vwap import estimate_vwap_execution
+from binhphap.exchanges.fast_klines import FastPublicKlineClient
 from binhphap.exchanges.fee_sync import FeeSyncService
 from binhphap.exchanges.historical_store import resample_candles
 from binhphap.exchanges.macro_feeds import FreeMacroFeedsClient
 from binhphap.exchanges.market_hub import MarketDataHub
-from binhphap.exchanges.orderflow import compute_orderbook_imbalance
+from binhphap.exchanges.orderflow import (
+    L2WallTracker,
+    cluster_l2_liquidity_zones,
+    compute_orderbook_imbalance,
+)
 from binhphap.execution.backtest_engine import BacktestEngine
 from binhphap.execution.live_engine import CCXTLiveOrderClient, LiveExecutionEngine, is_live_position
 from binhphap.execution.paper_engine import PaperTradingEngine
@@ -335,6 +340,8 @@ class TradingPlatform:
         self._oi_delta_cache: Dict[str, float] = {}
         self._pdh_pdl_cache: Dict[str, Tuple[float, float]] = {}
         self._orderflow_l2_cache: Dict[str, Tuple[float, Dict[str, object]]] = {}
+        self._l2_wall_tracker = L2WallTracker()
+        self.fast_klines = FastPublicKlineClient(timeout_seconds=3.2)
 
         self.radar_using_synthetic: bool = False
         self.last_radar_scan: Optional[datetime] = None
@@ -351,6 +358,9 @@ class TradingPlatform:
         self._ai_pulse_task: Optional[asyncio.Task[None]] = None
         self._oi_levels_task: Optional[asyncio.Task[None]] = None
         self._hot_money_task: Optional[asyncio.Task[None]] = None
+        self._pending_reconcile_task: Optional[asyncio.Task[None]] = None
+        self._pending_reconcile_lock: Optional[asyncio.Lock] = None
+        self._last_pending_reconcile_mono: float = 0.0
         self._last_db_curation: Optional[Dict[str, object]] = None
         self._ws_clients: Set[WebSocket] = set()
         self._register_telegram_commands()
@@ -370,10 +380,10 @@ class TradingPlatform:
         symbol: str,
         exchange: str = "mexc",
         ttl_seconds: float = 2.5,
-        depth: int = 20,
+        depth: int = 100,
         timeout: float = 2.2,
     ) -> Dict[str, object]:
-        """Fetch contractSize-normalized Futures L2 walls & OBI with per-(exchange,symbol) TTL cache & failover."""
+        """Fetch contractSize-normalized deep Futures L2 (depth=100) clustered into ±0.65% liquidity zones + Anti-Spoof persistence."""
         sym = symbol.upper().strip()
         ex = (exchange or "mexc").lower().strip()
         cache_key = f"{ex}:{sym}"
@@ -412,39 +422,11 @@ class TradingPlatform:
                     break
 
         if book is not None and book.bids and book.asks:
-            mid = book.mid_price
-            spread_bps = ((book.best_ask - book.best_bid) / mid * 10_000.0) if mid > 0.0 else 0.0
-            top_bids = [
-                {"price": lv.price, "usd": round(lv.price * lv.amount, 0)}
-                for lv in book.bids[:12]
-                if lv.price > 0.0 and lv.amount > 0.0
-            ]
-            top_asks = [
-                {"price": lv.price, "usd": round(lv.price * lv.amount, 0)}
-                for lv in book.asks[:12]
-                if lv.price > 0.0 and lv.amount > 0.0
-            ]
-            bid_sum = sum(x["usd"] for x in top_bids)
-            ask_sum = sum(x["usd"] for x in top_asks)
-            tot_depth = bid_sum + ask_sum
-            obi = ((bid_sum - ask_sum) / tot_depth) if tot_depth > 0.0 else 0.0
-            bid_wall = max(top_bids, key=lambda x: x["usd"]) if top_bids else None
-            ask_wall = max(top_asks, key=lambda x: x["usd"]) if top_asks else None
-            l2_data: Dict[str, object] = {
-                "exchange": book.exchange,
-                "l2_fresh": l2_fresh,
-                "mid_price": mid,
-                "spread_bps": round(spread_bps, 2),
-                "obi": round(obi, 4),
-                "bid_depth_usd": round(bid_sum, 0),
-                "ask_depth_usd": round(ask_sum, 0),
-                "bid_avg_usd": round(bid_sum / len(top_bids), 1) if top_bids else 0.0,
-                "ask_avg_usd": round(ask_sum / len(top_asks), 1) if top_asks else 0.0,
-                "bid_wall": bid_wall,
-                "ask_wall": ask_wall,
-                "top_bids": top_bids[:6],
-                "top_asks": top_asks[:6],
-            }
+            clustered = cluster_l2_liquidity_zones(book, max_dist_pct=0.0065)
+            l2_data: Dict[str, object] = self._l2_wall_tracker.update(
+                book.exchange, sym, clustered, now_mono=now_mono
+            )
+            l2_data["l2_fresh"] = l2_fresh
             if len(self._orderflow_l2_cache) > 96:
                 self._orderflow_l2_cache.clear()
             self._orderflow_l2_cache[cache_key] = (now_mono, l2_data)
@@ -456,14 +438,22 @@ class TradingPlatform:
             "mid_price": self._resolve_latest_price(sym) or 0.0,
             "spread_bps": 0.0,
             "obi": 0.0,
+            "obi_near": 0.0,
             "bid_depth_usd": 0.0,
             "ask_depth_usd": 0.0,
             "bid_avg_usd": 0.0,
             "ask_avg_usd": 0.0,
+            "coverage_pct": 0.0,
+            "zone_step_bps": 0.0,
             "bid_wall": None,
             "ask_wall": None,
+            "bid_walls": [],
+            "ask_walls": [],
             "top_bids": [],
             "top_asks": [],
+            "bid_spoof_pulled": False,
+            "ask_spoof_pulled": False,
+            "spoof_alert_vi": "",
         }
 
     async def get_live_orderflow(
@@ -471,11 +461,11 @@ class TradingPlatform:
         symbol: str,
         exchange: str = "mexc",
     ) -> Dict[str, object]:
-        """Aggregate live Orderflow (CVD, Whale Tape across all 22-36 pairs, Liquidations, and L2 Depth Walls)."""
+        """Aggregate live Orderflow (CVD, 350ms Institutional Whale Sweeps, Liquidations, and Clustered ±0.65% L2 Walls)."""
         sym = symbol.upper().strip()
         ex = (exchange or "mexc").lower().strip()
         of = self.realtime_stream.get_orderflow_snapshot(sym, limit_symbol=12, limit_global=18)
-        l2_data = await self._fetch_fresh_l2_summary(sym, exchange=ex, ttl_seconds=2.5, depth=20, timeout=2.5)
+        l2_data = await self._fetch_fresh_l2_summary(sym, exchange=ex, ttl_seconds=2.5, depth=100, timeout=2.5)
 
         cvd_60s = float(of.get("cvd_60s_usd", 0.0) or 0.0)
         buy_r = float(of.get("buy_ratio_60s", 0.5) or 0.5)
@@ -603,7 +593,7 @@ class TradingPlatform:
         # Native Telegram `/` popup menu (auto-synced via setMyCommands)
         self.telegram.set_menu_commands(
             [
-                {"command": "scan", "description": "⚡ Quét ngay 22+ cặp (13 bài Quant M1–M5)"},
+                {"command": "scan", "description": "⚡ Quét ngay 22–28 cặp (16 bài Quant V4.0 M1–M5)"},
                 {"command": "pulse", "description": "🤖 AI nhận định nhanh toàn thị trường & 3 kèo sáng"},
                 {"command": "watch", "description": "👀 Xem kèo đang QUAN SÁT & lý do chưa vào"},
                 {"command": "why", "description": "🧠 Giải trình AI cho 1 cặp (vd: /why SOL)"},
@@ -628,7 +618,7 @@ class TradingPlatform:
             "✅ TRADE PRO MAX AI — MENU LỆNH PRODUCTION\n"
             f"• Chế độ: {self.router.mode.value.upper()} | Sniper A+: {sniper_state} | AI: {ai_tag}\n\n"
             "📌 Lệnh hay dùng (bấm / để chọn nhanh):\n"
-            "• /scan — Quét ngay 22+ cặp (13 bài Quant M1–M5)\n"
+            "• /scan — Quét ngay 22–28 cặp (16 bài Quant V4.0 M1–M5)\n"
             "• /pulse — AI nhận định nhanh toàn cảnh thị trường\n"
             "• /watch — Xem kèo đang QUAN SÁT & lý do đứng ngoài\n"
             "• /why SOL — Giải trình chi tiết AI về 1 cặp coin\n"
@@ -661,6 +651,9 @@ class TradingPlatform:
             self._ai_pulse_task = asyncio.create_task(self._ai_market_pulse_loop(), name="ai-market-pulse-loop")
             self._oi_levels_task = asyncio.create_task(self._oi_and_levels_loop(), name="oi-levels-loop")
             self._hot_money_task = asyncio.create_task(self._hot_money_loop(), name="hot-money-universe-loop")
+            self._pending_reconcile_task = asyncio.create_task(
+                self._pending_reconcile_loop(), name="pending-sniper-reconcile-loop"
+            )
             await self.realtime_stream.start()
             self.telegram.start_polling()
 
@@ -678,6 +671,7 @@ class TradingPlatform:
             self._ai_pulse_task,
             self._oi_levels_task,
             self._hot_money_task,
+            self._pending_reconcile_task,
         ):
             if task is not None:
                 task.cancel()
@@ -696,9 +690,125 @@ class TradingPlatform:
         self._ai_pulse_task = None
         self._oi_levels_task = None
         self._hot_money_task = None
+        self._pending_reconcile_task = None
         await self.telegram.stop_polling()
+        await self.fast_klines.close()
         await self.hub.close()
         self.repo.close()
+
+    async def reconcile_pending_sniper_outcomes(
+        self,
+        max_signals: int = 80,
+        only_expired: bool = False,
+    ) -> Dict[str, int]:
+        """Auto-grade PENDING Sniper signals from before restart/downtime using exact historical M1 windows [created -> deadline]."""
+        if self._pending_reconcile_lock is None:
+            self._pending_reconcile_lock = asyncio.Lock()
+        async with self._pending_reconcile_lock:
+            now_utc = datetime.now(timezone.utc)
+            pending = self.sniper_tracker.get_pending_outcomes(
+                only_expired=only_expired, now=now_utc
+            )[: max(1, int(max_signals))]
+            if not pending:
+                self._last_pending_reconcile_mono = time.monotonic()
+                return {
+                    "checked": 0,
+                    "resolved": 0,
+                    "remaining_pending": len(self.sniper_tracker.get_pending_outcomes()),
+                }
+
+            primary_ex = "binance" if "binance" in self.hub.active_exchanges else (
+                "bybit" if "bybit" in self.hub.active_exchanges else "mexc"
+            )
+            sem = asyncio.Semaphore(4)
+            resolved_total = 0
+
+            async def _grade_one(rec: Any) -> int:
+                async with sem:
+                    created = (
+                        rec.created_at.astimezone(timezone.utc)
+                        if rec.created_at.tzinfo
+                        else rec.created_at.replace(tzinfo=timezone.utc)
+                    )
+                    deadline = created + timedelta(minutes=max(3, int(rec.time_exit_minutes or 12)))
+                    end_dt = min(now_utc, deadline + timedelta(minutes=2))
+                    if end_dt <= created + timedelta(seconds=55):
+                        return 0
+                    bars, _ = await self.fast_klines.fetch_klines_window(
+                        symbol=rec.symbol,
+                        start_dt=created,
+                        end_dt=end_dt,
+                        timeframe="1m",
+                        preferred_exchange=primary_ex,
+                    )
+                    if not bars:
+                        return 0
+                    newly = self.sniper_tracker.evaluate_with_candles(rec.symbol, bars)
+                    cnt = 0
+                    for res_out in newly:
+                        if float(res_out.confluence_score or 0.0) >= 70.0 and str(res_out.grade or "").upper() != "REJECTED":
+                            self.repo.save_permanent_outcome(res_out.model_dump(mode="json"))
+                        self.repo.update_sniper_signal_outcome(
+                            signal_id=res_out.signal_id,
+                            outcome_status=res_out.status,
+                            realized_r=res_out.realized_r,
+                            resolved_at=res_out.resolved_at.isoformat() if res_out.resolved_at else None,
+                        )
+                        cnt += 1
+                    return cnt
+
+            counts = await asyncio.gather(*(_grade_one(rec) for rec in pending), return_exceptions=True)
+            for c in counts:
+                if isinstance(c, int):
+                    resolved_total += c
+
+            self._last_pending_reconcile_mono = time.monotonic()
+            if resolved_total > 0:
+                sniper_days = max(1, int(self.config.env.sniper_journal_retention_days))
+                self.latest_sniper_signals = self.repo.list_sniper_signals(
+                    min_score=70.0, limit=300, max_age_days=sniper_days
+                )
+                self.repo.add_audit_log(
+                    AuditLogEntry(
+                        level="INFO",
+                        component="sniper",
+                        event_type="SNIPER_PENDING_RECONCILED",
+                        message=(
+                            f"Tự động chấm bù {resolved_total}/{len(pending)} kèo Sniper cũ "
+                            f"theo nến M1 lịch sử thật và ghi nhận vào Sổ Win-Rate vĩnh viễn."
+                        ),
+                    )
+                )
+                await self.broadcast_ws(
+                    {
+                        "type": "sniper_update",
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "reconciled_count": resolved_total,
+                    }
+                )
+
+            return {
+                "checked": len(pending),
+                "resolved": resolved_total,
+                "remaining_pending": len(self.sniper_tracker.get_pending_outcomes()),
+            }
+
+    async def _pending_reconcile_loop(self) -> None:
+        """Startup catch-up + 5-min safety net: ensures NO pre-restart or rotated-coin PENDING signal stays ungraded."""
+        await asyncio.sleep(2.5)
+        first_run = True
+        while True:
+            try:
+                await self.reconcile_pending_sniper_outcomes(
+                    max_signals=100 if first_run else 40,
+                    only_expired=not first_run,
+                )
+                first_run = False
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Pending sniper outcome reconcile skipped: %s", exc)
+            await asyncio.sleep(300.0)
 
     async def _hot_money_loop(self) -> None:
         """V4.0 Tier 4: Refresh top 4..6 liquid hot-money Futures pairs every 15 minutes (0 trash coins)."""
@@ -1245,9 +1355,9 @@ class TradingPlatform:
                 )
                 cvd_snap = self.realtime_stream.get_cvd_snapshot(sym)
                 of_snap = self.realtime_stream.get_orderflow_snapshot(sym, limit_symbol=4, limit_global=4)
-                # Fresh contractSize-normalized L2 walls & OBI for ALL 22-28 pairs (incl. Hot-Money) so #14 WHALE_WALL_BOUNCE never reads stale 60s radar cache!
+                # Fresh contractSize-normalized deep L2 clustered walls (depth=100, ±0.65%) + Anti-Spoof pull guard for #14 WHALE_WALL_BOUNCE!
                 l2_live = await self._fetch_fresh_l2_summary(
-                    sym, exchange=primary_ex, ttl_seconds=8.0, depth=15, timeout=1.5
+                    sym, exchange=primary_ex, ttl_seconds=8.0, depth=100, timeout=1.8
                 )
                 ob_walls: Optional[Dict[str, float]] = None
                 bw = l2_live.get("bid_wall")
@@ -1255,13 +1365,17 @@ class TradingPlatform:
                 if isinstance(bw, dict) and isinstance(aw, dict):
                     if abs(float(l2_live.get("obi") or 0.0)) > 0.0:
                         obi = float(l2_live["obi"])
+                    bid_pulled = bool(l2_live.get("bid_spoof_pulled", False))
+                    ask_pulled = bool(l2_live.get("ask_spoof_pulled", False))
                     ob_walls = {
                         "bid_wall_price": float(bw.get("price") or 0.0),
-                        "bid_wall_usd": float(bw.get("usd") or 0.0),
+                        "bid_wall_usd": 0.0 if bid_pulled else float(bw.get("usd") or 0.0),
                         "bid_avg_usd": float(l2_live.get("bid_avg_usd") or 0.0),
                         "ask_wall_price": float(aw.get("price") or 0.0),
-                        "ask_wall_usd": float(aw.get("usd") or 0.0),
+                        "ask_wall_usd": 0.0 if ask_pulled else float(aw.get("usd") or 0.0),
                         "ask_avg_usd": float(l2_live.get("ask_avg_usd") or 0.0),
+                        "bid_wall_age_sec": float(bw.get("age_sec") or 0.0),
+                        "ask_wall_age_sec": float(aw.get("age_sec") or 0.0),
                         "whale_net_60s_usd": float(of_snap.get("whale_net_60s_usd", 0.0) or 0.0),
                     }
                 oi_d5 = self._oi_delta_cache.get(sym.upper())
@@ -1432,7 +1546,7 @@ class TradingPlatform:
         ai_caller = self.ai._call_provider if self.ai.is_available else None
         wave = await evaluate_a_plus_sniper_wave(
             raw_signals,
-            max_signals=2,
+            max_signals=12,
             min_confluence_score=80.0,
             btc_context=self.latest_btc_context,
             news_shield=self.intel_shield,
@@ -1506,60 +1620,125 @@ class TradingPlatform:
                 d["realized_r"] = tr_out.realized_r
             return d
 
-        for sig in wave.approved_signals:
-            sent_tg = False
-            if dispatch_telegram and self.sniper_enabled:
-                cd_key = f"sniper:{sig.symbol}:{sig.side}"
-                if self.sniper_cooldown.should_send(cd_key):
-                    sent_tg = await self.telegram.send_message(
-                        format_sniper_telegram_message(sig),
-                        category="manual_sniper",
-                        chat_id_override=sniper_chat,
-                    )
-            sig_dict = _serialize_sniper(sig, is_a_plus=True, sent_tg=sent_tg)
-            serialized.append(sig_dict)
-            canon_id = self.repo.save_sniper_signal(sig_dict, dedup_window_minutes=5)
-            self.sniper_tracker.drop_duplicate(sig.signal_id, canon_id)
-
-        # Persist ALL strong >=70pt setups and also dispatch clean Grade-A (>= SNIPER_TELEGRAM_MIN_SCORE) to Telegram
+        # 100% 1-to-1 Parity: EVERY actionable non-rejected >= 70pt signal is persisted AND sent to Telegram
+        # (NO 6/hour choke cap, NO 2-per-wave limit, NO burning cooldown before delivery succeeds).
+        # Duplicate spam is prevented strictly by canonical 5m `(symbol, setup_name, side)` card + persistent `telegram_sent`.
         min_tg_score = max(70.0, float(self.config.env.sniper_telegram_min_score))
-        persisted_70_new = len(serialized)
-        seen_grade_a_syms = {s.symbol for s in wave.approved_signals}
-        grade_a_sent_wave = 0
-        for sig in wave.rejected_signals:
-            if sig.signal_id in approved_ids:
-                continue
+        unified_candidates: List[tuple] = []
+        seen_wave_ids: Set[str] = set()
+        seen_wave_keys: Set[tuple] = set()
+
+        for sig in wave.approved_signals:
             sc_val = float(getattr(sig, "confluence_score", 0.0) or 0.0)
             if sc_val < 70.0:
                 continue
-            is_clean_grade_a = (
-                sc_val >= min_tg_score
-                and str(getattr(sig, "grade", "")).upper() != "REJECTED"
-                and str(getattr(sig, "ai_verdict", "") or "").upper() != "REJECT"
-                and sig.symbol not in seen_grade_a_syms
-                and grade_a_sent_wave < 2
-            )
-            sent_tg = False
-            if is_clean_grade_a and dispatch_telegram and self.sniper_enabled:
-                cd_key = f"sniper:{sig.symbol}:{sig.side}"
-                if self.sniper_cooldown.should_send(cd_key):
-                    sent_tg = await self.telegram.send_message(
-                        format_sniper_telegram_message(sig),
-                        category="manual_sniper",
-                        chat_id_override=sniper_chat,
-                    )
-                    if sent_tg:
-                        seen_grade_a_syms.add(sig.symbol)
-                        grade_a_sent_wave += 1
-            sig_dict = _serialize_sniper(sig, is_a_plus=False, sent_tg=sent_tg)
-            if sent_tg:
-                serialized.append(sig_dict)
+            wkey = (sig.symbol.upper(), str(sig.setup_name), str(sig.side).upper())
+            if sig.signal_id in seen_wave_ids or wkey in seen_wave_keys:
+                continue
+            seen_wave_ids.add(sig.signal_id)
+            seen_wave_keys.add(wkey)
+            unified_candidates.append((sig, True))
+
+        overflow_and_grade_a = sorted(
+            wave.rejected_signals,
+            key=lambda s: (
+                1 if str(getattr(s, "grade", "")).upper() == "S" else 0,
+                float(getattr(s, "confluence_score", 0.0) or 0.0),
+                float(getattr(s, "rr_tp2", 0.0) or 0.0),
+            ),
+            reverse=True,
+        )
+        for sig in overflow_and_grade_a:
+            if sig.signal_id in approved_ids or sig.signal_id in seen_wave_ids:
+                continue
+            sc_val = float(getattr(sig, "confluence_score", 0.0) or 0.0)
+            grade_up = str(getattr(sig, "grade", "") or "").upper()
+            ai_v_up = str(getattr(sig, "ai_verdict", "") or "").upper()
+            if sc_val < 70.0 or grade_up == "REJECTED" or ai_v_up == "REJECT":
+                continue
+            wkey = (sig.symbol.upper(), str(sig.setup_name), str(sig.side).upper())
+            if wkey in seen_wave_keys:
+                continue
+            seen_wave_ids.add(sig.signal_id)
+            seen_wave_keys.add(wkey)
+            is_ap = grade_up in ("S", "A+") and sc_val >= 80.0
+            unified_candidates.append((sig, is_ap))
+
+        persisted_70_new = 0
+        sent_in_wave = 0
+        attempted_ids_in_wave: Set[str] = set()
+        for sig, is_ap in unified_candidates:
+            sc_val = float(getattr(sig, "confluence_score", 0.0) or 0.0)
+            sig_dict = _serialize_sniper(sig, is_a_plus=is_ap, sent_tg=False)
             canon_id = self.repo.save_sniper_signal(sig_dict, dedup_window_minutes=5)
             self.sniper_tracker.drop_duplicate(sig.signal_id, canon_id)
             persisted_70_new += 1
 
+            effective_id = str(canon_id or sig.signal_id)
+            already_sent = self.repo.is_sniper_signal_telegram_sent(effective_id)
+            sent_tg = already_sent
+            if dispatch_telegram and self.sniper_enabled and sc_val >= min_tg_score and not already_sent:
+                attempted_ids_in_wave.add(effective_id)
+                if sent_in_wave > 0:
+                    await asyncio.sleep(0.35)
+                delivered = await self.telegram.send_message(
+                    format_sniper_telegram_message(sig),
+                    category="manual_sniper",
+                    chat_id_override=sniper_chat,
+                )
+                if delivered:
+                    sent_tg = True
+                    sent_in_wave += 1
+                    self.repo.mark_sniper_signal_telegram_sent(effective_id)
+                    self.sniper_cooldown.record_sent(f"sniper:{sig.symbol}:{sig.setup_name}:{sig.side}")
+            sig_dict["signal_id"] = effective_id
+            sig_dict["telegram_sent"] = sent_tg
+            serialized.append(sig_dict)
+
+        # Fresh-unsent catch-up sweep (<= 180s old): if an earlier scan or transient Telegram hiccup
+        # left a fresh >=70pt card unsent, deliver it on the next cycle without immediately hammering failed calls!
+        if dispatch_telegram and self.sniper_enabled:
+            now_catchup = datetime.now(timezone.utc)
+            recent_cards = self.repo.list_sniper_signals(min_score=min_tg_score, limit=25, max_age_days=1)
+            for card in recent_cards:
+                if card.get("telegram_sent") is True:
+                    continue
+                if str(card.get("grade") or "").upper() == "REJECTED":
+                    continue
+                if str(card.get("ai_verdict") or "").upper() == "REJECT":
+                    continue
+                cid = str(card.get("signal_id") or "").strip()
+                if not cid or cid in attempted_ids_in_wave:
+                    continue
+                raw_ts = str(card.get("created_at") or "").strip()
+                try:
+                    c_dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    if c_dt.tzinfo is None:
+                        c_dt = c_dt.replace(tzinfo=timezone.utc)
+                    age_sec = (now_catchup - c_dt).total_seconds()
+                except Exception:
+                    continue
+                if age_sec < -60.0 or age_sec > 180.0:
+                    continue
+                preview_txt = str(card.get("telegram_preview") or "").strip()
+                if not preview_txt:
+                    continue
+                if sent_in_wave > 0:
+                    await asyncio.sleep(0.35)
+                delivered = await self.telegram.send_message(
+                    preview_txt,
+                    category="manual_sniper",
+                    chat_id_override=sniper_chat,
+                )
+                if delivered:
+                    sent_in_wave += 1
+                    self.repo.mark_sniper_signal_telegram_sent(cid)
+                    self.sniper_cooldown.record_sent(
+                        f"sniper:{card.get('symbol')}:{card.get('setup_name')}:{card.get('side')}"
+                    )
+
         sniper_days = max(1, int(self.config.env.sniper_journal_retention_days))
-        if persisted_70_new > 0 or resolved_outcomes_count > 0:
+        if persisted_70_new > 0 or resolved_outcomes_count > 0 or sent_in_wave > 0:
             self.repo.prune_expired_sniper_signals(retention_days=sniper_days)
             self.latest_sniper_signals = self.repo.list_sniper_signals(
                 min_score=70.0, limit=300, max_age_days=sniper_days
@@ -1762,7 +1941,7 @@ class TradingPlatform:
         return (
             f"📡 TRADE PRO MAX STATUS\n"
             f"Mode: {self.router.mode.value.upper()} | Paused: {st.paused} | KillSwitch: {st.kill_switch_active}\n"
-            f"Sniper A+: {'ON' if self.sniper_enabled else 'OFF'} ({self.sniper_cooldown.sent_last_hour()}/{self.config.env.sniper_max_alerts_per_hour} tin/h) | AI: {ai_txt}\n"
+            f"Sniper ≥70đ: {'ON' if self.sniper_enabled else 'OFF'} (đã gửi {self.sniper_cooldown.sent_last_hour()} tin/1h · đủ mọi kèo ≥70đ) | AI: {ai_txt}\n"
             f"Equity: ${st.equity_usd:,.2f} | Daily PnL: ${st.daily_pnl_usd:+,.2f} ({st.daily_loss_pct:.2f}% loss) | HWM: {st.drawdown_tier.upper()}\n"
             f"Open Positions: {st.open_positions_count} | Exposure: ${st.total_exposure_usd:,.2f}\n"
             f"WS Live: {'OK' if rt.connected_ticker else 'RECONNECT'} ({rt.ticker_exchange}) | Cháy 60s: ${rt.global_60s_liq_usd:,.0f}\n"
@@ -1774,14 +1953,20 @@ class TradingPlatform:
         signals = await self.run_manual_sniper_scan_once(prefer_live=True, dispatch_telegram=False)
         if signals:
             lines = [f"🏆 PHÁT HIỆN {len(signals)} KÈO SNIPER (≥70đ):"]
-            for s in signals[:2]:
+            for s in signals[:4]:
                 prev = str(s.get("telegram_preview") or "")
                 if prev:
                     lines.append(prev)
+                cid = str(s.get("signal_id") or "").strip()
+                if cid:
+                    self.repo.mark_sniper_signal_telegram_sent(cid)
+            if len(signals) > 4:
+                extra_syms = ", ".join(f"{s.get('symbol')} ({int(round(float(s.get('confluence_score') or 0)))}đ)" for s in signals[4:])
+                lines.append(f"➕ Còn {len(signals) - 4} kèo ≥70đ khác sẽ được tự động gửi tiếp: {extra_syms}")
             return "\n\n".join(lines)
         watch_rows = [r for r in self.recent_sniper_scan_log if r.get("decision_action") == "QUAN SÁT"][:4]
         lines = [
-            f"🔍 Đã quét xong {len(self.recent_sniper_scan_log)} cặp (13 bài Quant M1/M3/M5):",
+            f"🔍 Đã quét xong {len(self.recent_sniper_scan_log)} cặp (16 bài Quant V4.0 M1/M3/M5):",
             self.last_sniper_abstention_vi,
         ]
         if watch_rows:
@@ -1994,14 +2179,14 @@ class TradingPlatform:
             self.sniper_enabled = True
             return (
                 "MANUAL SCALP SNIPER: ON (100% doc lap voi Auto-Bot).\n"
-                f"Cap quet: {len(self.config.env.sniper_symbol_list)} | Tran: {self.config.env.sniper_max_alerts_per_hour} tin/gio."
+                f"Cap quet: {len(self.config.env.sniper_symbol_list)} | Che do: Gui du moi keo >=70d (khong gioi han tin/gio)."
             )
         if sub == "off":
             self.sniper_enabled = False
             return "MANUAL SCALP SNIPER: OFF. Auto-Bot khong bi anh huong."
         return (
             f"🎯 SNIPER M1–M5 STATUS: {'ĐANG BẬT' if self.sniper_enabled else 'ĐANG TẮT'}\n"
-            f"• Tin đã gửi 1h qua: {self.sniper_cooldown.sent_last_hour()}/{self.config.env.sniper_max_alerts_per_hour}\n"
+            f"• Tin đã gửi 1h qua: {self.sniper_cooldown.sent_last_hour()} tin (gửi đủ mọi kèo ≥70đ · không giới hạn trần/giờ)\n"
             f"• Auto-Bot Paused: {self.risk.state.paused} (cách ly 100%).\n"
             "• Gõ /sniper on hoặc /sniper off để bật/tắt."
         )
@@ -2652,9 +2837,29 @@ def create_app(
     @app.get("/api/sniper/report")
     async def get_sniper_permanent_report(
         days: int = Query(default=0, ge=0, le=3650),
+        reconcile: bool = Query(default=False),
     ) -> Dict[str, object]:
         """Permanent all-time / N-day per-strategy Win-Rate report (immune to 5-day DB cleanup)."""
+        if (
+            reconcile
+            and getattr(platform.hub, "_adapters", None)
+            and (time.monotonic() - platform._last_pending_reconcile_mono) >= 15.0
+            and platform.sniper_tracker.get_pending_outcomes(only_expired=False)
+        ):
+            try:
+                await asyncio.wait_for(
+                    platform.reconcile_pending_sniper_outcomes(max_signals=40, only_expired=False),
+                    timeout=8.0,
+                )
+            except Exception:
+                pass
         return platform.repo.build_permanent_winrate_report(days=days if days > 0 else None)
+
+    @app.post("/api/sniper/reconcile-pending", dependencies=[Depends(verify_api_token)])
+    async def reconcile_sniper_pending_now() -> Dict[str, object]:
+        """Manually trigger historical M1 TP/SL catch-up grading for all PENDING Sniper signals."""
+        res = await platform.reconcile_pending_sniper_outcomes(max_signals=100, only_expired=False)
+        return {"ok": True, **res}
 
     @app.get("/api/export/sniper-report.csv")
     async def export_sniper_report_csv(
@@ -2841,7 +3046,7 @@ def create_app(
             "ai": {
                 "enabled": env.ai_enabled,
                 "provider": env.ai_provider,
-                "model": env.ai_model,
+                "model": platform.ai.active_model,
                 "base_url": env.ai_base_url,
                 "available": platform.ai.is_available,
                 "key_pool": platform.ai.get_key_pool_status(),
@@ -3056,9 +3261,9 @@ def create_app(
 
         live_ping = (
             f"✅ [PRODUCTION CONNECTED] Trade Pro Max AI (@{bot_username})\n"
-            f"• Đã bật 13 bài Quant Sniper M1–M5 (bắn kèo ≥70đ · A+ ≥80đ · tự lọc tin CPI/FOMC/Hack)\n"
+            f"• Đã bật 16 bài Quant V4.0 Sniper M1–M5 (💎 S-Tier ≥90đ · 🏆 A+ ≥80đ · 🔥 A ≥70đ · tự lọc tin CPI/FOMC/Hack)\n"
             f"• Chat ID: {chat_id} | Chế độ: {platform.router.mode.value.upper()}\n"
-            "• Bấm nút Menu (/) để chọn nhanh 14 lệnh (/scan, /pulse, /watch, /why BTC, /news, /status...)."
+            "• Bấm nút Menu (/) để chọn nhanh 15 lệnh (/scan, /report, /pulse, /watch, /why BTC, /news, /status...)."
         )
         delivered = await platform.telegram.send_message(live_ping, category="production_connect", chat_id_override=chat_id)
         platform.repo.add_audit_log(
@@ -3087,10 +3292,10 @@ def create_app(
     async def test_sniper_telegram() -> Dict[str, object]:
         sniper_chat = platform.config.env.resolved_sniper_chat_id
         msg = (
-            "⚡ [TEST KÊNH SNIPER V2 — A+ ONLY]\n"
+            "⚡ [TEST KÊNH SNIPER V4.0 — MỌI KÈO ≥70đ]\n"
             "Kết nối chuông Telegram Sniper thành công!\n"
             f"Trạng thái: {'ĐANG BẬT' if platform.sniper_enabled else 'ĐANG TẮT'} · "
-            f"Giới hạn: {platform.config.env.sniper_max_alerts_per_hour} tin/giờ · "
+            "Chế độ: Gửi đủ 100% mọi kèo ≥70đ (không chặn trần/giờ) · "
             "Cách ly 100% Auto-Bot."
         )
         delivered = await platform.telegram.send_message(
@@ -3174,39 +3379,75 @@ def create_app(
     ) -> Dict[str, object]:
         assert_synthetic_allowed(prefer_live)
         valid_tf = timeframe if timeframe in ("1m", "3m", "5m", "15m", "30m", "1h", "4h") else "15m"
-        candles, is_synth = await platform.hub.fetch_ohlcv(
-            exchange=exchange,
-            symbol=symbol,
-            timeframe=valid_tf,
-            limit=limit,
-            prefer_live=prefer_live,
+        candles: List[Candle] = []
+        candles_htf: List[Candle] = []
+        is_synth = False
+        actual_exchange = exchange
+
+        # Fast-path direct public REST klines with keep-alive pool, RAM cache (10s/300s), parallel 1h fetch & instant failover
+        # (Bypasses CCXT's 3-8s load_markets() and background rate-limiter queues on Windows/macOS!)
+        ex_key = exchange.lower().strip()
+        ex_adapter = getattr(platform.hub, "_adapters", {}).get(ex_key)
+        use_fast_direct = (
+            prefer_live
+            and ex_adapter is not None
+            and ex_adapter.__class__.__name__ == "CCXTExchangeAdapter"
         )
-        # Fallback local OHLCV resample for exchanges that lack native 3m/30m endpoints (e.g. MEXC Futures 3m)
-        if not candles and valid_tf == "3m":
-            c1m, is_synth = await platform.hub.fetch_ohlcv(
+        if use_fast_direct:
+            if valid_tf == "1h":
+                candles, actual_exchange = await platform.fast_klines.fetch_klines_fast(
+                    exchange=ex_key, symbol=symbol, timeframe="1h", limit=limit
+                )
+                candles_htf = candles[-120:] if candles else []
+            else:
+                (candles, actual_exchange), (candles_htf, _) = await asyncio.gather(
+                    platform.fast_klines.fetch_klines_fast(
+                        exchange=ex_key, symbol=symbol, timeframe=valid_tf, limit=limit
+                    ),
+                    platform.fast_klines.fetch_klines_fast(
+                        exchange=ex_key, symbol=symbol, timeframe="1h", limit=120
+                    ),
+                )
+
+        if not candles:
+            candles, is_synth = await platform.hub.fetch_ohlcv(
                 exchange=exchange,
                 symbol=symbol,
-                timeframe="1m",
-                limit=min(600, limit * 3),
+                timeframe=valid_tf,
+                limit=limit,
                 prefer_live=prefer_live,
             )
-            candles = resample_candles(c1m, "3m")[-limit:] if c1m else []
-        elif not candles and valid_tf == "30m":
-            c15m, is_synth = await platform.hub.fetch_ohlcv(
-                exchange=exchange,
-                symbol=symbol,
-                timeframe="15m",
-                limit=min(500, limit * 2),
-                prefer_live=prefer_live,
-            )
-            candles = resample_candles(c15m, "30m")[-limit:] if c15m else []
-        candles_htf, _ = await platform.hub.fetch_ohlcv(
-            exchange=exchange,
-            symbol=symbol,
-            timeframe="1h",
-            limit=120,
-            prefer_live=prefer_live,
-        )
+            # Fallback local OHLCV resample for exchanges that lack native 3m/30m endpoints (e.g. MEXC Futures 3m)
+            if not candles and valid_tf == "3m":
+                c1m, is_synth = await platform.hub.fetch_ohlcv(
+                    exchange=exchange,
+                    symbol=symbol,
+                    timeframe="1m",
+                    limit=min(600, limit * 3),
+                    prefer_live=prefer_live,
+                )
+                candles = resample_candles(c1m, "3m")[-limit:] if c1m else []
+            elif not candles and valid_tf == "30m":
+                c15m, is_synth = await platform.hub.fetch_ohlcv(
+                    exchange=exchange,
+                    symbol=symbol,
+                    timeframe="15m",
+                    limit=min(500, limit * 2),
+                    prefer_live=prefer_live,
+                )
+                candles = resample_candles(c15m, "30m")[-limit:] if c15m else []
+
+        if not candles_htf:
+            if valid_tf == "1h" and candles:
+                candles_htf = candles[-120:]
+            else:
+                candles_htf, _ = await platform.hub.fetch_ohlcv(
+                    exchange=exchange,
+                    symbol=symbol,
+                    timeframe="1h",
+                    limit=120,
+                    prefer_live=prefer_live,
+                )
         regime = detect_market_regime(
             candles_to_dataframe(candles_htf),
             platform.config.strategies.regime_detector,
@@ -3238,7 +3479,7 @@ def create_app(
             latest_ind["oi_delta_5m_pct"] = platform._oi_delta_cache.get(symbol.upper())
 
         return {
-            "exchange": exchange,
+            "exchange": actual_exchange,
             "symbol": symbol,
             "timeframe": valid_tf,
             "is_synthetic": is_synth,
@@ -3270,7 +3511,7 @@ def create_app(
             try:
                 t = await asyncio.wait_for(
                     adapter.fetch_ticker(sym, MarketType.FUTURES),
-                    timeout=2.5,
+                    timeout=2.0,
                 )
                 if t is not None and t.last_price > 0.0:
                     price = float(t.last_price)
@@ -3282,7 +3523,26 @@ def create_app(
             ws_px = platform.realtime_stream.get_live_price(sym, max_age_seconds=20.0)
             if ws_px is not None and ws_px > 0.0:
                 price = float(ws_px)
-                source = "live_ws"
+                source = f"live_ws_{platform.realtime_stream._ticker_exchange}"
+
+        if price is None:
+            for fb_ex in ("binance", "bybit", "mexc"):
+                if fb_ex == ex_id:
+                    continue
+                fb_adapter = platform.hub._adapters.get(fb_ex)
+                if fb_adapter is None:
+                    continue
+                try:
+                    t_fb = await asyncio.wait_for(
+                        fb_adapter.fetch_ticker(sym, MarketType.FUTURES),
+                        timeout=2.0,
+                    )
+                    if t_fb is not None and t_fb.last_price > 0.0:
+                        price = float(t_fb.last_price)
+                        source = f"live_{fb_ex}"
+                        break
+                except Exception:
+                    continue
 
         if price is not None and price > 0.0:
             platform._live_prices[sym] = price

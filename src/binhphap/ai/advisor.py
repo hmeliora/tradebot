@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 import httpx
 
@@ -16,9 +17,111 @@ from binhphap.core.domain import BacktestComparisonReport, TradeTicket
 logger = logging.getLogger("binhphap.ai")
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
-FALLBACK_GROQ_MODEL = "llama-3.1-8b-instant"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+FALLBACK_GROQ_MODEL = "openai/gpt-oss-20b"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+
+# Officially deprecated/retired Groq models -> auto-upgraded transparently so old .env files never hit 404
+RETIRED_GROQ_MODELS = {
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "llama3-70b-8192",
+    "llama3-8b-8192",
+    "llama3-groq-70b-8192-tool-use-preview",
+    "llama3-groq-8b-8192-tool-use-preview",
+    "llama-3.2-90b-vision-preview",
+    "llama-3.2-11b-vision-preview",
+    "mixtral-8x7b-32768",
+    "gemma2-9b-it",
+    "gemma-7b-it",
+}
+
+GROQ_PREFERRED_CHAT_MODELS = (
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3-32b",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "moonshotai/kimi-k2-instruct",
+    "deepseek-r1-distill-llama-70b",
+)
+
+_GROQ_NON_CHAT_TOKENS = (
+    "whisper",
+    "tts",
+    "orpheus",
+    "playai",
+    "guard",
+    "safeguard",
+    "safety",
+    "moderation",
+    "embed",
+    "rerank",
+    "audio",
+    "speech",
+    "transcrib",
+    "allam",
+)
+
+
+def _is_usable_groq_chat_model(model_id: str) -> bool:
+    low = (model_id or "").strip().lower()
+    if not low:
+        return False
+    return not any(tok in low for tok in _GROQ_NON_CHAT_TOKENS)
+
+
+def _rank_groq_chat_model(model_id: str) -> Tuple[int, str]:
+    low = (model_id or "").strip().lower()
+    for idx, pref in enumerate(GROQ_PREFERRED_CHAT_MODELS):
+        if low == pref:
+            return (idx, low)
+    if "gpt-oss-120b" in low:
+        return (10, low)
+    if "gpt-oss" in low:
+        return (11, low)
+    if "qwen" in low:
+        return (12, low)
+    if "llama-4" in low:
+        return (13, low)
+    if "kimi" in low:
+        return (14, low)
+    if "llama-3" in low or "llama3" in low:
+        return (15, low)
+    if "deepseek" in low:
+        return (16, low)
+    if "compound" in low:
+        return (50, low)
+    return (25, low)
+
+
+def _is_groq_reasoning_model(model_name: str) -> bool:
+    low = (model_name or "").strip().lower()
+    return any(tok in low for tok in ("gpt-oss", "qwen3", "qwen-3", "deepseek-r1", "reasoning"))
+
+
+def _strip_thinking_tags(text: str) -> str:
+    cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.IGNORECASE | re.DOTALL)
+    return cleaned.strip()
+
+
+def _is_groq_model_unavailable(status_code: int, body_text: str) -> bool:
+    if status_code == 404:
+        return True
+    if status_code == 400:
+        low = (body_text or "").lower()
+        return any(
+            tok in low
+            for tok in (
+                "decommission",
+                "does not exist",
+                "not found",
+                "do not have access",
+                "model_not_found",
+                "no longer supported",
+            )
+        )
+    return False
 
 
 def _extract_short_api_error(body_text: str) -> str:
@@ -65,6 +168,8 @@ class AIAdvisor:
         self._status_by_idx: Dict[int, str] = {}
         self._last_error_by_idx: Dict[int, str] = {}
         self._success_count_by_idx: Dict[int, int] = {}
+        self._resolved_groq_model: str = ""
+        self._discovered_groq_models_cache: Dict[str, Tuple[float, List[str]]] = {}
         self.reload_from_env()
 
     def reload_from_env(self) -> None:
@@ -76,6 +181,23 @@ class AIAdvisor:
         self._status_by_idx = {i: ("ACTIVE" if i == 0 else "READY") for i in range(len(self._keys))}
         self._last_error_by_idx = {}
         self._success_count_by_idx = {i: 0 for i in range(len(self._keys))}
+        self._resolved_groq_model = ""
+        self._discovered_groq_models_cache = {}
+
+    @property
+    def active_model(self) -> str:
+        """Return effective active model (auto-upgrading retired Groq IDs for UI display)."""
+        provider = self._env.ai_provider.lower().strip()
+        active_key_prov = (
+            _detect_key_provider(self._keys[self._active_index], provider)
+            if self._keys and 0 <= self._active_index < len(self._keys)
+            else provider
+        )
+        if active_key_prov == "groq":
+            return self._resolved_groq_model or self._resolve_groq_model()
+        if active_key_prov == "gemini":
+            return self._resolve_gemini_model()
+        return self._env.ai_model
 
     @property
     def is_available(self) -> bool:
@@ -194,20 +316,33 @@ class AIAdvisor:
                 "error": "AI đang tắt hoặc chưa nạp API Key.",
                 "key_pool": self.get_key_pool_status(),
             }
-        # Clear cached cooldowns so clicking Test AI ALWAYS probes live instead of returning stale cooldown
+        # Clear cached cooldowns & model discovery cache so clicking Test AI ALWAYS probes live
         self._cooldown_until.clear()
         self._last_error_by_idx.clear()
+        self._resolved_groq_model = ""
+        self._discovered_groq_models_cache.clear()
         reply = await self._call_provider("Reply with exactly two letters: OK", timeout_override=15.0)
         ok = bool(reply)
         active_idx = self._active_index + 1 if self._keys else None
         masked = mask_secret(self._keys[self._active_index]) if self._keys else ""
+        active_key_prov = (
+            _detect_key_provider(self._keys[self._active_index], provider)
+            if self._keys and 0 <= self._active_index < len(self._keys)
+            else provider
+        )
+        if active_key_prov == "groq":
+            effective_model = self._resolved_groq_model or self._resolve_groq_model()
+        elif active_key_prov == "gemini":
+            effective_model = self._resolve_gemini_model()
+        else:
+            effective_model = self._env.ai_model
         err_details = "; ".join(
             f"#{i + 1}: {msg}" for i, msg in sorted(self._last_error_by_idx.items()) if msg
         )
         return {
             "ok": ok,
             "provider": provider,
-            "model": self._env.ai_model,
+            "model": effective_model,
             "active_key_index": active_idx,
             "masked_key": masked,
             "reply": (reply or "")[:120],
@@ -427,16 +562,91 @@ class AIAdvisor:
             return None
 
     def _resolve_groq_model(self) -> str:
+        if self._resolved_groq_model:
+            return self._resolved_groq_model
         raw = (self._env.ai_model or "").strip()
-        if not raw or raw.lower().startswith(("gemini", "gpt-")):
+        raw_low = raw.lower()
+        if not raw or raw_low.startswith(("gemini", "gpt-")) or raw_low in RETIRED_GROQ_MODELS:
             return DEFAULT_GROQ_MODEL
         return raw
 
     def _resolve_gemini_model(self) -> str:
         raw = (self._env.ai_model or "").strip()
-        if not raw or raw.lower().startswith(("llama", "mixtral", "qwen", "deepseek", "gpt-")):
+        raw_low = raw.lower()
+        if not raw or raw_low.startswith(
+            ("llama", "mixtral", "qwen", "deepseek", "gpt-", "openai/", "meta-llama/", "moonshotai/", "groq/")
+        ):
             return DEFAULT_GEMINI_MODEL
         return raw
+
+    @staticmethod
+    def _build_groq_payload(
+        model_name: str,
+        prompt: str,
+        use_reasoning_params: bool = True,
+    ) -> Dict[str, object]:
+        payload: Dict[str, object] = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.2,
+        }
+        m_low = (model_name or "").strip().lower()
+        if use_reasoning_params and _is_groq_reasoning_model(model_name):
+            # Reasoning models share token budget between hidden chain-of-thought and final content
+            payload["max_completion_tokens"] = 1024
+            if "gpt-oss" in m_low:
+                payload["reasoning_effort"] = "low"
+        else:
+            payload["max_tokens"] = 512
+        return payload
+
+    async def _discover_groq_chat_models(
+        self,
+        client: httpx.AsyncClient,
+        base_url: str,
+        raw_key: str,
+    ) -> Optional[List[str]]:
+        """Query GET /openai/v1/models with the user's key to auto-discover live chat models."""
+        if not hasattr(client, "get"):
+            return None
+        key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
+        now = time.monotonic()
+        cached = self._discovered_groq_models_cache.get(key_hash)
+        if cached and (now - cached[0]) < 600.0:
+            return list(cached[1])
+        try:
+            resp = await client.get(
+                f"{base_url}/models",
+                headers={
+                    "Authorization": f"Bearer {raw_key}",
+                    "Accept": "application/json",
+                    "User-Agent": "TradeProMax/4.0",
+                },
+            )
+            if resp.status_code != 200:
+                return None
+            payload = resp.json()
+            items = payload.get("data") if isinstance(payload, dict) else []
+            if not isinstance(items, list):
+                return None
+            found: List[str] = []
+            seen: Set[str] = set()
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("active") is False:
+                    continue
+                mid = str(entry.get("id", "") or "").strip()
+                if not mid or mid in seen or not _is_usable_groq_chat_model(mid):
+                    continue
+                seen.add(mid)
+                found.append(mid)
+            found.sort(key=_rank_groq_chat_model)
+            self._discovered_groq_models_cache[key_hash] = (now, list(found))
+            return found
+        except Exception as exc:
+            logger.warning("Groq live model discovery failed: %s", exc)
+            return None
 
     async def _call_groq_single_key(self, client: httpx.AsyncClient, idx: int, key: str, prompt: str) -> Optional[str]:
         base_url = (
@@ -449,50 +659,114 @@ class AIAdvisor:
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "TradeProMax/3.4",
+            "User-Agent": "TradeProMax/4.0",
         }
         primary_model = self._resolve_groq_model()
-        models_to_try = [primary_model]
+        models_queue: List[str] = [primary_model]
         if primary_model != FALLBACK_GROQ_MODEL:
-            models_to_try.append(FALLBACK_GROQ_MODEL)
+            models_queue.append(FALLBACK_GROQ_MODEL)
 
+        tried_models: Set[str] = set()
+        discovered_once = False
+        attempts = 0
+        max_attempts = 5
         last_status: Optional[int] = None
         last_body = ""
         last_ra: Optional[str] = None
-        for m_idx, model_name in enumerate(models_to_try):
-            try:
-                resp = await client.post(
-                    url,
-                    headers=headers,
-                    json={
-                        "model": model_name,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.2,
-                        "max_tokens": 320,
-                    },
-                )
+
+        while models_queue and attempts < max_attempts:
+            model_name = models_queue.pop(0)
+            if not model_name or model_name in tried_models:
+                continue
+            tried_models.add(model_name)
+            attempts += 1
+            use_reasoning_params = True
+
+            while True:
+                try:
+                    resp = await client.post(
+                        url,
+                        headers=headers,
+                        json=self._build_groq_payload(
+                            model_name,
+                            prompt,
+                            use_reasoning_params=use_reasoning_params,
+                        ),
+                    )
+                except Exception as exc:
+                    last_status = None
+                    last_body = f"{type(exc).__name__}: {exc}"
+                    last_ra = None
+                    models_queue.clear()
+                    break
+
                 if resp.status_code == 200:
                     data = resp.json()
                     choices = data.get("choices") or []
-                    self._mark_key_success(idx)
-                    if not choices:
-                        return None
-                    return str(choices[0].get("message", {}).get("content", "")).strip() or None
+                    raw_content = str(choices[0].get("message", {}).get("content", "") or "") if choices else ""
+                    cleaned = _strip_thinking_tags(raw_content)
+                    if cleaned:
+                        self._resolved_groq_model = model_name
+                        self._mark_key_success(idx)
+                        return cleaned
+                    # Empty output (e.g., reasoning budget exhausted): try next fallback model if available
+                    last_status = 200
+                    last_body = f"Model {model_name} trả về nội dung rỗng"
+                    last_ra = None
+                    break
 
                 last_status = resp.status_code
                 last_body = resp.text[:400]
                 last_ra = resp.headers.get("Retry-After")
-                # On 401/403 (bad key / Cloudflare block), no point retrying fallback model on same key
-                if resp.status_code in (401, 403):
-                    break
-                # On 429/503/404/400 on 70B model, try high-quota llama-3.1-8b-instant fallback once
-                if m_idx == 0 and len(models_to_try) > 1 and resp.status_code in (400, 404, 429, 503):
+                body_low = last_body.lower()
+
+                # Compatibility guard: if a specific model rejects reasoning_effort/max_completion_tokens, retry plain payload once
+                if (
+                    resp.status_code == 400
+                    and use_reasoning_params
+                    and ("reasoning_effort" in body_low or "max_completion_tokens" in body_low)
+                ):
+                    use_reasoning_params = False
                     continue
-                break
-            except Exception as exc:
-                last_status = None
-                last_body = f"{type(exc).__name__}: {exc}"
-                last_ra = None
+
+                # On 401/403 (bad key / Cloudflare block), no point retrying other models on the same key
+                if resp.status_code in (401, 403):
+                    models_queue.clear()
+                    break
+
+                # Model retired / 404 / no access -> live auto-discovery via GET /openai/v1/models
+                if _is_groq_model_unavailable(resp.status_code, last_body):
+                    if self._resolved_groq_model == model_name:
+                        self._resolved_groq_model = ""
+                    if not discovered_once:
+                        discovered_once = True
+                        live_models = await self._discover_groq_chat_models(client, base_url, key)
+                        if live_models is not None:
+                            fresh = [m for m in live_models if m not in tried_models]
+                            if fresh:
+                                logger.info(
+                                    "Groq model '%s' unavailable (HTTP %d); auto-discovered live models: %s",
+                                    model_name,
+                                    resp.status_code,
+                                    ", ".join(fresh[:4]),
+                                )
+                                models_queue = fresh[:3]
+                                break
+                            # Groq responded 200 to /models with ZERO usable chat models for this project/key
+                            last_body = (
+                                "Key Groq chưa có quyền model chat nào "
+                                "(vào console.groq.com/settings/limits -> bật Model Access hoặc tạo key mới)."
+                            )
+                            models_queue.clear()
+                            break
+                    # Otherwise keep draining any remaining untried fallback model
+                    break
+
+                # On 429/503 on flagship model, fall back to faster high-quota model once
+                if resp.status_code in (429, 503) and models_queue:
+                    break
+
+                models_queue.clear()
                 break
 
         self._mark_key_failure(idx, last_status, last_body, last_ra)
