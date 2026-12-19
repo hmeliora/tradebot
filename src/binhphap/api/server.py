@@ -1429,6 +1429,23 @@ class TradingPlatform:
         def _serialize_sniper(sig_obj: object, is_a_plus: bool, sent_tg: bool) -> Dict[str, object]:
             preview = format_sniper_telegram_message(sig_obj)
             d = sig_obj.model_dump(mode="json") if hasattr(sig_obj, "model_dump") else dict(sig_obj)
+            now_utc = datetime.now(timezone.utc)
+            raw_created = str(d.get("created_at") or "").strip()
+            d["candle_time"] = raw_created or now_utc.isoformat()
+            # Guard against BIOS/Windows clock skew vs exchange candle timestamp so 5-day retention NEVER deletes live signals!
+            use_now = True
+            if raw_created:
+                try:
+                    c_dt = datetime.fromisoformat(raw_created.replace("Z", "+00:00"))
+                    if c_dt.tzinfo is None:
+                        c_dt = c_dt.replace(tzinfo=timezone.utc)
+                    if abs((now_utc - c_dt).total_seconds()) <= 900.0:
+                        use_now = False
+                        d["created_at"] = c_dt.isoformat()
+                except Exception:
+                    use_now = True
+            if use_now:
+                d["created_at"] = now_utc.isoformat()
             e_lo = float(d.get("entry_low") or 0.0)
             e_hi = float(d.get("entry_high") or 0.0)
             d["entry_price"] = round((e_lo + e_hi) / 2.0, 8) if (e_lo > 0 and e_hi > 0) else (e_lo or e_hi)

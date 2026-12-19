@@ -5762,7 +5762,7 @@ function renderSniperDeck() {
     const quietFoot = el(
       "div",
       "lr-meta mono",
-      "Chưa xuất hiện kèo ≥70đ nào. Ngay khi 1 trong 13 bài Quant đạt ≥70đ sẽ tự lưu 5 ngày tại đây & bắn Telegram để bạn bấm xem biểu đồ & TP/SL!"
+      "Chưa xuất hiện kèo ≥70đ nào. Ngay khi 1 trong 16 trường phái Quant đạt ≥70đ sẽ tự lưu 5 ngày tại đây & bắn Telegram để bạn bấm xem biểu đồ & TP/SL!"
     );
     quietFoot.style.padding = "8px 12px";
     quietFoot.style.opacity = "0.78";
@@ -6446,15 +6446,71 @@ async function refreshLearningSummary() {
   } catch (_) { }
 }
 
-async function refreshSniperStatus() {
+const SNIPER_JOURNAL_CACHE_KEY = "tpm_sniper_journal_5d_v1";
+
+function loadCachedSniperJournal5d() {
+  try {
+    const raw = localStorage.getItem(SNIPER_JOURNAL_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const cutoffMs = Date.now() - 5 * 24 * 3600 * 1000;
+    return parsed.filter((s) => {
+      if (!s || !s.signal_id || Number(s.confluence_score || 0) < 70) return false;
+      const t = s.created_at ? Date.parse(s.created_at) : Date.now();
+      return !Number.isFinite(t) || t >= cutoffMs;
+    });
+  } catch (_) {
+    return [];
+  }
+}
+
+function saveCachedSniperJournal5d(signals) {
+  try {
+    if (!Array.isArray(signals)) return;
+    const cutoffMs = Date.now() - 5 * 24 * 3600 * 1000;
+    const cleaned = signals
+      .filter((s) => {
+        if (!s || !s.signal_id || Number(s.confluence_score || 0) < 70) return false;
+        const t = s.created_at ? Date.parse(s.created_at) : Date.now();
+        return !Number.isFinite(t) || t >= cutoffMs;
+      })
+      .slice(0, 200);
+    localStorage.setItem(SNIPER_JOURNAL_CACHE_KEY, JSON.stringify(cleaned));
+  } catch (_) { }
+}
+
+async function refreshSniperStatus(retryAttempt = 0) {
   try {
     const sn = await apiFetch("/api/sniper/latest");
-    state.sniper = sn;
+    if (sn && Array.isArray(sn.signals)) {
+      if (sn.signals.length > 0) {
+        saveCachedSniperJournal5d(sn.signals);
+      } else {
+        // If server restarted with empty DB (e.g. fresh install) keep empty; never silently erase if API failed
+        saveCachedSniperJournal5d([]);
+      }
+      state.sniper = sn;
+    } else if (sn) {
+      state.sniper = sn;
+    }
     if (state.strategy === "sniper") {
       renderSniperDeck();
       updateKineticOverlay();
     }
-  } catch (_) { }
+  } catch (_) {
+    // Never wipe existing 5-day journal on transient reload/network error; auto-retry cleanly
+    if (!state.sniper) {
+      const cached = loadCachedSniperJournal5d();
+      if (cached.length) {
+        state.sniper = { enabled: true, signals: cached, symbols: [], recent_scan_log: [] };
+        if (state.strategy === "sniper") renderSniperDeck();
+      }
+    }
+    if (retryAttempt < 2) {
+      setTimeout(() => refreshSniperStatus(retryAttempt + 1), retryAttempt === 0 ? 1500 : 4000);
+    }
+  }
 }
 
 function renderAIPulse(pulse) {
@@ -7472,11 +7528,19 @@ async function boot() {
   agentMeshEngine = new AgentNeuralMeshEngine($("ai-mesh-canvas"), $("ai-mesh-stage"));
   chartAIOverlay = new ChartAITradingOverlay($("chart-ai-overlay"), $("fallback-candle-canvas"));
   restoreCustomSymbols();
+  // Hydrate 5-day Sniper journal from local cache immediately (0ms on reload before API responds)
+  const cachedSniper5d = loadCachedSniperJournal5d();
+  if (cachedSniper5d.length && !state.sniper) {
+    state.sniper = { enabled: true, signals: cachedSniper5d, symbols: [], recent_scan_log: [] };
+  }
   bindEvents();
   setupAutoPresenceCooling();
   updateLowGpuButtonUI();
   connectWebSocket();
   startLiveCandleHeartbeat();
+  setInterval(() => {
+    if (!document.hidden) refreshSniperStatus();
+  }, 30000);
   await Promise.all([
     refreshHealthAndReadiness(),
     refreshPositionsAndRisk(),
