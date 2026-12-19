@@ -297,6 +297,8 @@ class TradingPlatform:
         # Load persisted >=70pt Sniper signal journal (5-day rolling) + IMMORTAL permanent win-rate ledger
         sniper_days = max(1, int(config.env.sniper_journal_retention_days))
         self.repo.prune_expired_sniper_signals(retention_days=sniper_days)
+        if hasattr(self.repo, "deduplicate_sniper_records"):
+            self.repo.deduplicate_sniper_records()
         self.latest_sniper_signals: List[Dict[str, object]] = self.repo.list_sniper_signals(
             min_score=70.0, limit=300, max_age_days=sniper_days
         )
@@ -1153,7 +1155,8 @@ class TradingPlatform:
                 # Auto-grade previous Sniper signals against real subsequent M1 bars & persist PERMANENTLY to SQLite
                 newly_resolved = self.sniper_tracker.evaluate_with_candles(sym, candles_m1)
                 for res_out in newly_resolved:
-                    self.repo.save_permanent_outcome(res_out.model_dump(mode="json"))
+                    if float(res_out.confluence_score or 0.0) >= 70.0 and str(res_out.grade or "").upper() != "REJECTED":
+                        self.repo.save_permanent_outcome(res_out.model_dump(mode="json"))
                     if self.repo.update_sniper_signal_outcome(
                         signal_id=res_out.signal_id,
                         outcome_status=res_out.status,
@@ -1859,7 +1862,8 @@ class TradingPlatform:
         lines = [
             "📊 BÁO CÁO WIN-RATE VĨNH VIỄN (SNIPER SCORECARD)",
             f"• Tổng kèo theo dõi: {ov.get('total_tracked', 0)} (Đã chấm: {ev_n} · Đang chạy: {ov.get('pending', 0)})",
-            f"• Win-Rate tổng: {float(ov.get('win_rate_pct') or 0):.1f}% | Tổng R: {float(ov.get('total_r') or 0):+.2f}R | PF: {float(ov.get('profit_factor') or 0):.2f}",
+            f"• Win-Rate: {float(ov.get('win_rate_pct') or 0):.1f}% ({ov.get('wins', 0)}W/{ov.get('breakevens', 0)}Hòa/{ov.get('losses', 0)}L) · Chạm TP thật: {float(ov.get('tp_hit_rate_pct') or 0):.1f}%",
+            f"• Tổng R: {float(ov.get('total_r') or 0):+.2f}R | PF: {float(ov.get('profit_factor') or 0):.2f}",
             f"• S-Tier: {float(st.get('win_rate_pct') or 0):.0f}% ({st.get('evaluated', 0)}) | A+: {float(ap.get('win_rate_pct') or 0):.0f}% ({ap.get('evaluated', 0)})",
         ]
         by_setup = [x for x in (rep.get("by_setup") or []) if int(x.get("evaluated") or 0) > 0]

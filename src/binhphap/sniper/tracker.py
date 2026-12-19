@@ -21,6 +21,26 @@ from binhphap.sniper.models import (
 )
 
 
+# Breakeven band around 0R so flat TIME_EXITs (+0.01R) never inflate empirical Win-Rate!
+WIN_R_THRESHOLD = 0.10
+LOSS_R_THRESHOLD = -0.10
+
+
+def classify_outcome_result(status: str, realized_r: Optional[float]) -> str:
+    """Classify a resolved trade into 'WIN', 'LOSS', or 'BREAKEVEN' consistently across tracker & report."""
+    st = str(status or "").upper().strip()
+    rv = float(realized_r) if realized_r is not None else 0.0
+    if st in ("HIT_TP2", "HIT_TP1"):
+        return "WIN" if rv >= 0.0 else "LOSS"
+    if st == "HIT_SL":
+        return "LOSS"
+    if rv >= WIN_R_THRESHOLD:
+        return "WIN"
+    if rv <= LOSS_R_THRESHOLD:
+        return "LOSS"
+    return "BREAKEVEN"
+
+
 def _ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
@@ -307,10 +327,21 @@ class SniperHitRateTracker:
         rows = [
             r
             for r in self._records.values()
-            if r.setup_name == setup_name and r.status in ("HIT_TP2", "HIT_TP1", "HIT_SL", "TIME_EXIT")
+            if r.setup_name == setup_name
+            and str(r.grade or "").upper() != "REJECTED"
+            and r.status in ("HIT_TP2", "HIT_TP1", "HIT_SL", "TIME_EXIT")
         ]
         rows.sort(key=lambda r: _ensure_utc(r.created_at), reverse=True)
         return rows[: self.rolling_window_per_setup]
+
+    @staticmethod
+    def _decisive_win_rate(rows: List[SniperTrackedOutcome]) -> Tuple[int, int, int, float]:
+        wins = sum(1 for r in rows if classify_outcome_result(r.status, r.realized_r) == "WIN")
+        losses = sum(1 for r in rows if classify_outcome_result(r.status, r.realized_r) == "LOSS")
+        breakevens = len(rows) - wins - losses
+        decisive = wins + losses
+        wr = (wins / decisive) * 100.0 if decisive > 0 else 0.0
+        return wins, losses, breakevens, wr
 
     def is_setup_healthy(self, setup_name: str) -> Tuple[bool, str]:
         """Return (healthy, Vietnamese explanation) for autonomous self-suspension."""
@@ -319,11 +350,10 @@ class SniperHitRateTracker:
         if n < self.min_samples_for_suspension:
             return True, f"Đang học thực chiến ({n}/{self.min_samples_for_suspension} mẫu)"
 
-        wins = sum(1 for r in rows if (r.realized_r or 0.0) > 0.0)
-        win_rate = (wins / n) * 100.0
+        wins, losses, _, win_rate = self._decisive_win_rate(rows)
         avg_r = sum(r.realized_r or 0.0 for r in rows) / n
 
-        if win_rate < self.min_win_rate_pct or avg_r < self.min_expectancy_r:
+        if (wins + losses) > 0 and (win_rate < self.min_win_rate_pct or avg_r < self.min_expectancy_r):
             return (
                 False,
                 f"Tự khóa setup '{setup_name}': WinRate {win_rate:.1f}% (<{self.min_win_rate_pct:.0f}%) "
@@ -337,8 +367,9 @@ class SniperHitRateTracker:
         n = len(rows)
         if n < max(10, self.min_samples_for_suspension):
             return 0.0, ""
-        wins = sum(1 for r in rows if (r.realized_r or 0.0) > 0.0)
-        wr = (wins / n) * 100.0
+        wins, losses, _, wr = self._decisive_win_rate(rows)
+        if (wins + losses) < 6:
+            return 0.0, ""
         avg_r = sum(r.realized_r or 0.0 for r in rows) / n
         if wr >= 65.0 and avg_r >= 0.35:
             return 8.0, f"👑 HOT SETUP (+8đ): WinRate thật {wr:.1f}% · Kỳ vọng {avg_r:+.2f}R ({n} kèo)"
@@ -347,26 +378,18 @@ class SniperHitRateTracker:
         return 0.0, ""
 
     def get_scorecard(self) -> SniperScorecard:
-        all_recs = list(self._records.values())
+        all_recs = [r for r in self._records.values() if str(r.grade or "").upper() != "REJECTED"]
         pending = sum(1 for r in all_recs if r.status == "PENDING")
         evaluated = [r for r in all_recs if r.status in ("HIT_TP2", "HIT_TP1", "HIT_SL", "TIME_EXIT")]
 
-        overall_wr = (
-            (sum(1 for r in evaluated if (r.realized_r or 0.0) > 0.0) / len(evaluated)) * 100.0
-            if evaluated
-            else 0.0
-        )
+        _, _, _, overall_wr = self._decisive_win_rate(evaluated)
         overall_avg_r = (
             sum(r.realized_r or 0.0 for r in evaluated) / len(evaluated)
             if evaluated
             else 0.0
         )
         a_plus_eval = [r for r in evaluated if r.grade in ("S", "A+")]
-        a_plus_wr = (
-            (sum(1 for r in a_plus_eval if (r.realized_r or 0.0) > 0.0) / len(a_plus_eval)) * 100.0
-            if a_plus_eval
-            else 0.0
-        )
+        _, _, _, a_plus_wr = self._decisive_win_rate(a_plus_eval)
 
         setup_names = sorted({r.setup_name for r in all_recs})
         by_setup: Dict[str, SniperSetupStats] = {}
@@ -375,11 +398,9 @@ class SniperHitRateTracker:
         for sname in setup_names:
             rows = self._evaluated_for_setup(sname)
             n = len(rows)
-            wins = sum(1 for r in rows if (r.realized_r or 0.0) > 0.0)
-            losses = n - wins
+            wins, losses, _, wr = self._decisive_win_rate(rows)
             tp1_hits = sum(1 for r in rows if r.status in ("HIT_TP1", "HIT_TP2"))
             tp2_hits = sum(1 for r in rows if r.status == "HIT_TP2")
-            wr = (wins / n) * 100.0 if n else 0.0
             avg_r = sum(r.realized_r or 0.0 for r in rows) / n if n else 0.0
             healthy, reason = self.is_setup_healthy(sname)
             bonus, _ = self.get_setup_score_bonus(sname)

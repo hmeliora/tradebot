@@ -343,3 +343,165 @@ def test_v40_tier5_setups_14_15_16_with_anti_spoof_and_anti_knife_guards() -> No
         cvd_snapshot=cvd_strong_buy,
     )
     assert any(s.setup_name == "DUAL_RSI_CVD_DIVERGENCE" and s.side == "LONG" for s in sigs_div)
+    # Zero-Lookahead Bias check: M3 signal born at bar CLOSE (open_time + 3m), never bar open_time!
+    div_sig = next(s for s in sigs_div if s.setup_name == "DUAL_RSI_CVD_DIVERGENCE")
+    last_m3_open = start + timedelta(minutes=29 * 3)
+    assert div_sig.created_at == last_m3_open + timedelta(minutes=3)
+    assert div_sig.time_exit_minutes >= 15
+
+
+def test_permanent_report_logic_accuracy_dedup_breakeven_vn_today_and_evo_stability(tmp_path: Path) -> None:
+    """Verify Permanent Report fixes: breakeven TIME_EXIT separation, duplicate elimination, REJECTED exclusion,
+    Vietnam 00:00 Today filter, and All-Time evolution_status stability across date filters."""
+    from binhphap.storage.sqlite_repo import SQLiteRepository
+
+    db_path = tmp_path / "report_logic_audit.db"
+    repo = SQLiteRepository(db_path)
+    repo.initialize()
+    try:
+        vn_tz = timezone(timedelta(hours=7))
+        now_vn = datetime.now(vn_tz)
+        today_vn_10m = (now_vn.replace(hour=0, minute=10, second=0, microsecond=0)).astimezone(timezone.utc)
+        if today_vn_10m > datetime.now(timezone.utc):
+            today_vn_10m = datetime.now(timezone.utc) - timedelta(minutes=2)
+        yesterday_vn = (now_vn.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=2)).astimezone(timezone.utc)
+
+        # 1. Seed 10 old winners (yesterday) for FVG_VWAP_MITIGATION -> HOT on All-Time
+        for idx in range(10):
+            ts = (yesterday_vn - timedelta(minutes=idx * 15)).isoformat()
+            repo.save_permanent_outcome(
+                {
+                    "signal_id": f"hot_old_{idx}",
+                    "symbol": "BTC/USDT",
+                    "setup_name": "FVG_VWAP_MITIGATION",
+                    "timeframe": "5m",
+                    "side": "LONG",
+                    "grade": "A+",
+                    "confluence_score": 84.0,
+                    "entry_mid": 100.0,
+                    "stop_loss": 99.4,
+                    "tp1": 100.6,
+                    "tp2": 101.0,
+                    "suggested_leverage": 10.0,
+                    "sl_distance_pct": 0.60,
+                    "status": "HIT_TP2",
+                    "realized_r": 1.30,
+                    "created_at": ts,
+                    "resolved_at": ts,
+                }
+            )
+
+        # 2. Today (VN): 2 duplicate PEPE rows (same symbol/setup/side/minute with Z vs +00:00) + 1 flat TIME_EXIT (+0.014R)
+        # + 1 HIT_SL + 1 AI REJECTED row (must be EXCLUDED!)
+        dup_iso_z = today_vn_10m.strftime("%Y-%m-%dT%H:%M:00Z")
+        dup_iso_p = today_vn_10m.replace(second=0, microsecond=0).isoformat()
+        for sid, ts_s in (("dup_pepe_1", dup_iso_z), ("dup_pepe_2", dup_iso_p)):
+            repo.save_permanent_outcome(
+                {
+                    "signal_id": sid,
+                    "symbol": "PEPE/USDT",
+                    "setup_name": "VALUE_AREA_FAILED_AUCTION",
+                    "timeframe": "5m",
+                    "side": "LONG",
+                    "grade": "A",
+                    "confluence_score": 74.1,
+                    "entry_mid": 0.00001,
+                    "stop_loss": 0.0000099,
+                    "tp1": 0.0000101,
+                    "tp2": 0.0000102,
+                    "suggested_leverage": 14.0,
+                    "sl_distance_pct": 0.55,
+                    "status": "TIME_EXIT",
+                    "realized_r": 0.273,
+                    "created_at": ts_s,
+                    "resolved_at": ts_s,
+                }
+            )
+        # Breakeven flat TIME_EXIT (+0.014R) MUST count as breakeven, NOT win!
+        flat_ts = (today_vn_10m + timedelta(minutes=1)).isoformat()
+        repo.save_permanent_outcome(
+            {
+                "signal_id": "flat_link_1",
+                "symbol": "LINK/USDT",
+                "setup_name": "VALUE_AREA_FAILED_AUCTION",
+                "timeframe": "5m",
+                "side": "LONG",
+                "grade": "A",
+                "confluence_score": 74.1,
+                "entry_mid": 15.0,
+                "stop_loss": 14.9,
+                "tp1": 15.1,
+                "tp2": 15.2,
+                "suggested_leverage": 14.0,
+                "sl_distance_pct": 0.55,
+                "status": "TIME_EXIT",
+                "realized_r": 0.014,
+                "created_at": flat_ts,
+                "resolved_at": flat_ts,
+            }
+        )
+        # Clean HIT_SL loss today
+        sl_ts = (today_vn_10m + timedelta(minutes=2)).isoformat()
+        repo.save_permanent_outcome(
+            {
+                "signal_id": "sl_hype_1",
+                "symbol": "HYPE/USDT",
+                "setup_name": "SFP_LIQUIDITY_SWEEP",
+                "timeframe": "3m",
+                "side": "LONG",
+                "grade": "A",
+                "confluence_score": 72.0,
+                "entry_mid": 65.0,
+                "stop_loss": 64.5,
+                "tp1": 65.5,
+                "tp2": 66.0,
+                "suggested_leverage": 15.0,
+                "sl_distance_pct": 0.77,
+                "status": "HIT_SL",
+                "realized_r": -1.03,
+                "created_at": sl_ts,
+                "resolved_at": sl_ts,
+            }
+        )
+        # AI-REJECTED signal must NEVER enter permanent report
+        repo.save_permanent_outcome(
+            {
+                "signal_id": "rej_btc_1",
+                "symbol": "BTC/USDT",
+                "setup_name": "SFP_LIQUIDITY_SWEEP",
+                "timeframe": "5m",
+                "side": "SHORT",
+                "grade": "REJECTED",
+                "confluence_score": 82.0,
+                "entry_mid": 90000.0,
+                "stop_loss": 90500.0,
+                "tp1": 89500.0,
+                "tp2": 89000.0,
+                "status": "HIT_SL",
+                "realized_r": -1.0,
+                "created_at": sl_ts,
+                "resolved_at": sl_ts,
+            }
+        )
+
+        # Check Today (VN midnight) report:
+        # Must include ONLY 3 unique today rows (1 deduped PEPE +0.273R win, 1 LINK +0.014R breakeven, 1 HYPE -1.03R loss)
+        # Yesterday's 10 FVG rows MUST NOT leak into Today, YET FVG evolution_status MUST still stay HOT!
+        rep_today = repo.build_permanent_winrate_report(days=1)
+        ov_t = rep_today["overall"]
+        assert ov_t["evaluated"] == 3
+        assert ov_t["wins"] == 1
+        assert ov_t["breakevens"] == 1
+        assert ov_t["losses"] == 1
+        assert ov_t["win_rate_pct"] == 50.0  # 1W / (1W + 1L), NOT inflated by +0.014R breakeven!
+        assert ov_t["tp_hit_rate_pct"] == 0.0  # 0 actual TP1/TP2 hits!
+        assert ov_t["time_exit_wins"] == 1
+        assert ov_t["time_exit_flat"] == 1
+        assert ov_t["sl_hits"] == 1
+
+        setup_map_t = {x["setup_name"]: x for x in rep_today["by_setup"]}
+        assert setup_map_t["FVG_VWAP_MITIGATION"]["evaluated"] == 0
+        assert setup_map_t["FVG_VWAP_MITIGATION"]["evolution_status"] == "HOT"
+        assert setup_map_t["FVG_VWAP_MITIGATION"]["evo_samples"] == 10
+    finally:
+        repo.close()

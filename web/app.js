@@ -573,7 +573,11 @@ function viSniperOutcome(status, realizedR) {
   if (st === "HIT_TP2") return { text: `🏆 ĐẠT TP2${rTxt}`, cls: "pill-pass" };
   if (st === "HIT_TP1") return { text: `✅ ĐẠT TP1${rTxt}`, cls: "pill-pass" };
   if (st === "HIT_SL") return { text: `❌ CHẠM SL${rTxt}`, cls: "pill-veto" };
-  if (st === "TIME_EXIT") return { text: `⏱ HẾT GIỜ${rTxt}`, cls: "pill-warn" };
+  if (st === "TIME_EXIT") {
+    const rv = Number(realizedR || 0);
+    const cls = rv >= 0.10 ? "pill-pass" : rv <= -0.10 ? "pill-veto" : "pill-warn";
+    return { text: `⏱ HẾT GIỜ${rTxt}`, cls };
+  }
   if (st === "UNFILLED") return { text: "⚪ KHÔNG KHỚP", cls: "pill-warn" };
   if (st === "PENDING") return { text: "⏳ ĐANG CHẠY", cls: "pill-warn" };
   return null;
@@ -947,7 +951,7 @@ async function runAutonomousInspectorStep() {
       ins.currentPhase = "1/3 KHUNG M15";
       const loaded1 = await loadCandlesIntoMainChart(target.exchange, target.symbol, tf1, true);
       if (token !== state.inspector.runToken || !state.inspector.enabled || state.replay.active) return;
-      state.selectedSniperId = null;
+      // Preserve user's selected >=70pt signal in Sổ Kèo so the detail panel & Chart button NEVER vanish mid-read!
       state.selectedScanSymbol = target.symbol;
       if ($("sniper-chart-symbol")) $("sniper-chart-symbol").value = target.symbol;
       if ($("sniper-chart-tf")) $("sniper-chart-tf").value = tf1;
@@ -4251,7 +4255,7 @@ async function loadWinrateReport(days = 0) {
   }
 }
 
-function drawReportEquityCurve(points) {
+function drawReportEquityCurve(points, startCumR = 0) {
   const canvas = $("rep-equity-canvas");
   if (!canvas) return;
   const wrap = canvas.parentElement;
@@ -4289,7 +4293,8 @@ function drawReportEquityCurve(points) {
     return;
   }
 
-  const series = [{ idx: 0, cum_r: 0, status: "START" }, ...pts];
+  const anchorR = Number.isFinite(Number(startCumR)) ? Number(startCumR) : 0;
+  const series = [{ idx: Math.max(0, Number(pts[0].idx || 1) - 1), cum_r: anchorR, status: "START" }, ...pts];
   const vals = series.map((p) => Number(p.cum_r || 0));
   const rawMin = Math.min(0, ...vals);
   const rawMax = Math.max(0.5, ...vals);
@@ -4366,18 +4371,66 @@ function drawReportEquityCurve(points) {
       const rVal = Number(p.r || 0);
       ctx.beginPath();
       ctx.arc(x, y, 2.7, 0, Math.PI * 2);
-      ctx.fillStyle = rVal > 0 ? "#34D399" : rVal < 0 ? "#FB7185" : "#F59E0B";
+      ctx.fillStyle = rVal >= 0.10 ? "#34D399" : rVal <= -0.10 ? "#FB7185" : "#F59E0B";
       ctx.fill();
     }
   }
 
+  const firstIdx = Number(pts[0].idx || 1);
+  const lastIdx = Number(pts[pts.length - 1].idx || pts.length);
   ctx.fillStyle = dark ? "#94A3B8" : "#64748B";
-  ctx.fillText("Lệnh #1", pad.l, h - 7);
-  const endLbl = `Lệnh #${pts.length} · ${lastR >= 0 ? "+" : ""}${lastR.toFixed(2)}R`;
+  ctx.fillText(`Lệnh #${firstIdx}`, pad.l, h - 7);
+  const endLbl = `Lệnh #${lastIdx} · ${lastR >= 0 ? "+" : ""}${lastR.toFixed(2)}R`;
   ctx.textAlign = "right";
   ctx.fillStyle = lineColor;
   ctx.fillText(endLbl, w - pad.r, h - 7);
   ctx.textAlign = "left";
+}
+
+function buildSignalFromLedgerRow(r) {
+  const cached = (state.sniper && Array.isArray(state.sniper.signals) ? state.sniper.signals : [])
+    .find((s) => s.signal_id === r.signal_id);
+  if (cached) return cached;
+  const entryMid = Number(r.entry_mid || 0);
+  const sl = Number(r.stop_loss || 0);
+  const slAbs = Math.abs(entryMid - sl);
+  const tp1 = Number(r.tp1 || 0);
+  const tp2 = Number(r.tp2 || 0);
+  const isLong = String(r.side || "LONG").toUpperCase() === "LONG";
+  const halfBand = entryMid * 0.0004;
+  return {
+    signal_id: r.signal_id,
+    symbol: r.symbol,
+    setup_name: r.setup_name,
+    timeframe: r.timeframe || "5m",
+    side: r.side || "LONG",
+    grade: r.grade || "A",
+    is_a_plus: String(r.grade || "").toUpperCase() === "S" || String(r.grade || "").toUpperCase() === "A+" || Number(r.confluence_score || 0) >= 80,
+    confluence_score: Number(r.confluence_score || 70),
+    entry_price: entryMid,
+    entry_low: Math.max(0, entryMid - halfBand),
+    entry_high: entryMid + halfBand,
+    max_chase_price: isLong ? entryMid + halfBand * 2.5 : Math.max(0, entryMid - halfBand * 2.5),
+    stop_loss: sl,
+    tp1,
+    tp2,
+    tp1_close_pct: Number(r.tp1_close_pct || 70),
+    suggested_leverage: Number(r.suggested_leverage || 10),
+    sl_distance_pct: Number(r.sl_distance_pct || (entryMid > 0 ? (slAbs / entryMid) * 100 : 0)),
+    tp1_distance_pct: entryMid > 0 ? (Math.abs(tp1 - entryMid) / entryMid) * 100 : 0,
+    tp2_distance_pct: entryMid > 0 ? (Math.abs(tp2 - entryMid) / entryMid) * 100 : 0,
+    rr_tp1: slAbs > 0 ? Math.abs(tp1 - entryMid) / slAbs : 1.0,
+    rr_tp2: slAbs > 0 ? Math.abs(tp2 - entryMid) / slAbs : 1.6,
+    time_exit_minutes: Number(r.time_exit_minutes || 15),
+    outcome_status: r.status || r.outcome_status || "PENDING",
+    realized_r: r.realized_r,
+    confluent_setups: Array.isArray(r.confluent_setups) ? r.confluent_setups : [],
+    created_at: r.created_at,
+    resolved_at: r.resolved_at,
+    reasons: ["Bản lưu vĩnh viễn từ sổ SQLite sniper_outcomes_ledger"],
+    passed_gates: [],
+    failed_gates: [],
+  };
 }
 
 function renderWinrateReport(data) {
@@ -4391,7 +4444,12 @@ function renderWinrateReport(data) {
   const bots = Array.isArray(data.autobot_strategies) ? data.autobot_strategies : [];
   const recent = Array.isArray(data.recent_resolved) ? data.recent_resolved : [];
 
-  const daysLbl = Number(data.days || 0) > 0 ? `${data.days} ngày gần nhất` : "Toàn thời gian (Vĩnh viễn)";
+  const daysNum = Number(data.days || 0);
+  const daysLbl = daysNum === 1
+    ? "Hôm nay (00:00 giờ VN)"
+    : daysNum > 1
+      ? `${daysNum} ngày gần nhất`
+      : "Toàn thời gian (Vĩnh viễn)";
   if ($("rep-updated-at")) {
     $("rep-updated-at").textContent = `${daysLbl} · Cập nhật ${fmtVnClock(data.generated_at)} VN`;
   }
@@ -4402,10 +4460,15 @@ function renderWinrateReport(data) {
     clear(kpiHost);
     const evalN = Number(ov.evaluated || 0);
     const wr = Number(ov.win_rate_pct || 0);
+    const tpRate = Number(ov.tp_hit_rate_pct || 0);
     const totR = Number(ov.total_r || 0);
     const avgR = Number(ov.avg_r || 0);
     const pf = Number(ov.profit_factor || 0);
     const roe = Number(ov.avg_roe_pct || 0);
+    const beCount = Number(ov.breakevens || 0);
+    const wrColor = evalN === 0
+      ? ""
+      : (totR < 0 || wr < 50 ? "neg" : wr >= 60 ? "pos" : "warn");
 
     const makeKpi = (lbl, valTxt, valCls, subTxt) => {
       const card = el("div", "rep-kpi-card");
@@ -4417,10 +4480,12 @@ function renderWinrateReport(data) {
 
     kpiHost.appendChild(
       makeKpi(
-        "Win-Rate Tổng",
+        "Win-Rate Thực Chiến",
         evalN > 0 ? `${wr.toFixed(1)}%` : "—",
-        evalN > 0 ? (wr >= 60 ? "pos" : wr < 50 ? "neg" : "warn") : "",
-        evalN > 0 ? `${ov.wins || 0} thắng / ${ov.losses || 0} thua` : "Chờ lệnh đầu tiên đóng"
+        wrColor,
+        evalN > 0
+          ? `${ov.wins || 0}W / ${beCount} Hòa / ${ov.losses || 0}L · Chạm TP: ${tpRate.toFixed(0)}%`
+          : "Chờ lệnh đầu tiên đóng"
       )
     );
     kpiHost.appendChild(
@@ -4436,7 +4501,7 @@ function renderWinrateReport(data) {
         "Profit Factor",
         evalN > 0 ? pf.toFixed(2) : "—",
         pf >= 1.5 ? "pos" : pf > 0 && pf < 1.0 ? "neg" : "warn",
-        `TP2: ${ov.tp2_hits || 0} · TP1: ${ov.tp1_hits || 0} · SL: ${ov.sl_hits || 0} · Hết giờ: ${ov.time_exits || 0}`
+        `TP2:${ov.tp2_hits || 0} · TP1:${ov.tp1_hits || 0} · SL:${ov.sl_hits || 0} · Hết giờ:+${ov.time_exit_wins || 0}/${ov.time_exit_flat || 0}/-${ov.time_exit_losses || 0}`
       )
     );
     kpiHost.appendChild(
@@ -4459,11 +4524,12 @@ function renderWinrateReport(data) {
       const n = Number(obj?.evaluated || 0);
       const tWr = Number(obj?.win_rate_pct || 0);
       const tR = Number(obj?.total_r || 0);
+      const tCls = n === 0 ? "rep-sub" : (tR < 0 ? "neg" : tWr >= 60 ? "pos" : "warn");
       tierList.appendChild(
         el(
           "div",
-          n > 0 ? (tWr >= 60 ? "pos" : tWr < 50 ? "neg" : "warn") : "rep-sub",
-          n > 0 ? `${lbl}: ${tWr.toFixed(0)}% (${n} · ${tR >= 0 ? "+" : ""}${tR.toFixed(1)}R)` : `${lbl}: 0 kèo`
+          tCls,
+          n > 0 ? `${lbl}: ${tWr.toFixed(0)}% (${n} · ${tR >= 0 ? "+" : ""}${tR.toFixed(2)}R)` : `${lbl}: 0 kèo`
         )
       );
     });
@@ -4483,10 +4549,10 @@ function renderWinrateReport(data) {
   // 2. Static 0-FPS Equity Curve
   if ($("rep-equity-meta")) {
     $("rep-equity-meta").textContent = curve.length
-      ? `${curve.length} lệnh đã chấm · Đỉnh hiện tại ${Number(ov.total_r || 0) >= 0 ? "+" : ""}${Number(ov.total_r || 0).toFixed(2)}R`
+      ? `${curve.length} lệnh đã chấm · Tổng hiện tại ${Number(ov.total_r || 0) >= 0 ? "+" : ""}${Number(ov.total_r || 0).toFixed(2)}R`
       : "Chưa có lệnh đã chấm · Tự vẽ ngay khi lệnh đóng TP/SL";
   }
-  drawReportEquityCurve(curve);
+  drawReportEquityCurve(curve, Number(data.equity_curve_start_r || 0));
 
   // 3. Full 16-Strategy Permanent Leaderboard
   const tbody = $("rep-setup-tbody");
@@ -4501,11 +4567,15 @@ function renderWinrateReport(data) {
 
     setups.forEach((s, idx) => {
       const n = Number(s.evaluated || 0);
+      const evoN = Number(s.evo_samples ?? n);
       const pend = Number(s.pending || 0);
       const wr = Number(s.win_rate_pct || 0);
       const avgR = Number(s.avg_r || 0);
       const totR = Number(s.total_r || 0);
       const pf = Number(s.profit_factor || 0);
+      const teW = Number(s.time_exit_wins || 0);
+      const teF = Number(s.time_exit_flat || 0);
+      const teL = Number(s.time_exit_losses || 0);
       const info = explainSniperSetup(s.setup_name);
       const evo = _evoStatusVi(s.evolution_status);
 
@@ -4519,16 +4589,21 @@ function renderWinrateReport(data) {
 
       tr.appendChild(el("td", "num", pend > 0 ? `${n} (+${pend} chạy)` : String(n)));
       tr.appendChild(el("td", "num pos", `${s.tp2_hits || 0} / ${s.tp1_hits || 0}`));
-      tr.appendChild(el("td", "num neg", `${s.sl_hits || 0} / ${s.time_exits || 0}`));
+      tr.appendChild(el("td", `num ${(s.sl_hits || 0) > 0 ? "neg" : ""}`, String(s.sl_hits || 0)));
+
+      const teTot = Number(s.time_exits || 0);
+      const teCls = teTot === 0 ? "" : (teW > teL ? "pos" : teL > teW ? "neg" : "warn");
+      tr.appendChild(el("td", `num ${teCls}`, teTot > 0 ? `+${teW} / ${teF} / -${teL}` : "0"));
 
       const wrTd = el("td");
       const wrWrap = el("div", "rep-wr-cell");
       const track = el("div", "rep-wr-track");
-      const fill = el("div", `rep-wr-fill${wr < 50 ? " wr-low" : wr < 62 ? " wr-mid" : ""}`);
+      const fill = el("div", `rep-wr-fill${(totR < 0 || wr < 50) ? " wr-low" : wr < 62 ? " wr-mid" : ""}`);
       fill.style.width = `${n > 0 ? Math.max(4, Math.min(100, wr)).toFixed(0) : 0}%`;
       track.appendChild(fill);
       wrWrap.appendChild(track);
-      wrWrap.appendChild(el("strong", n > 0 ? (wr >= 60 ? "pos" : wr < 50 ? "neg" : "warn") : "rep-sub", n > 0 ? `${wr.toFixed(1)}%` : "—"));
+      const rowWrCls = n === 0 ? "rep-sub" : (totR < 0 || wr < 50 ? "neg" : wr >= 60 ? "pos" : "warn");
+      wrWrap.appendChild(el("strong", rowWrCls, n > 0 ? `${wr.toFixed(1)}%` : "—"));
       wrTd.appendChild(wrWrap);
       tr.appendChild(wrTd);
 
@@ -4537,7 +4612,7 @@ function renderWinrateReport(data) {
       tr.appendChild(el("td", "num", n > 0 ? pf.toFixed(2) : "—"));
 
       const evoTd = el("td");
-      evoTd.appendChild(el("span", `lux-pill ${evo.cls}`, n < 8 ? `⏳ HỌC (${n}/8)` : evo.text));
+      evoTd.appendChild(el("span", `lux-pill ${evo.cls}`, evoN < 8 ? `⏳ HỌC (${evoN}/8)` : evo.text));
       tr.appendChild(evoTd);
 
       tbody.appendChild(tr);
@@ -4640,9 +4715,16 @@ function renderWinrateReport(data) {
           "",
           `${fmtVnDateTime(r.resolved_at || r.created_at)} · ${gradeIcon} ${r.symbol} ${viSide(r.side)} (${String(r.timeframe || "5m").toUpperCase()}) · ${info.name} · ${Math.round(Number(r.confluence_score || 0))}đ`
         );
-        const right = el("span", `lux-pill ${out ? out.cls : (rv >= 0 ? "pill-pass" : "pill-veto")}`, out ? out.text : `${rv >= 0 ? "+" : ""}${rv.toFixed(2)}R`);
+        const rightWrap = el("div", "rep-recent-actions");
+        const pill = el("span", `lux-pill ${out ? out.cls : (rv >= 0.10 ? "pill-pass" : rv <= -0.10 ? "pill-veto" : "pill-warn")}`, out ? out.text : `${rv >= 0 ? "+" : ""}${rv.toFixed(2)}R`);
+        const chartBtn = el("button", "lux-btn-sm btn-accent", "📍 Biểu Đồ");
+        chartBtn.type = "button";
+        chartBtn.title = "Mở ngay biểu đồ nến & đường Vào / TP1 / TP2 / SL của lệnh này";
+        chartBtn.addEventListener("click", () => openDedicatedSignalChart(buildSignalFromLedgerRow(r), false));
+        rightWrap.appendChild(pill);
+        rightWrap.appendChild(chartBtn);
         row.appendChild(left);
-        row.appendChild(right);
+        row.appendChild(rightWrap);
         recHost.appendChild(row);
       });
     }
@@ -5601,13 +5683,16 @@ function renderSniperDeck() {
     });
   }
 
-  // Helper: Open any >=70pt signal directly in a separate standalone chart window (main screen keeps running untouched!)
+  // Helper: Open any >=70pt signal directly in a separate standalone chart window (with local snapshot fallback!)
   const openSignalInSeparateWindow = (sig) => {
     if (!sig || !sig.signal_id) return;
+    try {
+      localStorage.setItem("tpm_popout_signal_snapshot", JSON.stringify(sig));
+    } catch (_) { }
     const url = `/?signal=${encodeURIComponent(sig.signal_id)}&view=signal`;
     const popup = window.open(url, "_blank", "width=1380,height=840");
     if (!popup) {
-      // Fallback only if browser popup blocker explicitly blocked the new window
+      // Fallback if browser popup blocker blocked the new window
       openDedicatedSignalChart(sig, false);
     }
   };
@@ -5663,6 +5748,16 @@ function renderSniperDeck() {
     const right = el("div", "lr-right mono");
     right.appendChild(el("div", "lr-apr q-accent", `${sig.suggested_leverage || 10}×`));
     right.appendChild(el("div", "lr-sub", timeLabel ? `${timeLabel} VN` : `${score}đ`));
+    const rowChartBtn = el("button", "lux-btn-sm btn-accent lr-chart-btn", "📍 Biểu Đồ");
+    rowChartBtn.type = "button";
+    rowChartBtn.title = "Mở ngay biểu đồ nến & vị trí Vào / TP1 / TP2 / SL";
+    rowChartBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      state.selectedSniperId = sig.signal_id;
+      state.selectedScanSymbol = sig.symbol;
+      openDedicatedSignalChart(sig, false);
+    });
+    right.appendChild(rowChartBtn);
 
     row.appendChild(left);
     row.appendChild(right);
@@ -5671,7 +5766,7 @@ function renderSniperDeck() {
       state.selectedScanSymbol = sig.symbol;
       renderSniperDeck();
     });
-    row.addEventListener("dblclick", () => openSignalInSeparateWindow(sig));
+    row.addEventListener("dblclick", () => openDedicatedSignalChart(sig, false));
     listHost.appendChild(row);
   });
 
@@ -5805,14 +5900,20 @@ function renderSniperDeck() {
       `${createdClock ? ` · Lúc ${createdClock}` : ""}${outcome ? ` · ${outcome.text}` : ""}`;
     $("sn-detail-lev").textContent = `${sel.suggested_leverage}× ISO`;
 
-    // Single clean button: opens separate standalone chart window immediately while main screen keeps running!
+    // Crisp 1-click Chart Detail button (instant in-page overlay, 0% popup blocker issue on Windows/Mac) + Popout button
     const barRow = el("div", "inline-group");
     barRow.style.marginBottom = "6px";
+    barRow.style.flexWrap = "wrap";
     const plotBtn = el("button", "lux-btn-sm btn-accent", "📍 Hiện Biểu Đồ & Đường Vào / TP / SL");
     plotBtn.type = "button";
-    plotBtn.title = "Mở ngay cửa sổ biểu đồ riêng để màn hình chính vẫn tiếp tục chạy tự động";
-    plotBtn.addEventListener("click", () => openSignalInSeparateWindow(sel));
+    plotBtn.title = "Mở ngay màn hình biểu đồ nến & đường Entry / TP1 / TP2 / SL (không bị chặn popup)";
+    plotBtn.addEventListener("click", () => openDedicatedSignalChart(sel, false));
     barRow.appendChild(plotBtn);
+    const popoutBtn = el("button", "lux-btn-sm", "↗ Cửa Sổ Riêng");
+    popoutBtn.type = "button";
+    popoutBtn.title = "Mở thành cửa sổ độc lập để kéo sang màn hình phụ";
+    popoutBtn.addEventListener("click", () => openSignalInSeparateWindow(sel));
+    barRow.appendChild(popoutBtn);
     const tierNote = el(
       "span",
       `lux-pill mono ${(isSTier || isAPlus) ? "pill-pass" : isRejected ? "pill-veto" : "pill-warn"}`,
@@ -5932,6 +6033,27 @@ function renderSniperDeck() {
       ? `Bài gần nhất: ${selScan.best_setup || "—"} (${selScan.best_tf || "5m"}) · ${score.toFixed(0)}/80đ`
       : `Giá $${fmtPx(selScan.price)} · Soi đủ 13 bài Quant M1/M3/M5`;
     $("sn-detail-lev").textContent = act === "QUAN SÁT" ? "RÌNH VÀO" : "ĐỨNG NGOÀI";
+
+    // If Sổ Kèo already has >=70pt signals while user is inspecting a live scan pair, keep 1-click access to the latest signal chart!
+    if (signals.length) {
+      const latestSig = signals[0];
+      const jumpBar = el("div", "inline-group");
+      jumpBar.style.marginBottom = "6px";
+      const jumpBtn = el(
+        "button",
+        "lux-btn-sm btn-accent",
+        `📍 Hiện Biểu Đồ Kèo Mới Nhất (${latestSig.symbol} · ${Math.round(Number(latestSig.confluence_score || 0))}đ)`
+      );
+      jumpBtn.type = "button";
+      jumpBtn.addEventListener("click", () => {
+        state.selectedSniperId = latestSig.signal_id;
+        state.selectedScanSymbol = latestSig.symbol;
+        renderSniperDeck();
+        openDedicatedSignalChart(latestSig, false);
+      });
+      jumpBar.appendChild(jumpBtn);
+      detailHost.appendChild(jumpBar);
+    }
 
     const tfb = selScan.tf_bias || {};
     const cvdVal = Number(selScan.cvd_60s_usd || 0);
@@ -7464,6 +7586,9 @@ function bindEvents() {
   $("btn-scm-popout")?.addEventListener("click", () => {
     const sig = state.signalModal.sig;
     if (!sig) return;
+    try {
+      localStorage.setItem("tpm_popout_signal_snapshot", JSON.stringify(sig));
+    } catch (_) { }
     window.open(
       `/?signal=${encodeURIComponent(sig.signal_id)}&view=signal`,
       "_blank",
@@ -7475,18 +7600,22 @@ function bindEvents() {
   });
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (state.reportModal.open && !state.reportModal.standalone) {
-        closeWinrateReportModal();
-        return;
-      }
+      // Close topmost modal first (#sniper-chart-modal z-105 > #report-modal z-98)
       if (state.signalModal.open && !state.signalModal.standalone) {
         closeDedicatedSignalChart();
+        return;
+      }
+      if (state.reportModal.open && !state.reportModal.standalone) {
+        closeWinrateReportModal();
       }
     }
   });
   window.addEventListener("resize", () => {
     if (state.reportModal.open && state.reportModal.data) {
-      drawReportEquityCurve(state.reportModal.data.equity_curve || []);
+      drawReportEquityCurve(
+        state.reportModal.data.equity_curve || [],
+        Number(state.reportModal.data.equity_curve_start_r || 0)
+      );
     }
   });
 }
@@ -7507,10 +7636,21 @@ async function boot() {
     bindEvents();
     const targetId = urlParams.get("signal") || "";
     try {
-      const sn = await apiFetch("/api/sniper/latest");
-      state.sniper = sn;
+      const sn = await apiFetch("/api/sniper/latest").catch(() => null);
+      if (sn) state.sniper = sn;
       const list = (sn && Array.isArray(sn.signals)) ? sn.signals : [];
-      const found = list.find((s) => s.signal_id === targetId) || list[0] || null;
+      let found = list.find((s) => s.signal_id === targetId) || null;
+      if (!found) {
+        const cached5d = loadCachedSniperJournal5d();
+        found = cached5d.find((s) => s.signal_id === targetId) || null;
+      }
+      if (!found) {
+        try {
+          const snap = JSON.parse(localStorage.getItem("tpm_popout_signal_snapshot") || "null");
+          if (snap && (!targetId || snap.signal_id === targetId)) found = snap;
+        } catch (_) { }
+      }
+      if (!found && list.length) found = list[0];
       if (found) {
         await openDedicatedSignalChart(found, true);
       } else {

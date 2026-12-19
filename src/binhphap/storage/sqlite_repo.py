@@ -11,7 +11,46 @@ from typing import Any, Dict, List, Optional
 
 from binhphap.core.domain import AuditLogEntry, PaperPosition, PendingLimitOrder, RiskState, TradeTicket
 from binhphap.learning.models import ReflectionMemoryRecord, TradeTelemetryRecord
+from binhphap.sniper.tracker import classify_outcome_result
 from binhphap.storage.repository import StorageRepository
+
+
+def _parse_utc_dt(raw: Any) -> Optional[datetime]:
+    """Parse any ISO-8601 timestamp ('Z' or '+00:00' or naive) strictly into timezone-aware UTC datetime."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _norm_utc_iso(raw: Any, fallback_now: bool = True) -> Optional[str]:
+    """Normalize timestamp strings into canonical UTC ISO ('...+00:00') so SQLite lexical sorting never mixes 'Z' and '+'."""
+    dt = _parse_utc_dt(raw)
+    if dt is not None:
+        return dt.isoformat()
+    return datetime.now(timezone.utc).isoformat() if fallback_now else None
+
+
+def _report_cutoff_utc(days: Optional[int]) -> Optional[datetime]:
+    """Compute exact UTC cutoff for report filters: days=1 means Today in Vietnam (UTC+7 00:00:00)."""
+    if days is None or int(days) <= 0:
+        return None
+    d = int(days)
+    now_utc = datetime.now(timezone.utc)
+    if d == 1:
+        vn_tz = timezone(timedelta(hours=7))
+        now_vn = now_utc.astimezone(vn_tz)
+        vn_midnight = now_vn.replace(hour=0, minute=0, second=0, microsecond=0)
+        return vn_midnight.astimezone(timezone.utc)
+    return now_utc - timedelta(days=d)
 
 
 class SQLiteRepository(StorageRepository):
@@ -876,7 +915,8 @@ class SQLiteRepository(StorageRepository):
         side = str(signal_dict.get("side") or "").upper().strip()
         tf = str(signal_dict.get("timeframe") or "5m").lower().strip()
         grade = str(signal_dict.get("grade") or ("A+" if score >= 80.0 else "A")).strip()
-        created_iso = str(signal_dict.get("created_at") or datetime.now(timezone.utc).isoformat())
+        created_iso = _norm_utc_iso(signal_dict.get("created_at"), fallback_now=True) or datetime.now(timezone.utc).isoformat()
+        created_dt = _parse_utc_dt(created_iso) or datetime.now(timezone.utc)
         if not (sig_id and sym and setup and side):
             return None
 
@@ -887,17 +927,24 @@ class SQLiteRepository(StorageRepository):
         with self._lock:
             conn = self._get_conn()
             if dedup_window_minutes > 0:
-                cutoff = (datetime.now(timezone.utc) - timedelta(minutes=dedup_window_minutes)).isoformat()
-                existing = conn.execute(
+                # Compare strictly around the signal's OWN created_at (NOT wall-clock now!) and check both Z & +00:00 rows
+                recent_candidates = conn.execute(
                     """
-                    SELECT signal_id, confluence_score, payload_json
+                    SELECT signal_id, confluence_score, created_at, payload_json
                     FROM sniper_signals
-                    WHERE symbol = ? AND setup_name = ? AND side = ? AND created_at >= ?
+                    WHERE symbol = ? AND setup_name = ? AND side = ?
                     ORDER BY created_at DESC
-                    LIMIT 1
+                    LIMIT 8
                     """,
-                    (sym, setup, side, cutoff),
-                ).fetchone()
+                    (sym, setup, side),
+                ).fetchall()
+                existing = None
+                window_sec = float(dedup_window_minutes) * 60.0
+                for cand in recent_candidates:
+                    cand_dt = _parse_utc_dt(cand["created_at"])
+                    if cand_dt is not None and abs((created_dt - cand_dt).total_seconds()) <= window_sec:
+                        existing = cand
+                        break
                 if existing is not None:
                     # Keep the original signal_id to avoid duplicate clutter while upgrading score/metadata
                     prev_id = str(existing["signal_id"])
@@ -907,10 +954,10 @@ class SQLiteRepository(StorageRepository):
                         conn.execute(
                             """
                             UPDATE sniper_signals
-                            SET timeframe = ?, confluence_score = ?, grade = ?, payload_json = ?
+                            SET timeframe = ?, confluence_score = ?, grade = ?, created_at = ?, payload_json = ?
                             WHERE signal_id = ?
                             """,
-                            (tf, round(score, 1), grade, json.dumps(payload, ensure_ascii=False), prev_id),
+                            (tf, round(score, 1), grade, created_iso, json.dumps(payload, ensure_ascii=False), prev_id),
                         )
                         self._upsert_permanent_ledger_row(conn, payload)
                         conn.commit()
@@ -1042,6 +1089,11 @@ class SQLiteRepository(StorageRepository):
         side = str(data.get("side") or "").upper().strip()
         if not (sig_id and sym and setup and side):
             return
+        score = float(data.get("confluence_score") or 0.0)
+        grade_up = str(data.get("grade") or ("S" if score >= 90.0 else "A+" if score >= 80.0 else "A")).strip().upper()
+        # Never pollute the permanent win-rate ledger with sub-70 shadow setups or AI-vetoed REJECTED signals
+        if score < 70.0 or grade_up == "REJECTED":
+            return
         e_lo = float(data.get("entry_low") or 0.0)
         e_hi = float(data.get("entry_high") or 0.0)
         entry_mid = float(data.get("entry_mid") or data.get("entry_price") or 0.0) or (
@@ -1069,8 +1121,8 @@ class SQLiteRepository(StorageRepository):
             if isinstance(confluent, str)
             else json.dumps(list(confluent), ensure_ascii=False)
         )
-        created_iso = str(data.get("created_at") or datetime.now(timezone.utc).isoformat())
-        resolved_iso = str(data["resolved_at"]) if data.get("resolved_at") else None
+        created_iso = _norm_utc_iso(data.get("created_at"), fallback_now=True) or datetime.now(timezone.utc).isoformat()
+        resolved_iso = _norm_utc_iso(data.get("resolved_at"), fallback_now=False)
         conn.execute(
             """
             INSERT INTO sniper_outcomes_ledger (
@@ -1100,8 +1152,8 @@ class SQLiteRepository(StorageRepository):
                 setup,
                 str(data.get("timeframe") or "5m").lower().strip(),
                 side,
-                str(data.get("grade") or ("A+" if float(data.get("confluence_score") or 0.0) >= 80.0 else "A")),
-                round(float(data.get("confluence_score") or 0.0), 1),
+                grade_up,
+                round(score, 1),
                 entry_mid,
                 sl,
                 tp1,
@@ -1119,6 +1171,93 @@ class SQLiteRepository(StorageRepository):
             ),
         )
 
+    def deduplicate_sniper_records(self) -> Dict[str, int]:
+        """Remove historical duplicate Sniper rows (same symbol+setup+side within same minute) & normalize Z->+00:00."""
+        removed_sig = 0
+        removed_led = 0
+        with self._lock:
+            conn = self._get_conn()
+            # 1. Deduplicate sniper_outcomes_ledger (keep best resolved/highest score row per natural key)
+            led_rows = conn.execute("SELECT * FROM sniper_outcomes_ledger").fetchall()
+            best_led: Dict[tuple, Dict[str, Any]] = {}
+            dup_led_ids: List[str] = []
+            for r in led_rows:
+                d = dict(r)
+                sid = str(d.get("signal_id") or "")
+                score = float(d.get("confluence_score") or 0.0)
+                grade_up = str(d.get("grade") or "").upper()
+                if score < 70.0 or grade_up == "REJECTED":
+                    dup_led_ids.append(sid)
+                    continue
+                dt = _parse_utc_dt(d.get("created_at"))
+                minute_key = dt.strftime("%Y-%m-%dT%H:%M") if dt is not None else str(d.get("created_at") or "")[:16]
+                nat_key = (
+                    str(d.get("symbol") or "").upper(),
+                    str(d.get("setup_name") or ""),
+                    str(d.get("side") or "").upper(),
+                    minute_key,
+                )
+                rank = (
+                    1 if str(d.get("status") or "PENDING") != "PENDING" else 0,
+                    score,
+                    1 if d.get("resolved_at") else 0,
+                    sid,
+                )
+                prev = best_led.get(nat_key)
+                if prev is None:
+                    best_led[nat_key] = {"row": d, "rank": rank}
+                elif rank > prev["rank"]:
+                    dup_led_ids.append(str(prev["row"]["signal_id"]))
+                    best_led[nat_key] = {"row": d, "rank": rank}
+                else:
+                    dup_led_ids.append(sid)
+                # Normalize Z -> +00:00 in place
+                norm_c = _norm_utc_iso(d.get("created_at"), fallback_now=False)
+                norm_r = _norm_utc_iso(d.get("resolved_at"), fallback_now=False)
+                if norm_c and norm_c != d.get("created_at"):
+                    conn.execute("UPDATE sniper_outcomes_ledger SET created_at = ? WHERE signal_id = ?", (norm_c, sid))
+                if norm_r and norm_r != d.get("resolved_at"):
+                    conn.execute("UPDATE sniper_outcomes_ledger SET resolved_at = ? WHERE signal_id = ?", (norm_r, sid))
+            for sid in dup_led_ids:
+                conn.execute("DELETE FROM sniper_outcomes_ledger WHERE signal_id = ?", (sid,))
+                removed_led += 1
+
+            # 2. Deduplicate sniper_signals with the same natural minute key
+            sig_rows = conn.execute("SELECT signal_id, symbol, setup_name, side, confluence_score, created_at, payload_json FROM sniper_signals").fetchall()
+            best_sig: Dict[tuple, Dict[str, Any]] = {}
+            dup_sig_ids: List[str] = []
+            for r in sig_rows:
+                sid = str(r["signal_id"])
+                dt = _parse_utc_dt(r["created_at"])
+                minute_key = dt.strftime("%Y-%m-%dT%H:%M") if dt is not None else str(r["created_at"] or "")[:16]
+                nat_key = (str(r["symbol"]).upper(), str(r["setup_name"]), str(r["side"]).upper(), minute_key)
+                rank = (float(r["confluence_score"] or 0.0), sid)
+                prev = best_sig.get(nat_key)
+                if prev is None:
+                    best_sig[nat_key] = {"sid": sid, "rank": rank}
+                elif rank > prev["rank"]:
+                    dup_sig_ids.append(prev["sid"])
+                    best_sig[nat_key] = {"sid": sid, "rank": rank}
+                else:
+                    dup_sig_ids.append(sid)
+                norm_c = _norm_utc_iso(r["created_at"], fallback_now=False)
+                if norm_c and norm_c != r["created_at"]:
+                    try:
+                        p = json.loads(r["payload_json"])
+                        if isinstance(p, dict):
+                            p["created_at"] = norm_c
+                            conn.execute(
+                                "UPDATE sniper_signals SET created_at = ?, payload_json = ? WHERE signal_id = ?",
+                                (norm_c, json.dumps(p, ensure_ascii=False), sid),
+                            )
+                    except Exception:
+                        conn.execute("UPDATE sniper_signals SET created_at = ? WHERE signal_id = ?", (norm_c, sid))
+            for sid in dup_sig_ids:
+                conn.execute("DELETE FROM sniper_signals WHERE signal_id = ?", (sid,))
+                removed_sig += 1
+            conn.commit()
+        return {"sniper_signals_deduped": removed_sig, "ledger_deduped": removed_led}
+
     def save_permanent_outcome(self, outcome_dict: Dict[str, Any]) -> None:
         """Upsert any tracked Sniper signal or resolved outcome into the permanent win-rate ledger."""
         with self._lock:
@@ -1129,43 +1268,70 @@ class SQLiteRepository(StorageRepository):
     def list_permanent_outcomes(
         self, days: Optional[int] = None, limit: int = 10000
     ) -> List[Dict[str, Any]]:
-        """List permanent Sniper ledger rows (never deleted by 5-day DB cleanup)."""
+        """List deduplicated permanent Sniper ledger rows (never deleted by 5-day DB cleanup)."""
+        cutoff_dt = _report_cutoff_utc(days)
         with self._lock:
             conn = self._get_conn()
-            if days is not None and int(days) > 0:
-                cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat()
-                rows = conn.execute(
-                    """
-                    SELECT * FROM sniper_outcomes_ledger
-                    WHERE created_at >= ?
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                    """,
-                    (cutoff, max(1, int(limit))),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM sniper_outcomes_ledger
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                    """,
-                    (max(1, int(limit)),),
-                ).fetchall()
-            out: List[Dict[str, Any]] = []
-            for r in rows:
-                d = dict(r)
-                try:
-                    d["confluent_setups"] = json.loads(d.pop("confluent_setups_json", "[]") or "[]")
-                except Exception:
-                    d["confluent_setups"] = []
-                d["outcome_status"] = d["status"]
-                out.append(d)
-            return out
+            rows = conn.execute(
+                """
+                SELECT * FROM sniper_outcomes_ledger
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit) * 2),),
+            ).fetchall()
+        # Filter cleanly by true UTC datetime (immune to 'Z' vs '+00:00') and dedup natural minute-key duplicates
+        dedup_map: Dict[tuple, Dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            score = float(d.get("confluence_score") or 0.0)
+            grade_up = str(d.get("grade") or "").upper()
+            if score < 70.0 or grade_up == "REJECTED":
+                continue
+            dt = _parse_utc_dt(d.get("created_at"))
+            if cutoff_dt is not None and (dt is None or dt < cutoff_dt):
+                continue
+            try:
+                d["confluent_setups"] = json.loads(d.pop("confluent_setups_json", "[]") or "[]")
+            except Exception:
+                d["confluent_setups"] = []
+            d["outcome_status"] = d["status"]
+            if dt is not None:
+                d["created_at"] = dt.isoformat()
+            res_dt = _parse_utc_dt(d.get("resolved_at"))
+            if res_dt is not None:
+                d["resolved_at"] = res_dt.isoformat()
+
+            minute_key = dt.strftime("%Y-%m-%dT%H:%M") if dt is not None else str(d.get("created_at") or "")[:16]
+            nat_key = (
+                str(d.get("symbol") or "").upper(),
+                str(d.get("setup_name") or ""),
+                str(d.get("side") or "").upper(),
+                minute_key,
+            )
+            rank = (1 if d["status"] != "PENDING" else 0, score, str(d.get("signal_id") or ""))
+            prev = dedup_map.get(nat_key)
+            if prev is None or rank > prev["_rank"]:
+                d["_rank"] = rank
+                dedup_map[nat_key] = d
+
+        out = sorted(dedup_map.values(), key=lambda x: str(x.get("created_at") or ""), reverse=True)[: max(1, int(limit))]
+        for item in out:
+            item.pop("_rank", None)
+        return out
 
     def build_permanent_winrate_report(self, days: Optional[int] = None) -> Dict[str, Any]:
         """Compute full All-Time / N-day Win-Rate analytics across all 16 Sniper strategies & Auto-Bot."""
-        all_rows = self.list_permanent_outcomes(days=days, limit=20000)
+        all_time_rows = self.list_permanent_outcomes(days=None, limit=20000)
+        cutoff_dt = _report_cutoff_utc(days)
+        if cutoff_dt is not None:
+            all_rows = [
+                r for r in all_time_rows
+                if (_parse_utc_dt(r.get("created_at")) or datetime.min.replace(tzinfo=timezone.utc)) >= cutoff_dt
+            ]
+        else:
+            all_rows = all_time_rows
+
         eval_statuses = ("HIT_TP2", "HIT_TP1", "HIT_SL", "TIME_EXIT")
         evaluated = [r for r in all_rows if r.get("status") in eval_statuses]
         pending = [r for r in all_rows if r.get("status") == "PENDING"]
@@ -1180,54 +1346,100 @@ class SQLiteRepository(StorageRepository):
                 return {
                     "evaluated": 0,
                     "wins": 0,
+                    "breakevens": 0,
                     "losses": 0,
                     "tp2_hits": 0,
                     "tp1_hits": 0,
                     "sl_hits": 0,
                     "time_exits": 0,
+                    "time_exit_wins": 0,
+                    "time_exit_flat": 0,
+                    "time_exit_losses": 0,
                     "win_rate_pct": 0.0,
+                    "tp_hit_rate_pct": 0.0,
                     "total_r": 0.0,
                     "avg_r": 0.0,
                     "profit_factor": 0.0,
                     "avg_roe_pct": 0.0,
                 }
-            wins = sum(1 for r in group if float(r.get("realized_r") or 0.0) > 0.0)
-            losses = n - wins
-            tp2 = sum(1 for r in group if r.get("status") == "HIT_TP2")
-            tp1 = sum(1 for r in group if r.get("status") == "HIT_TP1")
-            sl = sum(1 for r in group if r.get("status") == "HIT_SL")
-            te = sum(1 for r in group if r.get("status") == "TIME_EXIT")
-            rs = [float(r.get("realized_r") or 0.0) for r in group]
+            wins = losses = breakevens = 0
+            tp2 = tp1 = sl = te = te_w = te_f = te_l = 0
+            rs: List[float] = []
+            roes: List[float] = []
+            for r in group:
+                st = str(r.get("status") or "").upper()
+                rv = float(r.get("realized_r") or 0.0)
+                rs.append(rv)
+                cls = classify_outcome_result(st, rv)
+                if cls == "WIN":
+                    wins += 1
+                elif cls == "LOSS":
+                    losses += 1
+                else:
+                    breakevens += 1
+
+                if st == "HIT_TP2":
+                    tp2 += 1
+                elif st == "HIT_TP1":
+                    tp1 += 1
+                elif st == "HIT_SL":
+                    sl += 1
+                elif st == "TIME_EXIT":
+                    te += 1
+                    if cls == "WIN":
+                        te_w += 1
+                    elif cls == "LOSS":
+                        te_l += 1
+                    else:
+                        te_f += 1
+
+                if r.get("estimated_roe_pct") is not None:
+                    roes.append(float(r["estimated_roe_pct"]))
+                else:
+                    sl_p = float(r.get("sl_distance_pct") or 0.0)
+                    lv = float(r.get("suggested_leverage") or 10.0)
+                    if sl_p > 0.0:
+                        roes.append(round(rv * sl_p * lv, 2))
+
+            decisive = wins + losses
+            wr = round((wins / decisive) * 100.0, 2) if decisive > 0 else 0.0
+            tp_hit_rate = round(((tp1 + tp2) / n) * 100.0, 2) if n > 0 else 0.0
             gross_win = sum(x for x in rs if x > 0.0)
             gross_loss = abs(sum(x for x in rs if x < 0.0))
             pf = round(gross_win / gross_loss, 2) if gross_loss > 1e-9 else (9.99 if gross_win > 0.0 else 0.0)
-            roes = [float(r["estimated_roe_pct"]) for r in group if r.get("estimated_roe_pct") is not None]
             return {
                 "evaluated": n,
                 "wins": wins,
+                "breakevens": breakevens,
                 "losses": losses,
                 "tp2_hits": tp2,
                 "tp1_hits": tp1,
                 "sl_hits": sl,
                 "time_exits": te,
-                "win_rate_pct": round((wins / n) * 100.0, 2),
+                "time_exit_wins": te_w,
+                "time_exit_flat": te_f,
+                "time_exit_losses": te_l,
+                "win_rate_pct": wr,
+                "tp_hit_rate_pct": tp_hit_rate,
                 "total_r": round(sum(rs), 3),
                 "avg_r": round(sum(rs) / n, 3),
                 "profit_factor": pf,
                 "avg_roe_pct": round(sum(roes) / len(roes), 2) if roes else 0.0,
             }
 
-        # Streaks + Cumulative R Equity Curve
+        # Streaks (breakevens do NOT reset or inflate win/loss streaks) + Cumulative R Equity Curve
         cur_w = cur_l = max_w = max_l = 0
         cum_r = 0.0
         equity_curve: List[Dict[str, Any]] = []
         for idx, r in enumerate(eval_chrono, start=1):
+            st = str(r.get("status") or "").upper()
             rv = float(r.get("realized_r") or 0.0)
-            if rv > 0.0:
+            cls = classify_outcome_result(st, rv)
+            if cls == "WIN":
                 cur_w += 1
                 cur_l = 0
                 max_w = max(max_w, cur_w)
-            else:
+            elif cls == "LOSS":
                 cur_l += 1
                 cur_w = 0
                 max_l = max(max_l, cur_l)
@@ -1239,11 +1451,14 @@ class SQLiteRepository(StorageRepository):
                     "symbol": r.get("symbol"),
                     "setup_name": r.get("setup_name"),
                     "grade": r.get("grade"),
-                    "status": r.get("status"),
+                    "status": st,
                     "r": round(rv, 3),
                     "cum_r": cum_r,
                 }
             )
+
+        sliced_curve = equity_curve[-250:]
+        curve_start_r = round(sliced_curve[0]["cum_r"] - sliced_curve[0]["r"], 3) if sliced_curve else 0.0
 
         overall = {
             **_summarize(evaluated),
@@ -1268,7 +1483,7 @@ class SQLiteRepository(StorageRepository):
             "A_70_79": _summarize(a_rows),
         }
 
-        # Breakdown across ALL 16 Sniper setups (always list every known setup so leaderboard is complete!)
+        # Breakdown across ALL 16 Sniper setups (evolution_status ALWAYS computed on All-Time rolling 40 to match live bot!)
         all_16_setups = [
             "SFP_LIQUIDITY_SWEEP",
             "VWAP_EMA9_PULLBACK",
@@ -1288,22 +1503,29 @@ class SQLiteRepository(StorageRepository):
             "DUAL_RSI_CVD_DIVERGENCE",
         ]
         seen_names = list(all_16_setups)
-        for r in all_rows:
+        for r in all_time_rows:
             sn = str(r.get("setup_name") or "")
             if sn and sn not in seen_names:
                 seen_names.append(sn)
+
+        all_time_eval = [r for r in all_time_rows if r.get("status") in eval_statuses]
 
         by_setup: List[Dict[str, Any]] = []
         for sname in seen_names:
             grp = [r for r in evaluated if r.get("setup_name") == sname]
             pend_n = sum(1 for r in pending if r.get("setup_name") == sname)
             st = _summarize(grp)
-            n = st["evaluated"]
-            if n < 8:
+
+            # Live Self-Evolution status strictly mirrors SniperHitRateTracker (All-Time last 40 trades)
+            evo_grp = [r for r in all_time_eval if r.get("setup_name") == sname][:40]
+            evo_st = _summarize(evo_grp)
+            evo_n = evo_st["evaluated"]
+            evo_decisive = evo_st["wins"] + evo_st["losses"]
+            if evo_n < 8:
                 evo_state = "COLLECTING"
-            elif st["win_rate_pct"] < 52.0 or st["avg_r"] < 0.05:
+            elif evo_decisive > 0 and (evo_st["win_rate_pct"] < 52.0 or evo_st["avg_r"] < 0.05):
                 evo_state = "SUSPENDED"
-            elif n >= 10 and st["win_rate_pct"] >= 65.0 and st["avg_r"] >= 0.35:
+            elif evo_n >= 10 and evo_decisive >= 6 and evo_st["win_rate_pct"] >= 65.0 and evo_st["avg_r"] >= 0.35:
                 evo_state = "HOT"
             else:
                 evo_state = "HEALTHY"
@@ -1312,6 +1534,7 @@ class SQLiteRepository(StorageRepository):
                     "setup_name": sname,
                     "pending": pend_n,
                     "evolution_status": evo_state,
+                    "evo_samples": evo_n,
                     **st,
                 }
             )
@@ -1320,14 +1543,11 @@ class SQLiteRepository(StorageRepository):
         # Breakdown by VN Hour (UTC+7) -> discover Golden Trading Hours!
         by_hour_map: Dict[int, List[Dict[str, Any]]] = {}
         for r in evaluated:
-            try:
-                dt = datetime.fromisoformat(str(r.get("created_at") or "").replace("Z", "+00:00"))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                hr_vn = (dt + timedelta(hours=7)).hour
-                by_hour_map.setdefault(hr_vn, []).append(r)
-            except Exception:
+            dt = _parse_utc_dt(r.get("created_at"))
+            if dt is None:
                 continue
+            hr_vn = (dt + timedelta(hours=7)).hour
+            by_hour_map.setdefault(hr_vn, []).append(r)
         by_hour_vn = [
             {"hour_vn": h, **_summarize(by_hour_map[h])}
             for h in sorted(by_hour_map.keys())
@@ -1349,15 +1569,14 @@ class SQLiteRepository(StorageRepository):
         autobot_strategies: List[Dict[str, Any]] = []
         with self._lock:
             conn = self._get_conn()
-            if days is not None and int(days) > 0:
-                cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat()
+            if cutoff_dt is not None:
                 t_rows = conn.execute(
                     """
                     SELECT strategy_kind, source, net_pnl_usd, label_win
                     FROM trade_telemetry
                     WHERE status = 'closed' AND source != 'backtest' AND opened_at >= ?
                     """,
-                    (cutoff,),
+                    (cutoff_dt.isoformat(),),
                 ).fetchall()
             else:
                 t_rows = conn.execute(
@@ -1392,7 +1611,8 @@ class SQLiteRepository(StorageRepository):
             "overall": overall,
             "by_tier": by_tier,
             "by_setup": by_setup,
-            "equity_curve": equity_curve[-250:],
+            "equity_curve": sliced_curve,
+            "equity_curve_start_r": curve_start_r,
             "by_hour_vn": by_hour_vn,
             "by_symbol": by_symbol,
             "autobot_strategies": autobot_strategies,

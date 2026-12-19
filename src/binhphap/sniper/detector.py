@@ -21,7 +21,7 @@ Defenses built in:
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
@@ -763,6 +763,8 @@ def _build_signal(
     eff_tp2 = tp2
     eff_time_exit = time_exit_minutes
     eff_ttl = ttl_seconds
+    tf_lower = str(timeframe or "5m").lower().strip()
+    tf_minutes = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60}.get(tf_lower, 5)
     if fast_scalp_profile:
         tp1_close_pct = 70
         raw_rr1 = abs(tp1 - entry_mid) / sl_dist_abs
@@ -771,7 +773,13 @@ def _build_signal(
             eff_tp1 = entry_mid + sign * (0.90 * sl_dist_abs)
         if raw_rr2 < 1.55 or raw_rr2 > 1.75:
             eff_tp2 = entry_mid + sign * (1.55 * sl_dist_abs)
-        eff_time_exit = min(time_exit_minutes, 12)
+        # Scale Time-Exit realistically to the signal timeframe (~4-5 bars) so M3/M5 signals aren't prematurely TIME_EXITed
+        if tf_minutes <= 1:
+            eff_time_exit = max(10, min(time_exit_minutes, 12))
+        elif tf_minutes <= 3:
+            eff_time_exit = max(15, min(time_exit_minutes, 18))
+        else:
+            eff_time_exit = max(20, min(max(time_exit_minutes, 20), 25))
         eff_ttl = min(ttl_seconds, 90)
 
     tp1_dist_pct = round((abs(eff_tp1 - entry_mid) / entry_mid) * 100.0, 3)
@@ -784,6 +792,10 @@ def _build_signal(
 
     btc_z = btc_context.btc_15m_zscore if btc_context is not None else 0.0
     btc_shock = btc_context.shock_state if btc_context is not None else "calm"
+
+    # Zero-Lookahead Bias: exchange OHLCV timestamp is candle OPEN time; signal is born when the bar CLOSES!
+    ts_utc = ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+    signal_close_ts = ts_utc + timedelta(minutes=tf_minutes)
 
     return SniperSignal(
         symbol=symbol,
@@ -801,7 +813,7 @@ def _build_signal(
         suggested_leverage=safe_lev,
         risk_pct=risk_pct,
         confidence_score=round(max(0.0, min(1.0, confidence_score)), 4),
-        created_at=ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc),
+        created_at=signal_close_ts,
         sl_distance_pct=sl_dist_pct,
         tp1_distance_pct=tp1_dist_pct,
         tp2_distance_pct=tp2_dist_pct,
@@ -3331,7 +3343,12 @@ def select_a_plus_sniper_wave(
     fused_all = fuse_multi_school_signals(graded_all, min_a_plus_score=min_confluence_score)
 
     for checked in fused_all:
-        if hit_rate_tracker is not None:
+        # Only track actionable >=70pt non-REJECTED signals so weak/AI-vetoed setups never pollute hit-rate stats!
+        if (
+            hit_rate_tracker is not None
+            and checked.confluence_score >= 70.0
+            and str(checked.grade or "").upper() != "REJECTED"
+        ):
             hit_rate_tracker.record_signal(checked)
 
         if checked.grade in ("S", "A+") and checked.confluence_score >= min_confluence_score:
