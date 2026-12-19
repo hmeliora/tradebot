@@ -1,0 +1,134 @@
+# Trade Pro Max - 1-Click Safe Updater for Windows (Way 2: Manual / Scheduled)
+# Safely pulls latest verified code from Private GitHub without touching .env or data/binhphap.db.
+param(
+    [string]$Branch = "main",
+    [switch]$RunTests,
+    [switch]$NoRestart
+)
+
+$ErrorActionPreference = "Stop"
+
+$RootDir = Split-Path -Parent $PSScriptRoot
+Set-Location $RootDir
+
+$env:PYTHONPATH = Join-Path $RootDir "src"
+$env:PYTHONUTF8 = "1"
+
+Write-Host "============================================================" -ForegroundColor Cyan
+Write-Host "  TRADE PRO MAX - 1-CLICK SAFE UPDATER (WINDOWS)" -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
+
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    Write-Error "Git is not installed. Please install Git for Windows: https://git-scm.com/download/win"
+    exit 1
+}
+
+if (-not (Test-Path (Join-Path $RootDir ".git"))) {
+    Write-Error "This folder is not a Git repository. Clone your Private GitHub repo first."
+    exit 1
+}
+
+# 1. Abort if tracked files have uncommitted local edits (never overwrite work silently)
+$DirtyTracked = git status --porcelain --untracked-files=no
+if ($DirtyTracked) {
+    Write-Host "[BLOCKED] Local tracked files have uncommitted edits:" -ForegroundColor Red
+    Write-Host $DirtyTracked -ForegroundColor Yellow
+    Write-Host "Commit or discard local tracked edits first. (.env and data/*.db are ignored & safe.)" -ForegroundColor Yellow
+    exit 1
+}
+
+$PrevCommit = (git rev-parse HEAD).Trim()
+$ReqPath = Join-Path $RootDir "requirements.txt"
+$PrevReqHash = if (Test-Path $ReqPath) { (Get-FileHash $ReqPath -Algorithm SHA256).Hash } else { "" }
+
+# 2. Fetch latest commit metadata from GitHub
+Write-Host "[1/5] Checking GitHub (origin/$Branch)..." -ForegroundColor Cyan
+git fetch origin $Branch
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "git fetch failed. Check network or GitHub credentials."
+    exit 1
+}
+
+$RemoteCommit = (git rev-parse "origin/$Branch").Trim()
+if ($PrevCommit -eq $RemoteCommit) {
+    Write-Host "[OK] Already up to date ($($PrevCommit.Substring(0, 7))). No restart needed!" -ForegroundColor Green
+    exit 0
+}
+
+Write-Host "[2/5] New update found: $($PrevCommit.Substring(0, 7)) -> $($RemoteCommit.Substring(0, 7))" -ForegroundColor Green
+git log --oneline "$PrevCommit..origin/$Branch"
+
+# 3. Fast-forward pull (never creates surprise merge commits)
+Write-Host "[3/5] Pulling latest code (git pull --ff-only)..." -ForegroundColor Cyan
+git pull --ff-only origin $Branch
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "git pull --ff-only failed. Please inspect branch divergence."
+    exit 1
+}
+
+# 4. Ensure .venv exists & update packages ONLY if requirements.txt changed
+$VenvPython = Join-Path $RootDir ".venv\Scripts\python.exe"
+$NewReqHash = if (Test-Path $ReqPath) { (Get-FileHash $ReqPath -Algorithm SHA256).Hash } else { "" }
+
+if (-not (Test-Path $VenvPython)) {
+    Write-Host "[4/5] Creating Windows virtual environment (.venv)..." -ForegroundColor Cyan
+    if (Get-Command py -ErrorAction SilentlyContinue) {
+        & py -3 -m venv (Join-Path $RootDir ".venv")
+    } else {
+        & python -m venv (Join-Path $RootDir ".venv")
+    }
+    & $VenvPython -m pip install --upgrade pip
+    & $VenvPython -m pip install -r $ReqPath
+} elseif ($NewReqHash -ne $PrevReqHash) {
+    Write-Host "[4/5] requirements.txt changed -> installing updated packages..." -ForegroundColor Cyan
+    & $VenvPython -m pip install -r $ReqPath
+} else {
+    Write-Host "[4/5] Dependencies unchanged -> skipped pip install (fast update)." -ForegroundColor DarkGray
+}
+
+# 5. Pre-restart integrity check with AUTOMATIC ROLLBACK if syntax/tests fail
+Write-Host "[5/5] Verifying Python syntax before restarting..." -ForegroundColor Cyan
+& $VenvPython -m compileall -q (Join-Path $RootDir "src")
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[ERROR] Syntax check failed! Auto-rolling back to $PrevCommit..." -ForegroundColor Red
+    git reset --hard $PrevCommit
+    exit 1
+}
+
+if ($RunTests) {
+    Write-Host "[5/5] Running pytest suite..." -ForegroundColor Cyan
+    & $VenvPython -m pytest -q tests
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[ERROR] Tests failed! Auto-rolling back to $PrevCommit..." -ForegroundColor Red
+        git reset --hard $PrevCommit
+        exit 1
+    }
+}
+
+Write-Host "[OK] Verification passed! (.env & data/binhphap.db preserved 100%)" -ForegroundColor Green
+
+if ($NoRestart) {
+    Write-Host "[INFO] -NoRestart set. Restart run_windows.bat manually when ready." -ForegroundColor Yellow
+    exit 0
+}
+
+# 6. Gracefully stop old Trade Pro Max server (if running) & launch updated version
+$RunningProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.CommandLine -and $_.CommandLine -match "binhphap\.main"
+}
+if ($RunningProcs) {
+    foreach ($p in $RunningProcs) {
+        Write-Host "Stopping old server PID $($p.ProcessId)..." -ForegroundColor Yellow
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Seconds 2
+}
+
+Write-Host "Starting updated Trade Pro Max server in new window..." -ForegroundColor Green
+Start-Process -FilePath "powershell.exe" -ArgumentList @(
+    "-NoExit",
+    "-NoProfile",
+    "-ExecutionPolicy", "Bypass",
+    "-File", (Join-Path $PSScriptRoot "run_windows.ps1")
+)
+Write-Host "[DONE] Update complete! Press Ctrl+Shift+R on browser to load latest UI." -ForegroundColor Green

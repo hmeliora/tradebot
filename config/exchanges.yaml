@@ -1,0 +1,148 @@
+# =============================================================================
+# EXCHANGE CONFIGURATION & API FEE SCHEDULES (Config-Driven — Zero Hardcoding)
+# Update when VIP tiers or exchange fee schedules change.
+# =============================================================================
+
+exchanges:
+  mexc:
+    enabled: true
+    ccxt_id: mexc
+    supports_spot: true
+    supports_futures: true
+    unified_margin: false
+    semi_auto_web_zero_fee: true
+    enforce_futures_fee_floor: true
+    default_funding_interval_hours: 8
+    # Verified API fee structure: MEXC Spot Maker = 0%, MEXC Futures API = 0.06% / 0.08%
+    spot_maker_fee: 0.0000
+    spot_taker_fee: 0.0005
+    futures_maker_fee: 0.0006
+    futures_taker_fee: 0.0008
+    rate_limit_ms: 150
+    notes: "Use MEXC Spot API (0% Maker) or Semi-Auto Web/App Alert for 0% Futures manual entry."
+
+  bybit:
+    enabled: true
+    ccxt_id: bybit
+    supports_spot: true
+    supports_futures: true
+    unified_margin: true
+    semi_auto_web_zero_fee: false
+    default_funding_interval_hours: 8
+    spot_maker_fee: 0.0010
+    spot_taker_fee: 0.0010
+    futures_maker_fee: 0.0002
+    futures_taker_fee: 0.00055
+    rate_limit_ms: 100
+    notes: "Primary Tier-1 Unified Margin (UTA) and Tier-2 Short Futures venue."
+
+  binance:
+    enabled: true
+    ccxt_id: binance
+    supports_spot: true
+    supports_futures: true
+    unified_margin: false
+    semi_auto_web_zero_fee: false
+    default_funding_interval_hours: 8
+    spot_maker_fee: 0.0010
+    spot_taker_fee: 0.0010
+    futures_maker_fee: 0.0002
+    futures_taker_fee: 0.0005
+    rate_limit_ms: 100
+    notes: "Primary deep-liquidity Directional/Scalp and Tier-2/3 Short Futures venue."
+
+  okx:
+    enabled: true
+    ccxt_id: okx
+    supports_spot: true
+    supports_futures: true
+    unified_margin: true
+    semi_auto_web_zero_fee: false
+    default_funding_interval_hours: 8
+    spot_maker_fee: 0.0008
+    spot_taker_fee: 0.0010
+    futures_maker_fee: 0.0002
+    futures_taker_fee: 0.0005
+    rate_limit_ms: 120
+    notes: "Tier-1 Unified Account and Directional Futures venue."
+
+  hyperliquid:
+    enabled: true
+    ccxt_id: hyperliquid
+    supports_spot: false
+    supports_futures: true
+    unified_margin: true
+    semi_auto_web_zero_fee: false
+    enforce_futures_fee_floor: false
+    default_funding_interval_hours: 1
+    spot_maker_fee: 0.0000
+    spot_taker_fee: 0.0000
+    futures_maker_fee: 0.0001
+    futures_taker_fee: 0.00035
+    rate_limit_ms: 100
+    notes: "On-chain Perp DEX with 1h funding interval — frequent funding spread vs CEXs."
+
+watchlist:
+  arbitrage_symbols:
+    - "SOL/USDT"
+    - "ZEC/USDT"
+    - "DOGE/USDT"
+    - "SUI/USDT"
+    - "PEPE/USDT"
+    - "WIF/USDT"
+    - "ARB/USDT"
+    - "OP/USDT"
+    - "AVAX/USDT"
+    - "LINK/USDT"
+    - "NEAR/USDT"
+    - "APT/USDT"
+    - "XRP/USDT"
+    - "LTC/USDT"
+    - "ADA/USDT"
+    - "TAO/USDT"
+    - "ENA/USDT"
+    - "AAVE/USDT"
+  directional_symbols:
+    - "BTC/USDT"
+    - "ETH/USDT"
+    - "SOL/USDT"
+    - "ZEC/USDT"
+    - "XRP/USDT"
+    - "BNB/USDT"
+    - "SUI/USDT"
+    - "DOGE/USDT"
+    - "AVAX/USDT"
+    - "LINK/USDT"
+    - "LTC/USDT"
+    - "ADA/USDT"
+    - "NEAR/USDT"
+    - "TAO/USDT"
+    - "AAVE/USDT"
+    - "ARB/USDT"
+    - "OP/USDT"
+    - "APT/USDT"
+    - "ENA/USDT"
+    - "PEPE/USDT"
+    - "WIF/USDT"
+    - "HYPE/USDT"
+
+dynamic_universe:
+  enabled: true
+  refresh_interval_seconds: 360
+  directional_entry_volume_usd: 100000000.0
+  directional_exit_volume_usd: 75000000.0
+  min_hold_minutes: 30
+  arbitrage_min_futures_volume_usd: 25000000.0
+  arbitrage_min_spot_volume_usd: 5000000.0
+  max_24h_abs_change_pct_for_arb: 35.0
+  max_arbitrage_symbols: 18
+  max_directional_symbols: 24
+  apr_ranking_cap_pct: 250.0
+  real_liquidity_venues:
+    - "binance"
+    - "bybit"
+    - "okx"
+  pinned_symbols:
+    - "BTC/USDT"
+    - "ETH/USDT"
+    - "SOL/USDT"

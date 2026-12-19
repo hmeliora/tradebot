@@ -1,0 +1,406 @@
+"""Autonomous Self-Evaluating Real Hit-Rate Tracker for Manual M1/M3/M5 Sniper.
+
+Evaluates emitted & shadow signals against subsequent real M1 candles using
+conservative SL-before-TP ordering (zero optimism bias). Automatically suspends
+any setup whose empirical win-rate or R-expectancy falls below strict thresholds.
+
+Python 3.9+ compatible.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from binhphap.core.domain import Candle
+from binhphap.sniper.models import (
+    SniperScorecard,
+    SniperSetupStats,
+    SniperSignal,
+    SniperTrackedOutcome,
+)
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+class SniperHitRateTracker:
+    """Tracks real candle outcomes of Sniper setups and auto-suspends losing setups."""
+
+    def __init__(
+        self,
+        min_samples_for_suspension: int = 8,
+        min_win_rate_pct: float = 52.0,
+        min_expectancy_r: float = 0.05,
+        rolling_window_per_setup: int = 40,
+        max_records: int = 400,
+    ) -> None:
+        self.min_samples_for_suspension = max(3, min_samples_for_suspension)
+        self.min_win_rate_pct = min_win_rate_pct
+        self.min_expectancy_r = min_expectancy_r
+        self.rolling_window_per_setup = max(10, rolling_window_per_setup)
+        self.max_records = max(50, max_records)
+        self._records: Dict[str, SniperTrackedOutcome] = {}
+
+    def record_signal(self, signal: SniperSignal) -> SniperTrackedOutcome:
+        """Register a Sniper signal for automatic post-signal candle grading."""
+        if signal.signal_id in self._records:
+            return self._records[signal.signal_id]
+        entry_mid = (signal.entry_low + signal.entry_high) / 2.0
+        rec = SniperTrackedOutcome(
+            signal_id=signal.signal_id,
+            symbol=signal.symbol,
+            setup_name=signal.setup_name,
+            timeframe=signal.timeframe,
+            side=signal.side.upper(),
+            grade=signal.grade,
+            confluence_score=signal.confluence_score,
+            entry_mid=entry_mid,
+            stop_loss=signal.stop_loss,
+            tp1=signal.tp1,
+            tp2=signal.tp2,
+            tp1_close_pct=int(getattr(signal, "tp1_close_pct", 70) or 70),
+            time_exit_minutes=signal.time_exit_minutes,
+            created_at=_ensure_utc(signal.created_at),
+        )
+        self._records[rec.signal_id] = rec
+        self._prune()
+        return rec
+
+    def restore_from_journal(self, rows: List[Dict[str, Any]]) -> int:
+        """Hydrate tracker from persisted SQLite sniper_signals so TP/SL grading & Scorecard survive restarts."""
+        restored = 0
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sig_id = str(row.get("signal_id") or "").strip()
+            if not sig_id or sig_id in self._records:
+                continue
+            sym = str(row.get("symbol") or "").upper().strip()
+            setup = str(row.get("setup_name") or "").strip()
+            side = str(row.get("side") or "").upper().strip()
+            e_lo = float(row.get("entry_low") or 0.0)
+            e_hi = float(row.get("entry_high") or 0.0)
+            entry_mid = float(row.get("entry_price") or 0.0) or (
+                (e_lo + e_hi) / 2.0 if (e_lo > 0.0 and e_hi > 0.0) else (e_lo or e_hi)
+            )
+            sl = float(row.get("stop_loss") or 0.0)
+            tp1 = float(row.get("tp1") or 0.0)
+            tp2 = float(row.get("tp2") or 0.0)
+            if not (sym and setup and side and entry_mid > 0.0 and sl > 0.0 and tp1 > 0.0 and tp2 > 0.0):
+                continue
+            try:
+                raw_ts = row.get("created_at")
+                created_dt = (
+                    datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                    if raw_ts
+                    else datetime.now(timezone.utc)
+                )
+                created_dt = _ensure_utc(created_dt)
+            except Exception:
+                created_dt = datetime.now(timezone.utc)
+
+            raw_res_ts = row.get("resolved_at")
+            resolved_dt: Optional[datetime] = None
+            if raw_res_ts:
+                try:
+                    resolved_dt = _ensure_utc(datetime.fromisoformat(str(raw_res_ts).replace("Z", "+00:00")))
+                except Exception:
+                    resolved_dt = None
+
+            status = str(row.get("outcome_status") or row.get("status") or "PENDING").upper().strip()
+            if status not in ("PENDING", "HIT_TP2", "HIT_TP1", "HIT_SL", "TIME_EXIT", "UNFILLED"):
+                status = "PENDING"
+            realized_r = float(row["realized_r"]) if row.get("realized_r") is not None else None
+
+            self._records[sig_id] = SniperTrackedOutcome(
+                signal_id=sig_id,
+                symbol=sym,
+                setup_name=setup,
+                timeframe=str(row.get("timeframe") or "5m"),
+                side=side,
+                grade=str(row.get("grade") or ("A+" if float(row.get("confluence_score") or 0.0) >= 80.0 else "A")),
+                confluence_score=float(row.get("confluence_score") or 0.0),
+                entry_mid=entry_mid,
+                stop_loss=sl,
+                tp1=tp1,
+                tp2=tp2,
+                tp1_close_pct=int(row.get("tp1_close_pct") or 70),
+                time_exit_minutes=int(row.get("time_exit_minutes") or 12),
+                created_at=created_dt,
+                status=status,
+                realized_r=realized_r,
+                resolved_at=resolved_dt,
+            )
+            restored += 1
+        self._prune()
+        return restored
+
+    def get_outcome(self, signal_id: str) -> Optional[SniperTrackedOutcome]:
+        """Return live tracked outcome for a signal_id if present."""
+        return self._records.get(signal_id)
+
+    def _prune(self) -> None:
+        if len(self._records) <= self.max_records:
+            return
+        ordered = sorted(
+            self._records.values(),
+            key=lambda r: _ensure_utc(r.created_at),
+            reverse=True,
+        )[: self.max_records]
+        self._records = {r.signal_id: r for r in ordered}
+
+    def evaluate_with_candles(
+        self,
+        symbol: str,
+        candles_m1: List[Candle],
+        assumed_round_trip_fee_pct: float = 0.02,
+    ) -> List[SniperTrackedOutcome]:
+        """Conservatively resolve PENDING records for `symbol` using real subsequent M1 bars.
+
+        Rules (Zero-Optimism Bias):
+        - Entry must be touched within the signal window (otherwise UNFILLED after deadline).
+        - On the same candle, Hard SL is ALWAYS checked BEFORE TP1/TP2.
+        - Once TP1 hits, 50% is locked at TP1 and remaining 50% SL moves to breakeven (entry_mid).
+        - If neither SL nor TP2 hits before time_exit_minutes, closes at candle close (TIME_EXIT).
+        """
+        if not candles_m1:
+            return []
+
+        norm_sym = symbol.upper().strip()
+        sorted_bars = sorted(candles_m1, key=lambda c: _ensure_utc(c.timestamp))
+        latest_ts = _ensure_utc(sorted_bars[-1].timestamp)
+        newly_resolved: List[SniperTrackedOutcome] = []
+
+        for rec in list(self._records.values()):
+            if rec.status != "PENDING" or rec.symbol.upper().strip() != norm_sym:
+                continue
+
+            created = _ensure_utc(rec.created_at)
+            deadline = created + timedelta(minutes=max(3, rec.time_exit_minutes))
+            sl_dist = abs(rec.entry_mid - rec.stop_loss)
+            if sl_dist <= 1e-12:
+                continue
+
+            fee_r = ((assumed_round_trip_fee_pct / 100.0) * rec.entry_mid) / sl_dist
+            is_long = rec.side == "LONG"
+            tp1_w = max(0.30, min(0.90, float(getattr(rec, "tp1_close_pct", 70) or 70) / 100.0))
+            tp2_w = 1.0 - tp1_w
+
+            future_bars = [b for b in sorted_bars if _ensure_utc(b.timestamp) > created]
+            if not future_bars:
+                continue
+
+            filled = False
+            tp1_hit = False
+            resolved_status: Optional[str] = None
+            realized_r: Optional[float] = None
+            resolved_ts: Optional[datetime] = None
+
+            for bar in future_bars:
+                b_ts = _ensure_utc(bar.timestamp)
+                b_low = float(bar.low)
+                b_high = float(bar.high)
+                b_close = float(bar.close)
+
+                # Fill check: entry zone touched (allow 0.05% tolerance around entry_mid)
+                if not filled:
+                    tol = rec.entry_mid * 0.0005
+                    if b_low - tol <= rec.entry_mid <= b_high + tol:
+                        filled = True
+                    elif b_ts >= deadline:
+                        resolved_status = "UNFILLED"
+                        realized_r = 0.0
+                        resolved_ts = b_ts
+                        break
+                    else:
+                        continue
+
+                # Once filled, evaluate conservative SL-before-TP
+                if is_long:
+                    active_sl = rec.entry_mid if tp1_hit else rec.stop_loss
+                    if b_low <= active_sl:
+                        if tp1_hit:
+                            tp1_r = abs(rec.tp1 - rec.entry_mid) / sl_dist
+                            resolved_status = "HIT_TP1"
+                            realized_r = round(tp1_w * tp1_r - fee_r, 3)
+                        else:
+                            resolved_status = "HIT_SL"
+                            realized_r = round(-1.0 - fee_r, 3)
+                        resolved_ts = b_ts
+                        break
+                    if not tp1_hit and b_high >= rec.tp1:
+                        tp1_hit = True
+                    if b_high >= rec.tp2:
+                        tp1_r = abs(rec.tp1 - rec.entry_mid) / sl_dist
+                        tp2_r = abs(rec.tp2 - rec.entry_mid) / sl_dist
+                        resolved_status = "HIT_TP2"
+                        realized_r = round(tp1_w * tp1_r + tp2_w * tp2_r - fee_r, 3)
+                        resolved_ts = b_ts
+                        break
+                else:
+                    active_sl = rec.entry_mid if tp1_hit else rec.stop_loss
+                    if b_high >= active_sl:
+                        if tp1_hit:
+                            tp1_r = abs(rec.entry_mid - rec.tp1) / sl_dist
+                            resolved_status = "HIT_TP1"
+                            realized_r = round(tp1_w * tp1_r - fee_r, 3)
+                        else:
+                            resolved_status = "HIT_SL"
+                            realized_r = round(-1.0 - fee_r, 3)
+                        resolved_ts = b_ts
+                        break
+                    if not tp1_hit and b_low <= rec.tp1:
+                        tp1_hit = True
+                    if b_low <= rec.tp2:
+                        tp1_r = abs(rec.entry_mid - rec.tp1) / sl_dist
+                        tp2_r = abs(rec.entry_mid - rec.tp2) / sl_dist
+                        resolved_status = "HIT_TP2"
+                        realized_r = round(tp1_w * tp1_r + tp2_w * tp2_r - fee_r, 3)
+                        resolved_ts = b_ts
+                        break
+
+                if b_ts >= deadline:
+                    if tp1_hit:
+                        tp1_r = abs(rec.tp1 - rec.entry_mid) / sl_dist
+                        rem_r = ((b_close - rec.entry_mid) if is_long else (rec.entry_mid - b_close)) / sl_dist
+                        resolved_status = "HIT_TP1"
+                        realized_r = round(tp1_w * tp1_r + tp2_w * rem_r - fee_r, 3)
+                    else:
+                        raw_r = ((b_close - rec.entry_mid) if is_long else (rec.entry_mid - b_close)) / sl_dist
+                        resolved_status = "TIME_EXIT"
+                        realized_r = round(raw_r - fee_r, 3)
+                    resolved_ts = b_ts
+                    break
+
+            if resolved_status is None and latest_ts >= deadline and not filled:
+                resolved_status = "UNFILLED"
+                realized_r = 0.0
+                resolved_ts = latest_ts
+
+            if resolved_status is not None:
+                updated = rec.model_copy(
+                    update={
+                        "status": resolved_status,
+                        "realized_r": realized_r,
+                        "resolved_at": resolved_ts,
+                    }
+                )
+                self._records[rec.signal_id] = updated
+                newly_resolved.append(updated)
+
+        return newly_resolved
+
+    def _evaluated_for_setup(self, setup_name: str) -> List[SniperTrackedOutcome]:
+        rows = [
+            r
+            for r in self._records.values()
+            if r.setup_name == setup_name and r.status in ("HIT_TP2", "HIT_TP1", "HIT_SL", "TIME_EXIT")
+        ]
+        rows.sort(key=lambda r: _ensure_utc(r.created_at), reverse=True)
+        return rows[: self.rolling_window_per_setup]
+
+    def is_setup_healthy(self, setup_name: str) -> Tuple[bool, str]:
+        """Return (healthy, Vietnamese explanation) for autonomous self-suspension."""
+        rows = self._evaluated_for_setup(setup_name)
+        n = len(rows)
+        if n < self.min_samples_for_suspension:
+            return True, f"Đang học thực chiến ({n}/{self.min_samples_for_suspension} mẫu)"
+
+        wins = sum(1 for r in rows if (r.realized_r or 0.0) > 0.0)
+        win_rate = (wins / n) * 100.0
+        avg_r = sum(r.realized_r or 0.0 for r in rows) / n
+
+        if win_rate < self.min_win_rate_pct or avg_r < self.min_expectancy_r:
+            return (
+                False,
+                f"Tự khóa setup '{setup_name}': WinRate {win_rate:.1f}% (<{self.min_win_rate_pct:.0f}%) "
+                f"hoặc kỳ vọng {avg_r:+.2f}R (<+{self.min_expectancy_r:.2f}R) trên {n} kèo gần nhất",
+            )
+        return True, f"Khỏe mạnh: WinRate {win_rate:.1f}% · Kỳ vọng {avg_r:+.2f}R ({n} kèo)"
+
+    def get_scorecard(self) -> SniperScorecard:
+        all_recs = list(self._records.values())
+        pending = sum(1 for r in all_recs if r.status == "PENDING")
+        evaluated = [r for r in all_recs if r.status in ("HIT_TP2", "HIT_TP1", "HIT_SL", "TIME_EXIT")]
+
+        overall_wr = (
+            (sum(1 for r in evaluated if (r.realized_r or 0.0) > 0.0) / len(evaluated)) * 100.0
+            if evaluated
+            else 0.0
+        )
+        overall_avg_r = (
+            sum(r.realized_r or 0.0 for r in evaluated) / len(evaluated)
+            if evaluated
+            else 0.0
+        )
+        a_plus_eval = [r for r in evaluated if r.grade == "A+"]
+        a_plus_wr = (
+            (sum(1 for r in a_plus_eval if (r.realized_r or 0.0) > 0.0) / len(a_plus_eval)) * 100.0
+            if a_plus_eval
+            else 0.0
+        )
+
+        setup_names = sorted({r.setup_name for r in all_recs})
+        by_setup: Dict[str, SniperSetupStats] = {}
+        suspended: List[str] = []
+
+        for sname in setup_names:
+            rows = self._evaluated_for_setup(sname)
+            n = len(rows)
+            wins = sum(1 for r in rows if (r.realized_r or 0.0) > 0.0)
+            losses = n - wins
+            tp1_hits = sum(1 for r in rows if r.status in ("HIT_TP1", "HIT_TP2"))
+            tp2_hits = sum(1 for r in rows if r.status == "HIT_TP2")
+            wr = (wins / n) * 100.0 if n else 0.0
+            avg_r = sum(r.realized_r or 0.0 for r in rows) / n if n else 0.0
+            healthy, reason = self.is_setup_healthy(sname)
+            if not healthy:
+                suspended.append(sname)
+            by_setup[sname] = SniperSetupStats(
+                setup_name=sname,
+                evaluated_count=n,
+                wins=wins,
+                losses=losses,
+                tp1_hits=tp1_hits,
+                tp2_hits=tp2_hits,
+                win_rate_pct=round(wr, 2),
+                avg_r=round(avg_r, 3),
+                healthy=healthy,
+                health_reason=reason,
+            )
+
+        return SniperScorecard(
+            total_tracked=len(all_recs),
+            pending_count=pending,
+            evaluated_count=len(evaluated),
+            overall_win_rate_pct=round(overall_wr, 2),
+            a_plus_win_rate_pct=round(a_plus_wr, 2),
+            overall_avg_r=round(overall_avg_r, 3),
+            suspended_setups=suspended,
+            by_setup=by_setup,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "min_samples_for_suspension": self.min_samples_for_suspension,
+            "min_win_rate_pct": self.min_win_rate_pct,
+            "min_expectancy_r": self.min_expectancy_r,
+            "records": [r.model_dump(mode="json") for r in self._records.values()],
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "SniperHitRateTracker":
+        tracker = cls(
+            min_samples_for_suspension=int(payload.get("min_samples_for_suspension", 8)),
+            min_win_rate_pct=float(payload.get("min_win_rate_pct", 52.0)),
+            min_expectancy_r=float(payload.get("min_expectancy_r", 0.05)),
+        )
+        for item in payload.get("records") or []:
+            try:
+                rec = SniperTrackedOutcome.model_validate(item)
+                tracker._records[rec.signal_id] = rec
+            except Exception:
+                continue
+        return tracker

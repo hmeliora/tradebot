@@ -1,0 +1,1320 @@
+"""Isolated unit tests for News & Macro Shield (`binhphap.intel`) and Sniper V2 (`A+ Only`).
+
+Zero network calls, zero touches to data/binhphap.db. Python 3.9+ compatible.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
+
+from binhphap.core.domain import BTCMacroContext, Candle
+from binhphap.intel import (
+    LiquidationEvent,
+    MacroEvent,
+    NewsItem,
+    NewsMacroShield,
+    PolymarketMacroOdds,
+    RealtimeMarketStream,
+    classify_headline_deterministic,
+    extract_mentioned_symbols,
+    format_critical_news_telegram_alert,
+    parse_binance_cms_notices,
+    parse_binance_force_order,
+    parse_binance_ticker_stream_message,
+    parse_bybit_liquidation,
+    parse_bybit_ticker_message,
+    parse_faireconomy_calendar,
+    parse_polymarket_events,
+    parse_rss_xml,
+    parse_upbit_notices,
+)
+from binhphap.sniper import (
+    SniperHitRateTracker,
+    SniperSignal,
+    detect_sniper_setups,
+    evaluate_a_plus_sniper_wave,
+    format_sniper_abstention_digest,
+    format_sniper_telegram_message,
+    grade_sniper_signal,
+    select_a_plus_sniper_wave,
+)
+
+
+def test_intel_parsers_macro_binance_upbit_rss_polymarket() -> None:
+    # 1. FairEconomy / ForexFactory weekly JSON
+    fe_payload = [
+        {"title": "Core CPI m/m", "country": "USD", "date": "2026-12-20T13:30:00Z", "impact": "High"},
+        {"title": "Minor Speech", "country": "EUR", "date": "2026-12-20T14:00:00Z", "impact": "Low"},
+    ]
+    macro_events = parse_faireconomy_calendar(fe_payload)
+    assert len(macro_events) == 1
+    assert macro_events[0].title == "Core CPI m/m"
+    assert macro_events[0].currency == "USD"
+
+    # 2. Binance CMS notice (Delist)
+    binance_payload = {
+        "data": {
+            "articles": [
+                {
+                    "code": "abc123",
+                    "title": "Notice of Removal of Spot Trading Pairs - DOGE/BTC and SOL",
+                    "releaseDate": 1797700000000,
+                }
+            ]
+        }
+    }
+    bn_items = parse_binance_cms_notices(binance_payload, source_name="binance_cms_delist")
+    assert len(bn_items) == 1
+    assert bn_items[0].category == "DELIST"
+    assert bn_items[0].severity_score >= 8.0
+    assert "DOGE/USDT" in bn_items[0].symbols_mentioned
+    assert "SOL/USDT" in bn_items[0].symbols_mentioned
+
+    # 3. Upbit notice (Listing)
+    upbit_payload = {
+        "data": {
+            "list": [
+                {
+                    "id": 9912,
+                    "title": "Upbit adds KRW market support for SUI",
+                    "created_at": "2026-12-20T10:00:00+09:00",
+                }
+            ]
+        }
+    }
+    up_items = parse_upbit_notices(upbit_payload)
+    assert len(up_items) == 1
+    assert up_items[0].category == "LISTING"
+    assert "SUI/USDT" in up_items[0].symbols_mentioned
+
+    # 4. RSS XML parser (stdlib ElementTree)
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Major Solana DeFi protocol hacked for $25M exploit</title>
+        <link>https://example.com/sol-hack</link>
+        <pubDate>Sat, 19 Dec 2026 12:00:00 GMT</pubDate>
+      </item>
+    </channel></rss>"""
+    rss_items = parse_rss_xml(rss_xml, source_name="rss_coindesk")
+    assert len(rss_items) == 1
+    assert rss_items[0].category == "HACK_EXPLOIT"
+    assert rss_items[0].severity_score >= 8.5
+    assert "SOL/USDT" in rss_items[0].symbols_mentioned
+
+    # 5. Polymarket Gamma parser
+    pm_payload = [
+        {
+            "slug": "fed-decision-dec-2026",
+            "markets": [
+                {
+                    "question": "Will the Fed cut rates by 25 bps?",
+                    "outcomes": '["Yes", "No"]',
+                    "outcomePrices": '["0.78", "0.22"]',
+                }
+            ],
+        }
+    ]
+    pm_odds = parse_polymarket_events(pm_payload)
+    assert len(pm_odds) == 1
+    assert pm_odds[0].yes_probability_pct == 78.0
+
+    assert "BTC/USDT" in extract_mentioned_symbols("Bitcoin surges above 100k")
+    cat, sev, sent = classify_headline_deterministic("Exchange halted withdrawals amid insolvency")
+    assert cat == "HACK_EXPLOIT" and sev >= 8.5 and sent == "BEARISH"
+
+
+def test_news_macro_shield_blackout_hack_delist_listing_and_polymarket() -> None:
+    now = datetime(2026, 12, 20, 13, 15, tzinfo=timezone.utc)
+    shield = NewsMacroShield()
+
+    # 1. Macro Blackout (CPI in 15 minutes) blocks ALL trades
+    cpi = MacroEvent(
+        title="US CPI y/y",
+        currency="USD",
+        impact="High",
+        event_time_utc=now + timedelta(minutes=15),
+    )
+    shield.ingest_data(macro_events=[cpi], now=now)
+    dec_cpi = shield.evaluate_trade_safety("BTC/USDT", "LONG", now=now)
+    assert dec_cpi.allow_trade is False
+    assert dec_cpi.macro_blackout_active is True
+    assert dec_cpi.risk_level == "BLACKOUT"
+    assert dec_cpi.size_cap_multiplier == 0.0
+
+    # 2. Outside macro window -> coin-specific HACK blocks SOL LONG but leaves ETH LONG clear
+    shield2 = NewsMacroShield()
+    sol_hack = NewsItem(
+        item_id="hack_sol_1",
+        source="rss_coindesk",
+        title="Solana protocol exploited for $40M",
+        published_at=now - timedelta(minutes=20),
+        symbols_mentioned=["SOL/USDT"],
+        category="HACK_EXPLOIT",
+        severity_score=9.0,
+        sentiment="BEARISH",
+    )
+    sui_list = NewsItem(
+        item_id="list_sui_1",
+        source="upbit_notice",
+        title="Upbit adds KRW market support for SUI",
+        published_at=now - timedelta(minutes=10),
+        symbols_mentioned=["SUI/USDT"],
+        category="LISTING",
+        severity_score=7.5,
+        sentiment="BULLISH",
+    )
+    new_crit = shield2.ingest_data(news_items=[sol_hack, sui_list], now=now)
+    assert len(new_crit) == 1 and new_crit[0].item_id == "hack_sol_1"
+
+    alert_msg = format_critical_news_telegram_alert(sol_hack)
+    assert "HACK" in alert_msg and "SOL/USDT" in alert_msg
+
+    assert shield2.evaluate_trade_safety("SOL/USDT", "LONG", now=now).allow_trade is False
+    assert shield2.evaluate_trade_safety("ETH/USDT", "LONG", now=now).allow_trade is True
+    # Listing blocks counter-pump SHORT on SUI!
+    assert shield2.evaluate_trade_safety("SUI/USDT", "SHORT", now=now).allow_trade is False
+
+    # 3. Polymarket sudden >=10% probability jump -> CAUTION + reduced size cap
+    pm1 = PolymarketMacroOdds(
+        event_slug="fed-dec",
+        market_question="Fed 25bps cut?",
+        yes_probability_pct=50.0,
+    )
+    pm2 = PolymarketMacroOdds(
+        event_slug="fed-dec",
+        market_question="Fed 25bps cut?",
+        yes_probability_pct=65.0,
+    )
+    shield3 = NewsMacroShield()
+    shield3.ingest_data(polymarket_odds=[pm1], now=now - timedelta(minutes=15))
+    shield3.ingest_data(polymarket_odds=[pm2], now=now)
+    dec_pm = shield3.evaluate_trade_safety("BTC/USDT", "LONG", now=now)
+    assert dec_pm.allow_trade is True
+    assert dec_pm.risk_level == "CAUTION"
+    assert dec_pm.size_cap_multiplier < 1.0
+
+
+def test_sniper_v2_trend_day_guard_blocks_counter_trend_sfp() -> None:
+    """Build a relentless 6-bar M15 BEAR trend day ending in a tiny wick bounce -> LONG SFP blocked."""
+    start = datetime(2026, 3, 2, 10, 0, tzinfo=timezone.utc)
+    candles: List[Candle] = []
+    price = 110.0
+    for i in range(90):
+        ts = start + timedelta(minutes=i)
+        if i < 87:
+            o = price
+            c = price - 0.08
+            h = o + 0.015
+            l = c - 0.015
+            price = c
+            candles.append(Candle(timestamp=ts, open=o, high=h, low=l, close=c, volume=100.0))
+        elif i == 87:
+            # Sweep below local low inside final M3 bar
+            candles.append(Candle(timestamp=ts, open=price, high=price + 0.02, low=price - 0.30, close=price - 0.05, volume=240.0))
+        elif i == 88:
+            candles.append(Candle(timestamp=ts, open=price - 0.05, high=price + 0.15, low=price - 0.10, close=price + 0.10, volume=220.0))
+        else:
+            candles.append(Candle(timestamp=ts, open=price + 0.10, high=price + 0.25, low=price + 0.05, close=price + 0.20, volume=220.0))
+
+    sigs = detect_sniper_setups(
+        symbol="SOL/USDT",
+        candles_m1=candles,
+        btc_context=BTCMacroContext(shock_state="calm"),
+        obi=0.25,
+    )
+    assert not any(s.setup_name == "SFP_LIQUIDITY_SWEEP" and s.side == "LONG" for s in sigs)
+
+
+def test_sniper_v2_funding_countdown_rebound_setup4() -> None:
+    """Extreme positive funding at 08:03 UTC (T+3m post-settlement) depressed below VWAP -> LONG rebound."""
+    # 72 M1 bars -> 24 M3 bars ending at 08:03..08:05 UTC (timestamp of final M3 bar = 08:03 UTC)
+    start = datetime(2026, 3, 5, 6, 54, tzinfo=timezone.utc)
+    candles: List[Candle] = []
+    for i in range(66):
+        ts = start + timedelta(minutes=i)
+        candles.append(Candle(timestamp=ts, open=100.0, high=100.08, low=99.94, close=100.02, volume=150.0))
+    # Pre-settlement dump (bars 66..68 -> M3 bar at 08:00 UTC)
+    for i in range(66, 69):
+        ts = start + timedelta(minutes=i)
+        candles.append(Candle(timestamp=ts, open=100.0, high=100.02, low=99.62, close=99.65, volume=260.0))
+    # Post-settlement green rebound still below VWAP (~99.95) (bars 69..71 -> M3 bar at 08:03 UTC)
+    candles.append(Candle(timestamp=start + timedelta(minutes=69), open=99.65, high=99.72, low=99.60, close=99.70, volume=220.0))
+    candles.append(Candle(timestamp=start + timedelta(minutes=70), open=99.70, high=99.80, low=99.68, close=99.78, volume=200.0))
+    candles.append(Candle(timestamp=start + timedelta(minutes=71), open=99.78, high=99.86, low=99.75, close=99.84, volume=210.0))
+
+    sigs = detect_sniper_setups(
+        symbol="DOGE/USDT",
+        candles_m1=candles,
+        btc_context=BTCMacroContext(shock_state="calm", btc_1h_trend_bias="bullish"),
+        obi=0.22,
+        funding_rate_8h=0.0006,  # +0.06%/8h extreme positive funding
+    )
+    fund_sigs = [s for s in sigs if s.setup_name == "FUNDING_COUNTDOWN_REBOUND"]
+    assert len(fund_sigs) == 1
+    assert fund_sigs[0].side == "LONG"
+    assert (0.85 / fund_sigs[0].suggested_leverage) >= 5.0 * (fund_sigs[0].sl_distance_pct / 100.0)
+
+    # Same candle shape far from settlement (11:03 UTC) must NOT fire FUNDING_COUNTDOWN_REBOUND
+    shifted = [
+        Candle(
+            timestamp=c.timestamp + timedelta(hours=3),
+            open=c.open,
+            high=c.high,
+            low=c.low,
+            close=c.close,
+            volume=c.volume,
+        )
+        for c in candles
+    ]
+    sigs_off_window = detect_sniper_setups(
+        symbol="DOGE/USDT",
+        candles_m1=shifted,
+        btc_context=BTCMacroContext(shock_state="calm"),
+        obi=0.22,
+        funding_rate_8h=0.0006,
+    )
+    assert not any(s.setup_name == "FUNDING_COUNTDOWN_REBOUND" for s in sigs_off_window)
+
+
+def test_sniper_hit_rate_tracker_conservative_sl_before_tp_and_auto_suspension() -> None:
+    tracker = SniperHitRateTracker(min_samples_for_suspension=4, min_win_rate_pct=55.0, min_expectancy_r=0.05)
+    t0 = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
+
+    # Record 4 signals for MICRO_FLUSH_RECLAIM and resolve 3 as HIT_SL (including same-candle SL-before-TP!)
+    for idx in range(4):
+        sig_time = t0 + timedelta(minutes=idx * 20)
+        sig = SniperSignal(
+            signal_id=f"snp_test_{idx}",
+            symbol="SOL/USDT",
+            timeframe="1m",
+            setup_name="MICRO_FLUSH_RECLAIM",
+            side="LONG",
+            grade="A+",
+            confluence_score=85.0,
+            entry_low=99.95,
+            entry_high=100.05,
+            max_chase_price=100.10,
+            stop_loss=99.50,
+            tp1=100.60,
+            tp2=101.00,
+            time_exit_minutes=10,
+            created_at=sig_time,
+        )
+        tracker.record_signal(sig)
+        if idx < 3:
+            # Same-candle touches BOTH entry, SL (99.45), and TP2 (101.20) -> conservative SL-before-TP = HIT_SL!
+            bars = [
+                Candle(timestamp=sig_time + timedelta(minutes=1), open=100.0, high=101.20, low=99.45, close=100.80, volume=100.0)
+            ]
+        else:
+            # Clean winner: fills at minute 1, hits TP1 & TP2 cleanly at minute 2
+            bars = [
+                Candle(timestamp=sig_time + timedelta(minutes=1), open=100.0, high=100.30, low=99.95, close=100.25, volume=100.0),
+                Candle(timestamp=sig_time + timedelta(minutes=2), open=100.25, high=101.10, low=100.20, close=101.05, volume=100.0),
+            ]
+        resolved = tracker.evaluate_with_candles("SOL/USDT", bars)
+        assert len(resolved) == 1
+        assert resolved[0].status == ("HIT_SL" if idx < 3 else "HIT_TP2")
+
+    healthy, msg = tracker.is_setup_healthy("MICRO_FLUSH_RECLAIM")
+    assert healthy is False
+    assert "Tự khóa" in msg
+
+    card = tracker.get_scorecard()
+    assert card.evaluated_count == 4
+    assert card.overall_win_rate_pct == 25.0
+    assert "MICRO_FLUSH_RECLAIM" in card.suspended_setups
+
+    # Persistence round-trip check
+    restored = SniperHitRateTracker.from_dict(tracker.to_dict())
+    assert restored.is_setup_healthy("MICRO_FLUSH_RECLAIM")[0] is False
+
+
+def test_sniper_v2_strict_a_plus_only_and_ai_devils_advocate_veto() -> None:
+    now = datetime(2026, 3, 15, 14, 0, tzinfo=timezone.utc)
+    clean_shield = NewsMacroShield()
+    clean_shield.ingest_data(macro_events=[], news_items=[], now=now)
+
+    # 1. Weak B-grade signal (counter-OBI, marginal RR) must be rejected in A+ Only mode
+    weak_sig = SniperSignal(
+        signal_id="snp_weak",
+        symbol="ETH/USDT",
+        timeframe="3m",
+        setup_name="SFP_LIQUIDITY_SWEEP",
+        side="LONG",
+        entry_low=3000.0,
+        entry_high=3002.0,
+        max_chase_price=3005.0,
+        stop_loss=2985.0,
+        tp1=3016.0,
+        tp2=3025.0,
+        suggested_leverage=10.0,
+        sl_distance_pct=0.50,
+        rr_tp1=1.0,
+        rr_tp2=1.6,
+        confidence_score=0.66,
+        obi=-0.18,
+    )
+    res_weak = select_a_plus_sniper_wave(
+        [weak_sig],
+        max_signals=2,
+        min_confluence_score=80.0,
+        news_shield=clean_shield,
+        now=now,
+    )
+    assert res_weak.approved_signals == []
+    assert len(res_weak.rejected_signals) == 1
+    assert "KHÔNG ĐỦ CHẮC" in res_weak.abstention_summary_vi
+    digest = format_sniper_abstention_digest(res_weak)
+    assert "BÁO CÁO KỶ LUẬT SNIPER A+ ONLY" in digest
+
+    # 2. High-confluence A+ signal passes without AI veto, and gets VETOED when AI says REJECT
+    strong_sig = SniperSignal(
+        signal_id="snp_aplus",
+        symbol="SOL/USDT",
+        timeframe="3m",
+        setup_name="SFP_LIQUIDITY_SWEEP",
+        side="LONG",
+        entry_low=100.0,
+        entry_high=100.05,
+        max_chase_price=100.15,
+        stop_loss=99.60,
+        tp1=100.60,
+        tp2=101.00,
+        suggested_leverage=10.0,
+        sl_distance_pct=0.40,
+        rr_tp1=1.4,
+        rr_tp2=2.4,
+        confidence_score=0.84,
+        obi=0.28,
+        spot_perp_basis_bps=-10.0,
+        liquidation_burst_usd=2_500_000.0,
+    )
+    btc_bull = BTCMacroContext(btc_price=95000.0, btc_15m_zscore=0.5, btc_1h_trend_bias="bullish", shock_state="calm")
+
+    async def _ai_approve(prompt: str) -> Optional[str]:
+        return '{"verdict": "APPROVE", "fatal_flaw_vi": "Hội tụ sạch, hỗ trợ cứng rõ ràng"}'
+
+    async def _ai_reject(prompt: str) -> Optional[str]:
+        return '{"verdict": "REJECT", "fatal_flaw_vi": "Đụng kháng cự mạnh khung H4 ngay trên đầu"}'
+
+    res_pass = asyncio.run(
+        evaluate_a_plus_sniper_wave(
+            [strong_sig],
+            max_signals=2,
+            min_confluence_score=80.0,
+            btc_context=btc_bull,
+            news_shield=clean_shield,
+            ai_caller=_ai_approve,
+            now=now,
+        )
+    )
+    assert len(res_pass.approved_signals) == 1
+    aplus = res_pass.approved_signals[0]
+    assert aplus.grade == "A+"
+    assert aplus.confluence_score >= 85.0
+    assert aplus.ai_verdict == "APPROVE"
+    msg = format_sniper_telegram_message(aplus)
+    assert "HẠNG A+" in msg and "AI Phản biện: APPROVE" in msg
+
+    res_veto = asyncio.run(
+        evaluate_a_plus_sniper_wave(
+            [strong_sig],
+            max_signals=2,
+            min_confluence_score=80.0,
+            btc_context=btc_bull,
+            news_shield=clean_shield,
+            ai_caller=_ai_reject,
+            now=now,
+        )
+    )
+    assert res_veto.approved_signals == []
+    assert len(res_veto.rejected_signals) == 1
+    assert res_veto.rejected_signals[0].grade == "REJECTED"
+    assert res_veto.rejected_signals[0].ai_verdict == "REJECT"
+
+
+def test_realtime_liquidation_parsers_binance_and_bybit() -> None:
+    bn_long_liq = {
+        "e": "forceOrder",
+        "E": 1797700000000,
+        "o": {
+            "s": "SOLUSDT",
+            "S": "SELL",  # forced sell = LONG position liquidated
+            "p": "150.0",
+            "ap": "149.5",
+            "q": "1000.0",
+            "z": "1000.0",
+            "T": 1797700000100,
+        },
+    }
+    ev = parse_binance_force_order(bn_long_liq)
+    assert ev is not None
+    assert ev.symbol == "SOL/USDT"
+    assert ev.liquidated_side == "LONG"
+    assert ev.notional_usd == 149500.0
+
+    bn_short_liq = {
+        "e": "forceOrder",
+        "o": {"s": "BTCUSDT", "S": "BUY", "ap": "95000.0", "z": "2.0", "T": 1797700000200},
+    }
+    ev_s = parse_binance_force_order(bn_short_liq)
+    assert ev_s is not None
+    assert ev_s.symbol == "BTC/USDT"
+    assert ev_s.liquidated_side == "SHORT"
+    assert ev_s.notional_usd == 190000.0
+
+    bybit_msg = {
+        "topic": "allLiquidation.ETHUSDT",
+        "ts": 1797700000300,
+        "data": [{"s": "ETHUSDT", "S": "Sell", "v": "50.0", "p": "3000.0", "T": 1797700000300}],
+    }
+    bb_events = parse_bybit_liquidation(bybit_msg)
+    assert len(bb_events) == 1
+    assert bb_events[0].symbol == "ETH/USDT"
+    assert bb_events[0].liquidated_side == "LONG"
+    assert bb_events[0].notional_usd == 150000.0
+
+
+def test_realtime_ticker_parsers_and_merge_freshness() -> None:
+    now = datetime(2026, 12, 20, 15, 0, tzinfo=timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+
+    mini_msg = {
+        "stream": "!miniTicker@arr",
+        "data": [
+            {"s": "SOLUSDT", "c": "182.45", "q": "450000000.0", "E": now_ms},
+            {"s": "IGNOREDUSDT", "c": "1.23", "q": "1000.0", "E": now_ms},
+        ],
+    }
+    mark_msg = {
+        "stream": "!markPrice@arr@1s",
+        "data": [
+            {"s": "SOLUSDT", "p": "182.50", "r": "0.00045", "E": now_ms + 500},
+        ],
+    }
+
+    stream = RealtimeMarketStream(tracked_symbols=["SOL/USDT", "BTC/USDT"])
+    for u in parse_binance_ticker_stream_message(mini_msg, tracked_symbols={"SOL/USDT", "BTC/USDT"}):
+        stream.ingest_ticker(u)
+    for u in parse_binance_ticker_stream_message(mark_msg, tracked_symbols={"SOL/USDT", "BTC/USDT"}):
+        stream.ingest_ticker(u)
+
+    live = stream.get_live_ticker("SOL/USDT", max_age_seconds=15.0, now=now + timedelta(seconds=2))
+    assert live is not None
+    assert live.last_price == 182.45
+    assert live.mark_price == 182.50
+    assert live.funding_rate_8h == 0.00045
+    assert stream.get_live_price("SOL/USDT", max_age_seconds=15.0, now=now + timedelta(seconds=2)) == 182.45
+    # Stale after > 15s
+    assert stream.get_live_price("SOL/USDT", max_age_seconds=15.0, now=now + timedelta(seconds=30)) is None
+
+    # Bybit fallback parser
+    bybit_tick = parse_bybit_ticker_message(
+        {
+            "topic": "tickers.BTCUSDT",
+            "ts": now_ms,
+            "data": {
+                "symbol": "BTCUSDT",
+                "lastPrice": "96500.5",
+                "markPrice": "96502.0",
+                "fundingRate": "0.0001",
+                "turnover24h": "9200000000",
+            },
+        }
+    )
+    assert bybit_tick is not None
+    assert bybit_tick.symbol == "BTC/USDT"
+    assert bybit_tick.last_price == 96500.5
+    assert bybit_tick.funding_rate_8h == 0.0001
+
+
+def test_realtime_liquidation_window_pruning_and_sniper_a_plus_boost() -> None:
+    now = datetime(2026, 12, 20, 15, 5, tzinfo=timezone.utc)
+    stream = RealtimeMarketStream(tracked_symbols=["SOL/USDT"])
+
+    # Old expired liquidation (> 60s ago)
+    stream.ingest_liquidation_event(
+        LiquidationEvent(
+            exchange="binance",
+            symbol="SOL/USDT",
+            liquidated_side="LONG",
+            price=180.0,
+            qty=10000.0,
+            notional_usd=1_800_000.0,
+            timestamp=now - timedelta(seconds=120),
+        )
+    )
+    # Fresh LONG liquidation burst ($2.4M) + fresh SHORT liquidation ($300k)
+    stream.ingest_liquidation_event(
+        LiquidationEvent(
+            exchange="binance",
+            symbol="SOL/USDT",
+            liquidated_side="LONG",
+            price=178.0,
+            qty=13483.15,
+            notional_usd=2_400_000.0,
+            timestamp=now - timedelta(seconds=15),
+        )
+    )
+    stream.ingest_liquidation_event(
+        LiquidationEvent(
+            exchange="binance",
+            symbol="SOL/USDT",
+            liquidated_side="SHORT",
+            price=179.0,
+            qty=1675.98,
+            notional_usd=300_000.0,
+            timestamp=now - timedelta(seconds=10),
+        )
+    )
+
+    burst_long = stream.get_aligned_liquidation_burst_for_sniper("SOL/USDT", "LONG", window_seconds=60, now=now)
+    assert burst_long == 2_400_000.0
+    st = stream.status(now=now)
+    assert st.global_60s_liq_usd == 2_700_000.0
+    assert st.top_60s_liq_by_symbol["SOL/USDT"] == 2_700_000.0
+
+    # Feed real-time burst into Sniper V2 A+ grader
+    cand = SniperSignal(
+        signal_id="snp_rt_liq",
+        symbol="SOL/USDT",
+        timeframe="3m",
+        setup_name="SFP_LIQUIDITY_SWEEP",
+        side="LONG",
+        entry_low=178.5,
+        entry_high=178.6,
+        max_chase_price=178.8,
+        stop_loss=177.8,
+        tp1=179.5,
+        tp2=180.3,
+        suggested_leverage=10.0,
+        sl_distance_pct=0.42,
+        rr_tp1=1.3,
+        rr_tp2=2.3,
+        confidence_score=0.78,
+        obi=0.22,
+    )
+    graded = grade_sniper_signal(
+        cand,
+        btc_context=BTCMacroContext(btc_1h_trend_bias="bullish", shock_state="calm"),
+        liquidation_burst_usd=burst_long,
+    )
+    assert graded.grade == "A+"
+    assert any("Cụm thanh lý thật" in g for g in graded.passed_gates)
+
+
+def test_headline_classifier_avoids_substring_false_positives() -> None:
+    # 'hackathon' must NOT trigger hack; 'banking'/'sector'/'second' must NOT trigger ban/SEC!
+    cat1, sev1, sent1 = classify_headline_deterministic(
+        "Solana hackathon launches new banking sector second-layer Band Protocol tool"
+    )
+    assert cat1 == "GENERAL"
+    assert sev1 <= 3.0
+    assert sent1 == "NEUTRAL"
+
+    # Genuine hack & SEC ban must still trigger cleanly
+    cat2, sev2, _ = classify_headline_deterministic("Major DeFi bridge hacked for $15M")
+    assert cat2 == "HACK_EXPLOIT" and sev2 >= 8.5
+
+    cat3, sev3, _ = classify_headline_deterministic("SEC announces crackdown and ban on unregistered staking")
+    assert cat3 == "REGULATORY" and sev3 >= 6.5
+
+
+def test_sniper_v2_no_repaint_incomplete_m3_and_small_account_sizing() -> None:
+    start = datetime(2026, 3, 1, 8, 0, tzinfo=timezone.utc)
+    candles: List[Candle] = []
+    for i in range(87):
+        ts = start + timedelta(minutes=i)
+        offset = 0.35 if (i % 6) >= 3 else 0.05
+        o = 100.10 + offset
+        c = 100.18 + offset
+        candles.append(Candle(timestamp=ts, open=o, high=max(o, c) + 0.12, low=max(100.0, min(o, c) - 0.10), close=c, volume=100.0))
+    # Complete M3 SFP bar at minutes 87..89
+    candles.append(Candle(timestamp=start + timedelta(minutes=87), open=100.15, high=100.20, low=99.75, close=100.05, volume=220.0))
+    candles.append(Candle(timestamp=start + timedelta(minutes=88), open=100.05, high=100.30, low=99.95, close=100.25, volume=180.0))
+    candles.append(Candle(timestamp=start + timedelta(minutes=89), open=100.25, high=100.40, low=100.10, close=100.35, volume=180.0))
+
+    # On exact M3 close (90 bars) with small $20 equity -> detects SFP and respects proportional risk sizing
+    sigs_closed = detect_sniper_setups(
+        symbol="SOL/USDT",
+        candles_m1=candles,
+        btc_context=BTCMacroContext(shock_state="calm", btc_1h_trend_bias="bullish"),
+        obi=0.22,
+        account_equity_usd=20.0,
+    )
+    sfp = [s for s in sigs_closed if s.setup_name == "SFP_LIQUIDITY_SWEEP"]
+    assert len(sfp) >= 1
+    # Proportional 0.35% of $20 = $0.07 risk -> notional stays tiny (~$10-$20), NOT blown up to $100!
+    assert sfp[0].suggested_notional_usd <= 35.0
+
+    # Append 1 minute of a NEW incomplete M3 bar (91 bars total) -> must NOT re-emit stale/partial M3 SFP!
+    candles_partial = list(candles) + [
+        Candle(timestamp=start + timedelta(minutes=90), open=100.35, high=100.38, low=100.32, close=100.36, volume=90.0)
+    ]
+    sigs_partial = detect_sniper_setups(
+        symbol="SOL/USDT",
+        candles_m1=candles_partial,
+        btc_context=BTCMacroContext(shock_state="calm", btc_1h_trend_bias="bullish"),
+        obi=0.22,
+        account_equity_usd=20.0,
+    )
+    assert not any(s.setup_name == "SFP_LIQUIDITY_SWEEP" for s in sigs_partial)
+
+
+def test_learning_gate_persists_adwin_states() -> None:
+    from binhphap.core.enums import MarketRegime, StrategyKind
+    from binhphap.learning import LearningGate, TradeTelemetryRecord
+
+    saved_keys: List[str] = []
+
+    def _capture(key: str, payload: str, updated_at: str) -> None:
+        saved_keys.append(key)
+
+    gate = LearningGate(persist_callback=_capture)
+    rec = TradeTelemetryRecord(
+        position_id="pos_adwin_persist",
+        source="paper",
+        strategy_kind=StrategyKind.DIRECTIONAL_TREND,
+        symbol="SOL/USDT",
+        exchange="bybit",
+        regime=MarketRegime.TRENDING,
+        status="closed",
+        notional_usd=500.0,
+        entry_price=100.0,
+        net_pnl_usd=15.0,
+        risk_budget_usd=10.0,
+    )
+    gate.on_trade_closed(rec)
+    assert "bandit_v1" in saved_keys
+    assert "council_calibration_v1" in saved_keys
+    assert "adwin_arb_v1" in saved_keys
+    assert "adwin_dir_v1" in saved_keys
+
+
+def test_sniper_v2_volatility_squeeze_breakout_setup5() -> None:
+    """25 M5 bars (125 M1 bars): 24 sideways coiled bars (BB inside KC) + strong breakout bar #25."""
+    start = datetime(2026, 3, 6, 10, 0, tzinfo=timezone.utc)
+    candles: List[Candle] = []
+
+    for m5_idx in range(24):
+        close_target = 100.04 if (m5_idx % 2 == 0) else 99.96
+        for sub in range(5):
+            ts = start + timedelta(minutes=m5_idx * 5 + sub)
+            o = 100.00 if sub == 0 else close_target
+            h = 100.22 if sub == 1 else max(o, close_target) + 0.04
+            l = 99.78 if sub == 2 else min(o, close_target) - 0.04
+            c = close_target
+            candles.append(Candle(timestamp=ts, open=o, high=h, low=l, close=c, volume=100.0))
+
+    # Final closed M5 breakout bar (minutes 120..124): strong green surge above BB upper & prior 5-bar high
+    for sub in range(5):
+        ts = start + timedelta(minutes=120 + sub)
+        o = 100.04 + sub * 0.14
+        c = 100.18 + sub * 0.15 if sub < 4 else 100.78
+        h = max(o, c) + (0.04 if sub == 4 else 0.02)
+        l = 100.00 if sub == 0 else min(o, c) - 0.02
+        candles.append(Candle(timestamp=ts, open=o, high=h, low=l, close=c, volume=240.0))
+
+    sigs = detect_sniper_setups(
+        symbol="SOL/USDT",
+        candles_m1=candles,
+        btc_context=BTCMacroContext(shock_state="calm", btc_1h_trend_bias="bullish"),
+        obi=0.22,
+        account_equity_usd=1000.0,
+    )
+    sq = [s for s in sigs if s.setup_name == "VOLATILITY_SQUEEZE_BREAKOUT"]
+    assert len(sq) == 1
+    assert sq[0].side == "LONG"
+    assert sq[0].timeframe == "5m"
+    assert (0.85 / sq[0].suggested_leverage) >= 5.0 * (sq[0].sl_distance_pct / 100.0)
+    msg = format_sniper_telegram_message(sq[0])
+    assert "Nén Lò Xo Bung Sóng (Squeeze M5)" in msg
+
+
+def test_sniper_v2_session_orb_breakout_setup6() -> None:
+    """24 M5 bars (120 M1 bars) ending 13:55..13:59 UTC (NY ORB window) breaking above 13:30-13:45 range."""
+    start = datetime(2026, 3, 6, 12, 0, tzinfo=timezone.utc)
+    candles: List[Candle] = []
+
+    for m5_idx in range(24):
+        for sub in range(5):
+            ts = start + timedelta(minutes=m5_idx * 5 + sub)
+            if m5_idx < 18:
+                # 12:00..13:29 pre-NY quiet range
+                o, h, l, c, vol = 100.00, 100.16, 99.84, 100.02, 100.0
+            elif m5_idx in (18, 19, 20):
+                # 13:30..13:44 NY 15-min Opening Range [99.80, 100.40]
+                o = 100.05
+                h = 100.40 if sub == 1 else 100.20
+                l = 99.80 if sub == 2 else 99.95
+                c = 100.10
+                vol = 110.0
+            elif m5_idx in (21, 22):
+                # 13:45..13:54 consolidation inside ORB (prev_close = 100.30 <= 100.40)
+                o, h, l, c, vol = 100.15, 100.35, 99.98, 100.30, 105.0
+            else:
+                # 13:55..13:59 fresh NY ORB breakout above 100.40
+                o = 100.30 + sub * 0.10
+                c = 100.42 + sub * 0.10 if sub < 4 else 100.82
+                h = max(o, c) + (0.06 if sub == 4 else 0.02)
+                l = 100.28 if sub == 0 else min(o, c) - 0.02
+                vol = 230.0
+            candles.append(Candle(timestamp=ts, open=o, high=h, low=l, close=c, volume=vol))
+
+    sigs = detect_sniper_setups(
+        symbol="ETH/USDT",
+        candles_m1=candles,
+        btc_context=BTCMacroContext(shock_state="calm", btc_1h_trend_bias="bullish"),
+        obi=0.20,
+        account_equity_usd=1000.0,
+    )
+    orb = [s for s in sigs if s.setup_name == "SESSION_ORB_BREAKOUT"]
+    assert len(orb) == 1
+    assert orb[0].side == "LONG"
+    assert orb[0].timeframe == "5m"
+    assert any("NY_ORB" in r for r in orb[0].reasons)
+    assert (0.85 / orb[0].suggested_leverage) >= 5.0 * (orb[0].sl_distance_pct / 100.0)
+
+    # Shifted +4 hours (17:55 UTC, outside London & NY ORB windows) -> must NOT fire ORB
+    shifted = [
+        Candle(
+            timestamp=c.timestamp + timedelta(hours=4),
+            open=c.open,
+            high=c.high,
+            low=c.low,
+            close=c.close,
+            volume=c.volume,
+        )
+        for c in candles
+    ]
+    sigs_off = detect_sniper_setups(
+        symbol="ETH/USDT",
+        candles_m1=shifted,
+        btc_context=BTCMacroContext(shock_state="calm", btc_1h_trend_bias="bullish"),
+        obi=0.20,
+    )
+    assert not any(s.setup_name == "SESSION_ORB_BREAKOUT" for s in sigs_off)
+
+
+def test_ai_bull_vs_bear_debate_structured_verdict() -> None:
+    from binhphap.intel import run_ai_devils_advocate
+
+    async def _debate_caller(prompt: str) -> Optional[str]:
+        assert "Bull vs Bear" in prompt
+        return (
+            '{"verdict": "CAUTION", '
+            '"bull_case_vi": "Bung nen lo xo kem Volume 2.4x manh", '
+            '"bear_case_vi": "Sat khang cu khung H1 de bi chot loi som", '
+            '"fatal_flaw_vi": "Nen giam nua size do sat khang cu H1"}'
+        )
+
+    res = asyncio.run(
+        run_ai_devils_advocate(
+            symbol="SOL/USDT",
+            side="LONG",
+            setup_name="VOLATILITY_SQUEEZE_BREAKOUT",
+            timeframe="5m",
+            confluence_score=86.0,
+            sl_distance_pct=0.65,
+            rr_tp2=2.4,
+            btc_zscore=0.4,
+            obi=0.22,
+            news_summary_vi="Tin sạch",
+            reasons=["Squeeze breakout"],
+            ai_caller=_debate_caller,
+        )
+    )
+    assert res.used_ai is True
+    assert res.verdict == "CAUTION"
+    assert res.confidence_adjustment == -6.0
+    assert "Bung nen" in res.bull_case_vi
+    assert "khang cu" in res.bear_case_vi
+
+
+def test_groq_and_hybrid_auto_pool_rotation() -> None:
+    from binhphap.ai.advisor import AIAdvisor
+    from binhphap.config.settings import EnvSettings
+
+    env = EnvSettings(
+        AI_ENABLED=True,
+        AI_PROVIDER="auto",
+        AI_MODEL="gemini-2.5-flash",
+        AI_API_KEY="",
+        AI_API_KEYS="gsk_GroqKeyOne1111,AIzaGeminiKeyTwo2222",
+    )
+    advisor = AIAdvisor(env)
+    pool = advisor.get_key_pool_status()
+    assert len(pool) == 2
+    assert pool[0]["provider"] == "groq"
+    assert pool[1]["provider"] == "gemini"
+
+    calls: List[str] = []
+
+    class _MockResp:
+        def __init__(self, status_code: int, body: dict, text: str = "") -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = text
+            self.headers = {}
+
+        def json(self) -> dict:
+            return self._body
+
+    class _HybridClient:
+        async def post(self, url: str, headers: dict = None, json: dict = None) -> _MockResp:
+            hdrs = headers or {}
+            payload = json or {}
+            calls.append(url)
+            if "api.groq.com" in url:
+                # Verify Groq auto-selected llama model instead of passing gemini-2.5-flash
+                assert str(payload.get("model", "")).startswith("llama")
+                assert hdrs.get("Authorization") == "Bearer gsk_GroqKeyOne1111"
+                return _MockResp(429, {}, "rate_limit_exceeded")
+            assert "generativelanguage.googleapis.com" in url
+            assert hdrs.get("x-goog-api-key") == "AIzaGeminiKeyTwo2222"
+            return _MockResp(200, {"candidates": [{"content": {"parts": [{"text": "OK_HYBRID"}]}}]})
+
+    reply = asyncio.run(advisor._call_auto_pool_with_rotation(_HybridClient(), "Reply OK"))  # type: ignore[arg-type]
+    assert reply == "OK_HYBRID"
+    assert len(calls) >= 2
+    assert any("api.groq.com" in u for u in calls)
+    assert any("generativelanguage.googleapis.com" in u for u in calls)
+    after = advisor.get_key_pool_status()
+    assert after[0]["status"] == "COOLDOWN"
+    assert after[1]["status"] == "ACTIVE"
+
+
+def test_smart_db_curation_keeps_gold_lessons_and_prunes_bloat(tmp_path) -> None:
+    from binhphap.core.enums import MarketRegime, StrategyKind
+    from binhphap.learning.models import TradeTelemetryRecord
+    from binhphap.storage.sqlite_repo import SQLiteRepository
+
+    repo = SQLiteRepository(tmp_path / "curate_test.db")
+    repo.initialize()
+    now = datetime.now(timezone.utc)
+    old_45d = now - timedelta(days=45)
+    old_10d = now - timedelta(days=10)
+    recent_1d = now - timedelta(days=1)
+
+    # Seed telemetry: 1 old LIVE (MUST keep), 1 old huge win + 1 old huge loss (MUST keep as high-impact lessons),
+    # 60 old mediocre paper noise rows ($0.10, MUST prune), 10 old backtest rows (MUST prune), 5 recent rows (MUST keep)
+    repo.save_telemetry(
+        TradeTelemetryRecord(
+            telemetry_id="tel_live_old",
+            source="live",
+            strategy_kind=StrategyKind.DIRECTIONAL_TREND,
+            symbol="SOL/USDT",
+            regime=MarketRegime.TRENDING,
+            status="closed",
+            opened_at=old_45d,
+            closed_at=old_45d,
+            net_pnl_usd=1.2,
+            label_win=1,
+        )
+    )
+    repo.save_telemetry(
+        TradeTelemetryRecord(
+            telemetry_id="tel_big_win",
+            source="paper",
+            strategy_kind=StrategyKind.DIRECTIONAL_TREND,
+            symbol="BTC/USDT",
+            regime=MarketRegime.TRENDING,
+            status="closed",
+            opened_at=old_45d,
+            closed_at=old_45d,
+            net_pnl_usd=950.0,
+            label_win=1,
+        )
+    )
+    repo.save_telemetry(
+        TradeTelemetryRecord(
+            telemetry_id="tel_big_loss",
+            source="paper",
+            strategy_kind=StrategyKind.MEAN_REVERSION,
+            symbol="ETH/USDT",
+            regime=MarketRegime.RANGING,
+            status="closed",
+            opened_at=old_45d,
+            closed_at=old_45d,
+            net_pnl_usd=-820.0,
+            label_win=0,
+        )
+    )
+    for i in range(60):
+        repo.save_telemetry(
+            TradeTelemetryRecord(
+                telemetry_id=f"tel_noise_{i}",
+                source="paper",
+                strategy_kind=StrategyKind.MAKER_SCALP,
+                symbol="DOGE/USDT",
+                regime=MarketRegime.RANGING,
+                status="closed",
+                opened_at=old_45d - timedelta(minutes=i),
+                closed_at=old_45d - timedelta(minutes=i),
+                net_pnl_usd=0.10,
+                label_win=1,
+            )
+        )
+    for i in range(10):
+        repo.save_telemetry(
+            TradeTelemetryRecord(
+                telemetry_id=f"tel_bt_old_{i}",
+                source="backtest",
+                strategy_kind=StrategyKind.DIRECTIONAL_TREND,
+                symbol="SOL/USDT",
+                regime=MarketRegime.TRENDING,
+                status="closed",
+                opened_at=old_10d,
+                closed_at=old_10d,
+                net_pnl_usd=5.0,
+                label_win=1,
+            )
+        )
+    for i in range(5):
+        repo.save_telemetry(
+            TradeTelemetryRecord(
+                telemetry_id=f"tel_recent_{i}",
+                source="paper",
+                strategy_kind=StrategyKind.DIRECTIONAL_TREND,
+                symbol="SUI/USDT",
+                regime=MarketRegime.TRENDING,
+                status="closed",
+                opened_at=recent_1d,
+                closed_at=recent_1d,
+                net_pnl_usd=12.0,
+                label_win=1,
+            )
+        )
+
+    rep = repo.curate_and_prune_database(
+        backtest_retention_days=7,
+        paper_retention_days=30,
+        keep_recent_telemetry=10,
+        keep_high_impact_lessons=10,
+        run_vacuum=True,
+    )
+    assert rep["deleted_by_table"]["telemetry_old_backtest"] == 10
+    assert rep["deleted_by_table"]["telemetry_low_signal"] >= 50
+
+    remaining_ids = {r.telemetry_id for r in repo.list_telemetry(limit=500)}
+    # Gold lessons MUST survive!
+    assert "tel_live_old" in remaining_ids
+    assert "tel_big_win" in remaining_ids
+    assert "tel_big_loss" in remaining_ids
+    assert "tel_recent_0" in remaining_ids
+    assert "tel_bt_old_0" not in remaining_ids
+    repo.close()
+
+
+def test_telegram_slash_commands_menu_and_allowlist(tmp_path) -> None:
+    """Verify full 14-command `/` menu registration, allowlist enforcement, arg parsing, and fail-safe errors."""
+    from binhphap.api.server import TradingPlatform
+    from binhphap.config.settings import AppConfig, EnvSettings
+
+    env = EnvSettings(
+        APP_ENV="dev",
+        EXECUTION_MODE="signal",
+        DATABASE_PATH=str(tmp_path / "tg_cmds.db"),
+        DASHBOARD_API_TOKEN="secret-test-token-for-tg",
+        ALLOW_SYNTHETIC_FALLBACK=False,
+        LIVE_TRADING_ENABLED=False,
+        TELEGRAM_ENABLED=False,
+        TELEGRAM_ALLOWED_USER_IDS="123456789",
+        AI_ENABLED=False,
+    )
+    cfg = AppConfig.load(env=env)
+    platform = TradingPlatform(cfg, enable_background_tasks=False)
+    try:
+        # 1. Native `/` popup menu has all 14 essential production commands (clean, no leading '/')
+        menu_cmds = [item["command"] for item in platform.telegram._menu_commands]
+        for expected in (
+            "scan",
+            "pulse",
+            "watch",
+            "why",
+            "news",
+            "score",
+            "sniper",
+            "status",
+            "top",
+            "pnl",
+            "cleandb",
+            "pause",
+            "resume",
+            "closeall",
+        ):
+            assert expected in menu_cmds
+        assert all(not c.startswith("/") for c in menu_cmds)
+
+        # 2. Strict allowlist blocks unauthorized Telegram users
+        blocked = asyncio.run(platform.telegram.handle_incoming_command(999999, "/status"))
+        assert blocked is None
+
+        # 3. Pre-populate scan log (0 network calls) and verify /start, /watch, /why SOL, /why@bot, /score, /cleandb
+        platform.recent_sniper_scan_log = [
+            {
+                "symbol": "SOL/USDT",
+                "price": 182.5,
+                "obi": 0.28,
+                "liq_60s_usd": 120000.0,
+                "tf_bias": {"15m": "UP", "5m": "UP", "3m": "UP", "1m": "FLAT"},
+                "decision_action": "QUAN SÁT",
+                "best_score": 68.0,
+                "news_summary_vi": "Tin sạch",
+                "why_reasons": ["Sóng M15/M5 đồng thuận tăng", "OBI dương +0.28"],
+                "missing_reasons": ["Chưa đủ 80đ chuẩn A+ (mới đạt 68đ)"],
+                "short_reason_vi": "Đạt 68/80đ — chờ đóng nến xác nhận",
+            }
+        ]
+
+        start_reply = asyncio.run(platform.telegram.handle_incoming_command(123456789, "/start"))
+        assert start_reply is not None and "/scan" in start_reply and "/pulse" in start_reply
+
+        why_reply = asyncio.run(platform.telegram.handle_incoming_command(123456789, "/why@MyTradeBot SOL"))
+        assert why_reply is not None and "SOL/USDT" in why_reply and "68/80đ" in why_reply
+
+        watch_reply = asyncio.run(platform.telegram.handle_incoming_command(123456789, "/watch"))
+        assert watch_reply is not None and "SOL/USDT" in watch_reply
+
+        score_reply = asyncio.run(platform.telegram.handle_incoming_command(123456789, "/score"))
+        assert score_reply is not None and "SCORECARD" in score_reply
+
+        clean_reply = asyncio.run(platform.telegram.handle_incoming_command(123456789, "/cleandb"))
+        assert clean_reply is not None and "DỌN RÁC DATABASE" in clean_reply
+
+        unknown_reply = asyncio.run(platform.telegram.handle_incoming_command(123456789, "/khongtontai"))
+        assert unknown_reply is not None and "/scan" in unknown_reply
+
+        # 4. Callback error is caught cleanly and returns warning instead of silent crash
+        async def _boom() -> str:
+            raise RuntimeError("simulated timeout")
+
+        platform.telegram.register_command("boom", _boom)
+        err_reply = asyncio.run(platform.telegram.handle_incoming_command(123456789, "/boom"))
+        assert err_reply is not None and "⚠️" in err_reply and "simulated timeout" in err_reply
+    finally:
+        platform.repo.close()
+
+
+def test_persistent_sniper_signals_70_plus_journal_survives_restart_and_curation(tmp_path) -> None:
+    """Verify >=70pt signals persist in SQLite across restart & DB curation, with 5m dedup & <70pt ignored."""
+    from binhphap.storage.sqlite_repo import SQLiteRepository
+
+    db_path = tmp_path / "sniper_journal.db"
+    repo = SQLiteRepository(db_path)
+    repo.initialize()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # 1. Score < 70 MUST be ignored (no low-grade noise in permanent journal)
+    repo.save_sniper_signal(
+        {
+            "signal_id": "snp_low_62",
+            "symbol": "DOGE/USDT",
+            "setup_name": "SFP_LIQUIDITY_SWEEP",
+            "side": "LONG",
+            "timeframe": "3m",
+            "confluence_score": 62.0,
+            "grade": "B",
+            "entry_low": 0.14,
+            "entry_high": 0.141,
+            "stop_loss": 0.138,
+            "tp1": 0.144,
+            "tp2": 0.147,
+            "created_at": now_iso,
+        }
+    )
+
+    # 2. Score 74 (strong >=70pt) + Score 86 (A+) MUST persist; same (sym, setup, side) within 5m upgrades cleanly
+    repo.save_sniper_signal(
+        {
+            "signal_id": "snp_74_sol",
+            "symbol": "SOL/USDT",
+            "setup_name": "CVD_ABSORPTION_REVERSAL",
+            "side": "LONG",
+            "timeframe": "3m",
+            "confluence_score": 74.0,
+            "grade": "A",
+            "entry_low": 180.0,
+            "entry_high": 180.4,
+            "stop_loss": 179.2,
+            "tp1": 181.2,
+            "tp2": 182.0,
+            "created_at": now_iso,
+        }
+    )
+    repo.save_sniper_signal(
+        {
+            "signal_id": "snp_76_sol_dup",
+            "symbol": "SOL/USDT",
+            "setup_name": "CVD_ABSORPTION_REVERSAL",
+            "side": "LONG",
+            "timeframe": "3m",
+            "confluence_score": 76.5,
+            "grade": "A",
+            "entry_low": 180.0,
+            "entry_high": 180.4,
+            "stop_loss": 179.2,
+            "tp1": 181.2,
+            "tp2": 182.0,
+            "created_at": now_iso,
+        }
+    )
+    repo.save_sniper_signal(
+        {
+            "signal_id": "snp_86_btc",
+            "symbol": "BTC/USDT",
+            "setup_name": "SFP_LIQUIDITY_SWEEP",
+            "side": "SHORT",
+            "timeframe": "5m",
+            "confluence_score": 86.0,
+            "grade": "A+",
+            "is_a_plus": True,
+            "entry_low": 96200.0,
+            "entry_high": 96300.0,
+            "stop_loss": 96600.0,
+            "tp1": 95800.0,
+            "tp2": 95450.0,
+            "created_at": now_iso,
+        }
+    )
+
+    # 3. Survives smart DB curation AND full close/reopen (server restart)
+    repo.curate_and_prune_database(run_vacuum=False)
+    repo.close()
+
+    reopened = SQLiteRepository(db_path)
+    reopened.initialize()
+    try:
+        rows = reopened.list_sniper_signals(min_score=70.0, limit=50)
+        assert len(rows) == 2
+        by_sym = {r["symbol"]: r for r in rows}
+        assert "DOGE/USDT" not in by_sym
+        assert by_sym["SOL/USDT"]["signal_id"] == "snp_74_sol"
+        assert by_sym["SOL/USDT"]["confluence_score"] == 76.5
+        assert by_sym["BTC/USDT"]["confluence_score"] == 86.0
+        assert by_sym["BTC/USDT"]["is_a_plus"] is True
+    finally:
+        reopened.close()
+
+    # 4. Tracker outcome getter works cleanly
+    tracker = SniperHitRateTracker()
+    sig_obj = SniperSignal(
+        signal_id="snp_out_1",
+        symbol="SOL/USDT",
+        timeframe="3m",
+        setup_name="SFP_LIQUIDITY_SWEEP",
+        side="LONG",
+        entry_low=180.0,
+        entry_high=180.2,
+        max_chase_price=180.4,
+        stop_loss=179.4,
+        tp1=181.0,
+        tp2=181.8,
+        confluence_score=84.0,
+        grade="A+",
+    )
+    tracker.record_signal(sig_obj)
+    out = tracker.get_outcome("snp_out_1")
+    assert out is not None and out.status == "PENDING"
+    assert tracker.get_outcome("missing_id") is None
+
+
+def test_intel_shield_anti_spam_no_false_bnb_and_no_stale_delist_flood() -> None:
+    """Verify Binance micro-cap delists never falsely tag BNB and stale >6h news never flood Telegram."""
+    now = datetime(2026, 12, 20, 1, 0, tzinfo=timezone.utc)
+    # 1. 'Binance' word in routine micro-cap delist MUST NOT falsely tag BNB/USDT!
+    syms = extract_mentioned_symbols("Binance Alpha Will Remove PUNDIAI, XCX, BABYSHARK, PIGGY (2026-12-18)")
+    assert "BNB/USDT" not in syms
+    assert syms == []
+    # Explicit BNB ticker still matches
+    assert "BNB/USDT" in extract_mentioned_symbols("BNB Chain emergency security upgrade")
+
+    # 2. Old news (2 days old) and unrelated micro-cap delist MUST NOT emit critical Telegram alerts
+    shield = NewsMacroShield()
+    stale_hack = NewsItem(
+        item_id="old_hack_2d",
+        source="rss_coindesk",
+        title="Old bridge hack 2 days ago",
+        published_at=now - timedelta(days=2),
+        symbols_mentioned=["BTC/USDT"],
+        category="HACK_EXPLOIT",
+        severity_score=9.0,
+        sentiment="BEARISH",
+    )
+    micro_delist = NewsItem(
+        item_id="micro_delist_1",
+        source="binance_cms_delist",
+        title="Binance Alpha Will Remove PUNDIAI, XCX, BABYSHARK",
+        published_at=now - timedelta(minutes=15),
+        symbols_mentioned=[],
+        category="DELIST",
+        severity_score=8.5,
+        sentiment="BEARISH",
+    )
+    fresh_tracked_delist = NewsItem(
+        item_id="sol_delist_fresh",
+        source="binance_cms_delist",
+        title="Binance Will Delist SOL Margin Pair",
+        published_at=now - timedelta(minutes=10),
+        symbols_mentioned=["SOL/USDT"],
+        category="DELIST",
+        severity_score=8.5,
+        sentiment="BEARISH",
+    )
+    emitted = shield.ingest_data(news_items=[stale_hack, micro_delist, fresh_tracked_delist], now=now)
+    assert [x.item_id for x in emitted] == ["sol_delist_fresh"]
+
+    # 3. Verify newly added Bybit, OKX, and CryptoCompare multi-outlet parsers
+    from binhphap.intel import parse_bybit_announcements, parse_cryptocompare_news, parse_okx_announcements
+
+    bybit_items = parse_bybit_announcements(
+        {
+            "result": {
+                "list": [
+                    {
+                        "title": "Bybit Will List SUI Perpetual Contract",
+                        "url": "https://announcements.bybit.com/sui",
+                        "publishTime": 1797700000000,
+                    }
+                ]
+            }
+        }
+    )
+    assert len(bybit_items) == 1 and bybit_items[0].category == "LISTING" and "SUI/USDT" in bybit_items[0].symbols_mentioned
+
+    okx_items = parse_okx_announcements(
+        {
+            "code": "0",
+            "data": [
+                {
+                    "details": [
+                        {
+                            "annType": "announcements-delistings",
+                            "title": "OKX Notice of Removal of ARB Margin Pair",
+                            "url": "https://www.okx.com/help/arb",
+                            "pTime": "1797700000000",
+                        }
+                    ]
+                }
+            ],
+        }
+    )
+    assert len(okx_items) == 1 and okx_items[0].category == "DELIST" and "ARB/USDT" in okx_items[0].symbols_mentioned
+
+    cc_items = parse_cryptocompare_news(
+        {
+            "Data": [
+                {
+                    "title": "Ethereum DeFi protocol exploited for $40M in flash loan attack",
+                    "url": "https://example.com/eth-hack",
+                    "published_on": 1797700000,
+                    "source": "decrypt",
+                }
+            ]
+        }
+    )
+    assert len(cc_items) == 1 and cc_items[0].category == "HACK_EXPLOIT" and "ETH/USDT" in cc_items[0].symbols_mentioned

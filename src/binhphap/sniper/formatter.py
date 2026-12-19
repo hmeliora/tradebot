@@ -1,0 +1,113 @@
+"""3-second mobile Telegram formatter for Manual M1/M3/M5 Scalp Sniper V2 alerts."""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from binhphap.sniper.models import APlusWaveResult, SniperScorecard, SniperSignal
+
+_SETUP_LABELS = {
+    "SFP_LIQUIDITY_SWEEP": "Quét Râu & Rút Chân (SFP)",
+    "VWAP_EMA9_PULLBACK": "Hồi VWAP / EMA9 Thuận Sóng",
+    "MICRO_FLUSH_RECLAIM": "Rũ Thanh Lý & Chiếm Lại (M1)",
+    "FUNDING_COUNTDOWN_REBOUND": "Hồi Sau Chốt Funding 8H (07h/15h/23h)",
+    "VOLATILITY_SQUEEZE_BREAKOUT": "Nén Lò Xo Bung Sóng (Squeeze M5)",
+    "SESSION_ORB_BREAKOUT": "Phá Biên Mở Phiên Âu/Mỹ (ORB M5)",
+    "BTC_LEADER_ALT_LAGGARD": "BTC Bứt Phá → Đánh Đuổi Altcoin Trễ Nhịp",
+    "CVD_ABSORPTION_REVERSAL": "Cá Mập Hấp Thụ Dòng Tiền Thật (CVD M1)",
+    "VWAP_STRUCTURE_BREAKOUT": "Phá Cấu Trúc VWAP + EMA21 (Đầu Sóng 24/7)",
+    "BREAK_AND_RETEST_FLIP": "Phá Cản & Test Lại Đổi Vai S/R (24/7)",
+    "FVG_VWAP_MITIGATION": "Lấp Khoảng Trống FVG Hội Tụ VWAP (ICT)",
+    "VALUE_AREA_FAILED_AUCTION": "Phá Giả Biên Volume Profile VAH/VAL → POC",
+    "OI_TRAPPED_SQUEEZE_CASCADE": "Bẫy Đòn Bẩy ΔOI & Ép Cắt Lỗ Dây Chuyền",
+}
+
+
+def format_sniper_telegram_message(signal: SniperSignal) -> str:
+    """Format an actionable 2-second manual MEXC 0%-fee fast-scalp alert (strictly separated from Auto-Bot)."""
+    side_tag = "🟢 LONG" if signal.side.upper() == "LONG" else "🔴 SHORT"
+    setup_label = _SETUP_LABELS.get(signal.setup_name, signal.setup_name)
+    sl_sign = "-" if signal.side.upper() == "LONG" else "+"
+    tp_sign = "+" if signal.side.upper() == "LONG" else "-"
+
+    tp1_pct = int(getattr(signal, "tp1_close_pct", 70) or 70)
+    tp2_pct = max(10, 100 - tp1_pct)
+    roe1 = float(getattr(signal, "expected_tp1_roe_pct", 0.0) or round(signal.tp1_distance_pct * signal.suggested_leverage, 1))
+    roe2 = float(getattr(signal, "expected_tp2_roe_pct", 0.0) or round(signal.tp2_distance_pct * signal.suggested_leverage, 1))
+    if signal.confluence_score >= 80.0:
+        grade_tag = f" · 🏆 HẠNG A+ ({signal.confluence_score:.0f}/100 · CHUẨN MẠNH)"
+    elif signal.confluence_score >= 70.0:
+        grade_tag = f" · ⚡ HẠNG A ({signal.confluence_score:.0f}/100 · NHẸ VỐN)"
+    elif signal.confluence_score > 0:
+        grade_tag = f" · HẠNG {signal.grade} ({signal.confluence_score:.0f}/100)"
+    else:
+        grade_tag = ""
+
+    lines = [
+        f"⚡ [MANUAL SCALP SNIPER · KHÔNG AUTO-BOT]{grade_tag}",
+        f"{side_tag} {signal.symbol} | Khung {signal.timeframe.upper()} | Bẩy {signal.suggested_leverage:.0f}x Isolated",
+        f"Bài đánh: {setup_label} (Tin cậy {signal.confidence_score * 100:.0f}%)",
+        "",
+        f"🎯 Vùng Limit: {signal.entry_low:g} – {signal.entry_high:g}",
+        f"🚫 Không đuổi quá: {signal.max_chase_price:g} | ⏳ Hết hạn: {signal.ttl_seconds}s",
+        f"🛡 Hard SL: {signal.stop_loss:g} ({sl_sign}{signal.sl_distance_pct:.2f}%)",
+        f"💰 TP1 (chốt {tp1_pct}% → Kéo SL hòa vốn): {signal.tp1:g} ({tp_sign}{signal.tp1_distance_pct:.2f}% · ~+{roe1:.1f}% ROE · 1:{signal.rr_tp1:.2f})",
+        f"🚀 TP2 (chốt {tp2_pct}%): {signal.tp2:g} ({tp_sign}{signal.tp2_distance_pct:.2f}% · ~+{roe2:.1f}% ROE · 1:{signal.rr_tp2:.2f})",
+        f"⏱ Time-Exit: Quá {signal.time_exit_minutes} phút đi ngang -> đóng thoát vốn",
+        "",
+        f"⚖️ Quản trị vốn (MEXC Web 0% · Isolated · Thanh lý xa >= 5x SL):",
+        f"  • Rủi ro {signal.risk_pct:.2f}% vốn -> Size ~${signal.suggested_notional_usd:,.0f} (Margin ~${signal.suggested_margin_usd:,.0f})",
+    ]
+    if signal.mexc_ref_price is not None:
+        lines.append(f"  • Giá tham chiếu MEXC: {signal.mexc_ref_price:g}")
+
+    cvd_usd = float(getattr(signal, "cvd_60s_usd", 0.0) or 0.0)
+    cvd_buy = float(getattr(signal, "cvd_buy_ratio_60s", 0.5) or 0.5)
+    cvd_part = (
+        f" · CVD 60s {'+' if cvd_usd >= 0 else '-'}${abs(cvd_usd) / 1000.0:.0f}K (Mua {cvd_buy * 100:.0f}%)"
+        if abs(cvd_usd) >= 1000.0
+        else ""
+    )
+    oi_d = getattr(signal, "oi_delta_5m_pct", None)
+    oi_part = f" · ΔOI 5m {oi_d:+.2f}%" if oi_d is not None else ""
+    pdh_v = getattr(signal, "pdh_price", None)
+    pdl_v = getattr(signal, "pdl_price", None)
+    lvl_part = f" · PDH {pdh_v:g}/PDL {pdl_v:g}" if (pdh_v and pdl_v) else ""
+    lines.append(
+        f"📡 Bối cảnh: BTC z={signal.btc_15m_zscore:+.2f} ({signal.btc_shock_state}) · OBI {signal.obi:+.2f}{cvd_part}{oi_part}{lvl_part} · {signal.session_label}"
+    )
+    if signal.news_status_vi and signal.news_status_vi != "Chưa bật lá chắn tin":
+        lines.append(f"📰 Tin tức: {signal.news_status_vi}")
+    if signal.ai_verdict:
+        note = f" — {signal.ai_note_vi}" if signal.ai_note_vi else ""
+        lines.append(f"🤖 AI Phản biện: {signal.ai_verdict}{note}")
+    if signal.passed_gates:
+        lines.append(f"✅ Đã qua {len(signal.passed_gates)} cửa kiểm định: " + " · ".join(signal.passed_gates[:4]))
+    if signal.reasons:
+        lines.append("📌 Lý do:")
+        for r in signal.reasons[:3]:
+            lines.append(f"  - {r}")
+    return "\n".join(lines)
+
+
+def format_sniper_abstention_digest(
+    wave: APlusWaveResult,
+    scorecard: Optional[SniperScorecard] = None,
+) -> str:
+    """Format a concise Vietnamese transparency digest when AI chooses NOT to trade."""
+    lines = [
+        "🛡 [BÁO CÁO KỶ LUẬT SNIPER A+ ONLY]",
+        wave.abstention_summary_vi,
+    ]
+    if scorecard is not None and scorecard.evaluated_count > 0:
+        lines.append(
+            f"📊 Thành tích thực tế ({scorecard.evaluated_count} kèo đã chấm): "
+            f"WinRate tổng {scorecard.overall_win_rate_pct:.1f}% · "
+            f"WinRate Hạng A+ {scorecard.a_plus_win_rate_pct:.1f}% · "
+            f"Kỳ vọng {scorecard.overall_avg_r:+.2f}R"
+        )
+        if scorecard.suspended_setups:
+            lines.append(
+                f"⛔ Bài đánh đang tự khóa (dưới chuẩn thắng): {', '.join(scorecard.suspended_setups)}"
+            )
+    return "\n".join(lines)

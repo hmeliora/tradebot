@@ -1,0 +1,774 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="dark" data-strategy="funding">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Trade Pro Max — Quantum AI Terminal 3D · V3.4 AUTO</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=61" />
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
+    defer></script>
+</head>
+
+<body>
+  <div class="quantum-bg-grid" aria-hidden="true"></div>
+
+  <!-- =================================================================== -->
+  <!-- TOP NAVIGATION BAR (ZERO-WRAP 1366px+ · 5 AUTO + 1 MANUAL SNIPER)   -->
+  <!-- =================================================================== -->
+  <header class="top-shell">
+    <div class="nav-row">
+      <div class="brand-wrap">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 18 18" fill="none">
+            <polygon points="9,1.2 16.2,5.3 16.2,12.7 9,16.8 1.8,12.7 1.8,5.3" stroke="currentColor"
+              stroke-width="1.4" />
+            <ellipse cx="9" cy="9" rx="6.6" ry="2.7" transform="rotate(-28 9 9)" stroke="currentColor"
+              stroke-width="1.1" opacity="0.72" />
+            <circle cx="9" cy="9" r="2.1" fill="currentColor" />
+          </svg>
+        </div>
+        <span class="brand-name">Trade Pro Max</span>
+        <span class="version-chip mono">3D · V3.4 AI AUTO</span>
+        <span id="badge-data-source" class="data-badge mono">TRỰC TIẾP · 5 SÀN</span>
+      </div>
+
+      <nav class="strategy-deck" role="tablist" aria-label="Chiến lược giao dịch">
+        <button class="deck-btn active" data-strat="funding" type="button">
+          <span class="deck-idx mono">01</span> Funding
+        </button>
+        <button class="deck-btn" data-strat="spread" type="button">
+          <span class="deck-idx mono">02</span> Chênh
+        </button>
+        <button class="deck-btn" data-strat="trend" type="button">
+          <span class="deck-idx mono">03</span> Sóng H1
+        </button>
+        <button class="deck-btn" data-strat="scalp" type="button">
+          <span class="deck-idx mono">04</span> Lướt M5
+        </button>
+        <button class="deck-btn" data-strat="reversion" type="button">
+          <span class="deck-idx mono">05</span> Đảo Chiều
+        </button>
+        <span class="deck-divider" aria-hidden="true"></span>
+        <button class="deck-btn deck-btn-sniper" data-strat="sniper" type="button"
+          title="Kênh báo kèo tay M1-M5 MEXC 0% (Cách ly 100% Auto-Bot)">
+          <span class="deck-idx mono">06</span> ⚡ Sniper
+        </button>
+      </nav>
+
+      <div class="nav-actions">
+        <select id="select-mode" class="lux-select mono" title="Chế độ chạy">
+          <option value="signal" selected>Báo Tele</option>
+          <option value="live">Tiền thật</option>
+        </select>
+        <button id="btn-eco-topbar" class="lux-btn" type="button"
+          title="Tự động tắt hết hiệu ứng (0 FPS) khi bạn không xem; nhích chuột hoặc quay lại tab sẽ tự bật đẹp lại. Bấm để khóa tắt hẳn hiệu ứng.">✨ 3D Tự Động</button>
+        <button id="btn-theme-toggle" class="lux-btn lux-btn-quantum" type="button"
+          title="Chuyển Nền Tối 3D ↔ Nền Trắng">☀ Nền Trắng</button>
+        <button id="btn-open-drawer" class="lux-btn lux-btn-setup" type="button">
+          ⚙ Cài Đặt <span id="drawer-pos-pill" class="mini-count mono">0</span>
+        </button>
+        <button id="btn-pause" class="lux-btn" type="button">Tạm dừng</button>
+        <button id="btn-kill-switch" class="lux-btn lux-btn-kill" type="button">Cắt Hết</button>
+      </div>
+    </div>
+
+    <!-- CLEAN 6-METRIC AUTONOMOUS TELEMETRY STRIP -->
+    <div class="readiness-strip mono">
+      <div class="strip-metrics">
+        <span>Vốn <strong id="kpi-equity">$10,000.00</strong></span>
+        <span class="sep">·</span>
+        <span>Ngày <strong id="kpi-daily-pnl" class="pos">+$0.00</strong> <em id="kpi-daily-loss">(0%/3%)</em></span>
+        <span class="sep">·</span>
+        <span>HWM <strong id="kpi-hwm-tier" class="hwm-badge hwm-green">GREEN 0.0%</strong></span>
+        <span class="sep">·</span>
+        <span>Tin tức <strong id="kpi-intel-shield" class="pos">SẠCH</strong></span>
+        <span class="sep">·</span>
+        <span>Cháy 60s <strong id="kpi-liq-60s">$0</strong></span>
+        <span class="sep">·</span>
+        <span>Live (VN) <strong id="kpi-live-clock">—</strong></span>
+      </div>
+
+      <div class="readiness-lamps" id="readiness-lamps" title="Bấm để mở Cài Đặt">
+        <button class="lamp-btn" data-open-setup="true" type="button"><i id="lamp-paper"
+            class="lamp lamp-on"></i>Radar</button>
+        <button class="lamp-btn" data-open-setup="true" type="button"><i id="lamp-tg" class="lamp"></i>Tele</button>
+        <button class="lamp-btn" data-open-setup="true" type="button"><i id="lamp-ai" class="lamp"></i>AI</button>
+        <button class="lamp-btn" data-open-setup="true" type="button"><i id="lamp-live" class="lamp"></i>LIVE</button>
+      </div>
+    </div>
+
+    <!-- PRODUCTION 2B STRICT NO-SYNTHETIC OFFLINE ALERT BANNER -->
+    <div id="offline-alert-banner" class="offline-banner mono hidden" role="alert">
+      <span>⚠ MẤT KẾT NỐI SÀN THẬT (LIVE FEED OFFLINE) — Hệ thống Production đang khóa dữ liệu giả lập để bảo vệ
+        vốn.</span>
+      <button id="btn-retry-live-feed" class="lux-btn-sm" type="button">Kết nối lại ↻</button>
+    </div>
+  </header>
+
+  <div id="toast-banner" class="toast hidden" role="status"></div>
+
+  <!-- =================================================================== -->
+  <!-- ONE-SCREEN V3.3 QUANTUM TERMINAL (ZERO-SCROLL DESK)                 -->
+  <!-- =================================================================== -->
+  <main class="cockpit-shell" id="cockpit-shell">
+    <!-- TOP ROW: WIDE 385px CHART (LEFT) + TABBED 3D CORE / AI MESH (RIGHT) -->
+    <section class="cockpit-hero">
+      <article class="card hero-chart-card" id="panel-chart">
+        <div class="hero-card-head">
+          <div class="hero-title-line">
+            <h1 id="strat-title" class="hero-title">Phí Funding</h1>
+            <span id="strat-focus-chip" class="focus-chip mono">SOL/USDT · MEXC</span>
+          </div>
+
+          <div class="hero-toolbar">
+            <button id="btn-bot-inspector" class="cm-btn active" type="button" title="Bot tự chủ kiểm tra xong từng cặp (Đa khung → Sổ lệnh → Phán quyết) mới đổi cặp khác; tự nhảy ngay khi nổ Kèo A+">🤖 Tự Soi: BẬT</button>
+            <button id="btn-indicators-toggle" class="cm-btn" type="button" title="Bật/tắt đường chỉ báo thật (VWAP, EMA9, EMA21, Bollinger Bands & PDH/PDL) trên biểu đồ">📈 Chỉ Báo</button>
+            <button id="btn-orderflow-toggle" class="cm-btn active" type="button" title="Bật/tắt bảng Theo Dõi Dòng Lệnh Trực Tiếp (CVD · Tường Sổ Lệnh L2 · Băng Chuyền Cá Mập 22+ cặp)">🌊 Dòng Lệnh</button>
+            <div id="arb-hero-controls" class="inline-group">
+              <button class="cm-btn active" data-cmode="candles" type="button">Nến</button>
+              <button class="cm-btn" data-cmode="payoff" type="button">Lãi 7N</button>
+              <button id="btn-ai-overlay-toggle" class="cm-btn active" type="button"
+                title="Bật/tắt hiệu ứng AI soi nến & vùng lệnh">✦ Lớp AI</button>
+              <button id="btn-replay-toggle" class="cm-btn" type="button"
+                title="Tự động chạy Bot trên dữ liệu nến quá khứ thật">⏮ Quá Khứ</button>
+            </div>
+
+            <div id="dir-hero-controls" class="inline-group hidden">
+              <select id="dir-exchange" class="lux-select-sm mono">
+                <option value="mexc" selected>MEXC</option>
+                <option value="bybit">Bybit</option>
+                <option value="binance">Binance</option>
+                <option value="okx">OKX</option>
+                <option value="hyperliquid">Hyperliquid</option>
+              </select>
+              <select id="dir-symbol" class="lux-select-sm mono">
+                <option value="BTC/USDT" selected>BTC/USDT</option>
+                <option value="ETH/USDT">ETH/USDT</option>
+                <option value="SOL/USDT">SOL/USDT</option>
+                <option value="ZEC/USDT">ZEC/USDT</option>
+                <option value="XRP/USDT">XRP/USDT</option>
+                <option value="BNB/USDT">BNB/USDT</option>
+                <option value="SUI/USDT">SUI/USDT</option>
+                <option value="DOGE/USDT">DOGE/USDT</option>
+                <option value="AVAX/USDT">AVAX/USDT</option>
+                <option value="LINK/USDT">LINK/USDT</option>
+                <option value="LTC/USDT">LTC/USDT</option>
+                <option value="ADA/USDT">ADA/USDT</option>
+                <option value="NEAR/USDT">NEAR/USDT</option>
+                <option value="TAO/USDT">TAO/USDT</option>
+                <option value="AAVE/USDT">AAVE/USDT</option>
+                <option value="ARB/USDT">ARB/USDT</option>
+                <option value="OP/USDT">OP/USDT</option>
+                <option value="APT/USDT">APT/USDT</option>
+                <option value="ENA/USDT">ENA/USDT</option>
+                <option value="PEPE/USDT">PEPE/USDT</option>
+                <option value="WIF/USDT">WIF/USDT</option>
+                <option value="HYPE/USDT">HYPE/USDT</option>
+              </select>
+              <select id="dir-tf" class="lux-select-sm mono" title="Khung thời gian biểu đồ">
+                <option value="1m">M1</option>
+                <option value="3m">M3</option>
+                <option value="5m">M5</option>
+                <option value="15m" selected>M15</option>
+                <option value="30m">M30</option>
+                <option value="1h">H1</option>
+              </select>
+              <button class="dm-btn active" data-dmode="candles" type="button">Nến</button>
+              <button class="dm-btn" data-dmode="equity" type="button">Vốn</button>
+              <button id="btn-dir-replay-toggle" class="cm-btn" type="button"
+                title="Bot tự chạy lại trên nến lịch sử thật">⏮ Quá Khứ</button>
+              <button id="btn-run-backtest" class="lux-btn-sm btn-accent" type="button">Kiểm Thử</button>
+            </div>
+
+            <div id="sniper-hero-controls" class="inline-group hidden">
+              <select id="sniper-chart-symbol" class="lux-select-sm mono">
+                <option value="BTC/USDT" selected>BTC/USDT</option>
+                <option value="ETH/USDT">ETH/USDT</option>
+                <option value="SOL/USDT">SOL/USDT</option>
+                <option value="ZEC/USDT">ZEC/USDT</option>
+                <option value="XRP/USDT">XRP/USDT</option>
+                <option value="BNB/USDT">BNB/USDT</option>
+                <option value="SUI/USDT">SUI/USDT</option>
+                <option value="DOGE/USDT">DOGE/USDT</option>
+                <option value="AVAX/USDT">AVAX/USDT</option>
+                <option value="LINK/USDT">LINK/USDT</option>
+                <option value="LTC/USDT">LTC/USDT</option>
+                <option value="ADA/USDT">ADA/USDT</option>
+                <option value="NEAR/USDT">NEAR/USDT</option>
+                <option value="TAO/USDT">TAO/USDT</option>
+                <option value="AAVE/USDT">AAVE/USDT</option>
+                <option value="ARB/USDT">ARB/USDT</option>
+                <option value="OP/USDT">OP/USDT</option>
+                <option value="APT/USDT">APT/USDT</option>
+                <option value="ENA/USDT">ENA/USDT</option>
+                <option value="PEPE/USDT">PEPE/USDT</option>
+                <option value="WIF/USDT">WIF/USDT</option>
+                <option value="HYPE/USDT">HYPE/USDT</option>
+              </select>
+              <select id="sniper-chart-tf" class="lux-select-sm mono" title="Khung thời gian biểu đồ">
+                <option value="1m">M1</option>
+                <option value="3m">M3</option>
+                <option value="5m" selected>M5</option>
+                <option value="15m">M15</option>
+                <option value="30m">M30</option>
+                <option value="1h">H1</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div id="replay-bar" class="replay-bar mono hidden">
+          <div class="inline-group">
+            <span class="lux-pill pill-warn">⏮ QUÁ KHỨ THẬT</span>
+            <select id="replay-days" class="lux-select-sm mono" title="Khoảng lịch sử thật (lưu cache cục bộ)">
+              <option value="1" selected>1 Đêm</option>
+              <option value="7">7N</option>
+              <option value="30">30N</option>
+              <option value="90">90N</option>
+              <option value="365">1 Năm</option>
+            </select>
+            <button id="btn-replay-auto" class="lux-btn-sm btn-accent" type="button"
+              title="Bot tự chạy từ tốn từng nến lịch sử thật">🤖 Bot Tự Chạy</button>
+            <button id="btn-replay-play" class="lux-btn-sm" type="button">▶ Phát</button>
+            <button id="btn-replay-step" class="lux-btn-sm" type="button">⏭ +1 Nến</button>
+            <button id="btn-replay-speed" class="lux-btn-sm" type="button"
+              title="Tốc độ đóng mỗi nến để theo dõi Bot tính toán">Vừa 0.9s</button>
+            <button id="btn-replay-fee" class="lux-btn-sm" type="button"
+              title="Đổi tính phí API sàn hoặc MEXC Web 0% bấm tay">Phí API</button>
+            <button id="btn-replay-exit" class="lux-btn-sm" type="button">✕ Thoát</button>
+          </div>
+          <span id="replay-status-text" class="replay-status">Nến — · PnL $0.00</span>
+        </div>
+
+        <div class="chart-stage" id="chart-stage">
+          <div id="main-tv-chart" class="tv-host"></div>
+          <canvas id="fallback-candle-canvas" class="tv-host hidden"></canvas>
+          <canvas id="payoff-canvas" class="payoff-host hidden"></canvas>
+          <canvas id="chart-ai-overlay" class="chart-ai-overlay"></canvas>
+          <div id="chart-ai-badge" class="chart-ai-badge mono">✦ AI ĐANG SOI NẾN</div>
+          <div id="chart-ind-legend" class="chart-ind-legend mono"></div>
+        </div>
+
+        <div id="orderflow-strip" class="orderflow-strip mono">
+          <div class="of-col of-col-flow">
+            <div class="of-head">
+              <span>🌊 DÒNG LỆNH TRỰC TIẾP</span>
+              <span id="of-symbol-pill" class="of-sym-pill">BTC/USDT</span>
+            </div>
+            <div class="of-bar-track" aria-label="Áp lực Mua/Bán chủ động">
+              <div id="of-pressure-fill" class="of-bar-fill" style="width: 50%"></div>
+            </div>
+            <div id="of-metrics-line" class="of-metrics">CVD 60s — · 3p — · Cá mập —</div>
+            <div id="of-verdict-line" class="of-verdict">Đang đồng bộ luồng khớp thật 22+ cặp...</div>
+          </div>
+          <div class="of-col of-col-l2">
+            <div class="of-head">
+              <span>🧱 TƯỜNG SỔ LỆNH L2</span>
+              <span class="of-sub">BID / ASK ±0.5%</span>
+            </div>
+            <div id="of-l2-walls" class="of-l2-list">
+              <div class="of-empty">Đang quét tường L2...</div>
+            </div>
+          </div>
+          <div class="of-col of-col-tape">
+            <div class="of-head">
+              <span>🐋 CÁ MẬP &amp; CHÁY (22+ CẶP)</span>
+              <span class="of-sub">Bấm cặp để soi</span>
+            </div>
+            <div id="of-whale-tape" class="of-tape-list">
+              <div class="of-empty">Đang nghe lệnh lớn &amp; thanh lý toàn sàn...</div>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <!-- RIGHT HERO: INDEPENDENT 3D QUANTUM BRAIN PANEL -->
+      <article class="card kinetic-card quantum-core-card" id="panel-quantum">
+        <div class="holo-sheen" aria-hidden="true"></div>
+
+        <div class="kinetic-head">
+          <div>
+            <div id="kinetic-eyebrow" class="eyebrow mono">⚛ HYPERCORE 3D · SNIPER MATRIX</div>
+            <div id="kinetic-sub" class="kinetic-sub mono">BINARY GATE 0/1 · KÉO XOAY 360°</div>
+          </div>
+          <span id="kinetic-pill" class="lux-pill pill-pass mono">QUANT READY</span>
+        </div>
+
+        <div class="kinetic-stage" id="quantum-stage" title="Kéo chuột để xoay 360°">
+          <canvas id="kinetic-canvas"></canvas>
+          <div class="quantum-hud-tl mono">
+            <span id="q-hud-regime">Sóng: ÊM</span>
+            <span id="q-hud-drift" class="q-hud-ok">Lệch: ỔN</span>
+          </div>
+          <div class="quantum-hud-tr mono">
+            <span id="q-hud-heat">Nóng: 0%</span>
+            <span id="q-hud-arms">Nhánh: 0</span>
+          </div>
+          <!-- Relocated from sphere center to bottom glass HUD bar -->
+          <div class="quantum-hud-bottom mono">
+            <span id="kinetic-big" class="kinetic-big">+0.0%</span>
+            <span id="kinetic-cap" class="kinetic-cap">LÃI NĂM</span>
+          </div>
+        </div>
+
+        <div id="kinetic-agents" class="agent-strip"></div>
+      </article>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- INDEPENDENT PANEL: 10-NODE QUANTUM BINARY NEURAL MESH               -->
+    <!-- =================================================================== -->
+    <section class="card ai-mesh-card" id="panel-mesh" aria-label="Mạng lượng tử Quant 10 Node">
+      <div class="holo-sheen" aria-hidden="true"></div>
+      <div class="mesh-head">
+        <div class="mesh-title-row">
+          <h2 class="mesh-title">◈ Mạch Neural Nhị Phân (10 Node · Quant Pipeline)</h2>
+          <span id="mesh-verdict-pill" class="lux-pill pill-pass mono">ĐỒNG BỘ</span>
+        </div>
+        <div class="inline-group">
+          <button id="btn-mesh-pulse" class="lux-btn-sm btn-accent" type="button">⚡ Xung Lượng Tử</button>
+          <button id="btn-mesh-toggle" class="lux-btn-sm" type="button">Thu gọn</button>
+        </div>
+      </div>
+
+      <div id="ai-mesh-body" class="mesh-body">
+        <div id="ai-mesh-stage" class="mesh-stage" title="Bấm vào từng Node Quant để soi tham số thật">
+          <canvas id="ai-mesh-canvas"></canvas>
+          <div class="mesh-legend mono">
+            <span><i class="lg-dot lg-pass"></i>Đạt [1]</span>
+            <span><i class="lg-dot lg-warn"></i>Chờ [~]</span>
+            <span><i class="lg-dot lg-veto"></i>Chặn [0]</span>
+            <span><i class="lg-dot lg-fb"></i>Tự học ∞</span>
+          </div>
+        </div>
+
+        <aside class="mesh-inspector">
+          <div class="insp-head">
+            <div>
+              <div id="insp-role" class="eyebrow mono">QUANT NODE</div>
+              <h3 id="insp-name" class="insp-name mono">BINARY GATE 0/1</h3>
+            </div>
+            <span id="insp-badge" class="lux-pill pill-pass mono">ĐẠT · 1.00×</span>
+          </div>
+
+          <div class="insp-meter">
+            <div class="insp-meter-row mono">
+              <span>Tin cậy</span>
+              <strong id="insp-score">90%</strong>
+            </div>
+            <div class="insp-bar-track">
+              <div id="insp-bar-fill" class="insp-bar-fill" style="width:90%"></div>
+            </div>
+          </div>
+
+          <div id="insp-reason" class="insp-reason mono">Chờ tín hiệu từ 5 sàn...</div>
+          <div id="mesh-live-feed" class="insp-feed mono"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- BOTTOM DECK A: ARBITRAGE (01 & 02)                                  -->
+    <!-- =================================================================== -->
+    <section id="deck-arbitrage" class="cockpit-bottom">
+      <article class="card panel-col">
+        <div class="col-head">
+          <div>
+            <h2 id="arb-list-title" class="col-title">Kèo Phí Funding</h2>
+            <span id="arb-list-sub" class="col-sub mono">0 kèo</span>
+          </div>
+          <input id="radar-search" class="lux-input-sm mono" type="text" placeholder="Tìm coin..." autocomplete="off" />
+        </div>
+        <div id="score-ladder" class="col-scroll">
+          <div class="empty-msg">Đang quét 5 sàn...</div>
+        </div>
+      </article>
+
+      <article class="card panel-col">
+        <div class="col-head">
+          <div>
+            <h2 id="tk-symbol" class="col-title mono">SOL/USDT</h2>
+            <span id="tk-route" class="col-sub mono">—</span>
+          </div>
+          <span id="tk-status-pill" class="lux-pill pill-pass mono">5/5 ĐẠT</span>
+        </div>
+
+        <div class="exec-body">
+          <div class="kv-grid mono">
+            <div><span>Mua (VWAP)</span><strong id="tk-long">—</strong></div>
+            <div><span>Bán (VWAP)</span><strong id="tk-short">—</strong></div>
+            <div><span>Hoàn phí</span><strong id="tk-payback">—</strong></div>
+            <div><span>Thanh khoản 24h</span><strong id="tk-vol">—</strong></div>
+          </div>
+
+          <div class="mini-ob">
+            <div class="mini-ob-head mono">
+              <span>SỔ LỆNH THẬT (<span id="ob-ex-name">—</span>)</span>
+              <span id="ob-slip-label">trượt —</span>
+            </div>
+            <div id="mini-ob-asks" class="mini-ob-rows"></div>
+            <div id="mini-ob-bids" class="mini-ob-rows"></div>
+          </div>
+
+          <div id="tk-advisory" class="advisory hidden"></div>
+          <div class="sniper-iso-banner mono">
+            🤖 AI TỰ ĐỘNG XỬ LÝ · Tự quét 5 sàn &amp; bắn Telegram khi đủ chuẩn — không cần bấm tay trên web.
+          </div>
+        </div>
+      </article>
+
+      <article class="card panel-col">
+        <div class="col-head">
+          <div>
+            <h2 class="col-title">Vị Thế &amp; Lệnh Chờ</h2>
+            <span class="col-sub mono">Đóng 50%/100% · Tự cắt ≤ 20%</span>
+          </div>
+          <div class="inline-group">
+            <button id="btn-tab-pos" class="cm-btn active" type="button">Mở</button>
+            <button id="btn-tab-lim" class="cm-btn" type="button">Chờ <span id="lim-count-badge">0</span></button>
+            <button id="btn-close-all-inline" class="lux-btn-sm" type="button">Đóng Hết</button>
+          </div>
+        </div>
+        <div id="inline-positions" class="col-scroll">
+          <div class="empty-msg">Chưa có lệnh mở.</div>
+        </div>
+        <div id="inline-pending-orders" class="col-scroll hidden">
+          <div class="empty-msg">Chưa có lệnh Limit chờ khớp.</div>
+        </div>
+      </article>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- BOTTOM DECK B: DIRECTIONAL / SCALP / REVERSION (03, 04, 05)         -->
+    <!-- =================================================================== -->
+    <section id="deck-directional" class="cockpit-bottom hidden">
+      <article class="card panel-col">
+        <div class="col-head">
+          <div>
+            <h2 id="dir-sig-title" class="col-title">Tín Hiệu Nến Đóng</h2>
+            <span id="dir-regime-chip" class="col-sub mono">Sóng: —</span>
+          </div>
+          <span id="dir-gate-pill" class="lux-pill mono">CỔNG</span>
+        </div>
+        <div id="dir-signal-card" class="col-scroll padded">
+          <div class="empty-msg">Bấm "Quét" để xem tín hiệu mới.</div>
+        </div>
+      </article>
+
+      <article class="card panel-col">
+        <div class="col-head">
+          <div>
+            <h2 class="col-title">Kết Quả Kiểm Thử</h2>
+            <span id="dir-bt-verdict" class="col-sub mono">Chưa chạy</span>
+          </div>
+          <span id="dir-fee-badge" class="lux-pill mono">PHÍ</span>
+        </div>
+        <div id="dir-metrics-grid" class="col-scroll padded">
+          <div class="empty-msg">Bấm "Kiểm Thử" để xem lãi ròng sau phí.</div>
+        </div>
+      </article>
+
+      <article class="card panel-col">
+        <div class="col-head">
+          <div>
+            <h2 class="col-title">Lịch Sử Lệnh</h2>
+            <span id="dir-trades-count" class="col-sub mono">0 lệnh</span>
+          </div>
+          <button id="btn-show-equity-toggle" class="lux-btn-sm" type="button">Đường Vốn</button>
+        </div>
+        <div id="dir-trades-list" class="col-scroll">
+          <div class="empty-msg">Chưa có lệnh kiểm thử.</div>
+        </div>
+      </article>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- BOTTOM DECK C: ISOLATED MANUAL M1-M5 SCALP SNIPER (06 · TAY 0%)     -->
+    <!-- =================================================================== -->
+    <section id="deck-sniper" class="cockpit-bottom hidden">
+      <article class="card panel-col">
+        <div class="col-head">
+          <div>
+            <h2 class="col-title">Sổ Kèo ≥70đ &amp; A+ (13 Bài · Lưu 5 Ngày)</h2>
+            <span id="sniper-list-sub" class="col-sub mono">0 kèo ≥70đ đã lưu</span>
+          </div>
+          <span id="sniper-status-pill" class="lux-pill pill-warn mono">ĐANG TẮT</span>
+        </div>
+        <div id="sniper-signal-list" class="col-scroll">
+          <div class="empty-msg">AI đang tự quét 22+ cặp trên 13 bài Quant M1/M3/M5 mỗi phút — mọi kèo ≥70đ sẽ tự lưu tại đây &amp; bắn Telegram...</div>
+        </div>
+      </article>
+
+      <article class="card panel-col">
+        <div class="col-head">
+          <div>
+            <h2 id="sn-detail-title" class="col-title mono">HỒ SƠ PHÂN TÍCH AI (A+)</h2>
+            <span id="sn-detail-sub" class="col-sub mono">Chọn 1 kèo bên trái để xem Entry / SL / TP &amp; AI Tranh
+              Luận</span>
+          </div>
+          <span id="sn-detail-lev" class="lux-pill mono">BẨY AN TOÀN</span>
+        </div>
+        <div id="sniper-detail-body" class="col-scroll padded">
+          <div class="empty-msg">Chỉ kèo đạt ≥80/100 điểm qua 6 cửa ải + AI Bull vs Bear mới được bắn Telegram.</div>
+        </div>
+      </article>
+
+      <article class="card panel-col">
+        <div class="col-head">
+          <div>
+            <h2 class="col-title">Trạng Thái Sniper Tự Động</h2>
+            <span class="col-sub mono">13 bài Quant MEXC 0% · TP1 70% @ 0.90R</span>
+          </div>
+          <span id="sniper-quota-pill" class="lux-pill mono">0/6 TIN/H</span>
+        </div>
+        <div class="exec-body">
+          <div id="sniper-abstention-banner" class="sniper-iso-banner mono">
+            🤖 TỰ ĐỘNG 24/7: Bắn Telegram kèo sạch ≥70đ (Hạng A / A+) · Không chắc tự đứng ngoài.
+          </div>
+
+          <div class="kv-grid mono">
+            <div><span>Lần quét cuối</span><strong id="sniper-last-scan">—</strong></div>
+            <div><span>Win-Rate A+</span><strong id="sniper-scorecard-stat">Chưa có mẫu</strong></div>
+          </div>
+
+          <div id="ai-pulse-card" class="ai-pulse-card mono">
+            <div class="ai-pulse-head">
+              <div class="inline-group">
+                <span class="ai-pulse-title">🧠 AI CHECK 10P</span>
+                <span id="ai-pulse-stance" class="lux-pill">ĐỨNG NGOÀI</span>
+              </div>
+              <div class="inline-group">
+                <span id="ai-pulse-time" class="col-sub">—</span>
+                <button id="btn-ai-pulse-now" class="lux-btn-sm" type="button" title="Kích hoạt AI đánh giá toàn cảnh 22 cặp ngay">Check Ngay</button>
+              </div>
+            </div>
+            <div id="ai-pulse-summary" class="ai-pulse-summary">Đang chờ lượt kiểm định toàn cảnh 10 phút đầu tiên...</div>
+            <div id="ai-pulse-watch" class="sniper-chip-list"></div>
+          </div>
+
+          <div class="sniper-symbols-wrap">
+            <div class="insp-sub mono">22 CẶP THANH KHOẢN SÂU AI ĐANG CANH</div>
+            <div id="sniper-symbols-chips" class="sniper-chip-list mono"></div>
+          </div>
+
+          <div class="exec-btn-stack">
+            <button id="btn-sniper-toggle" class="btn-main" type="button">⚡ Bật Kênh Sniper Tự Động</button>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <!-- =================================================================== -->
+  <!-- SLIDE-OVER SETTINGS DRAWER                                          -->
+  <!-- =================================================================== -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="setup-drawer" class="setup-drawer hidden" aria-label="Cài đặt Bot">
+    <div class="drawer-head">
+      <h2 class="col-title">Cài Đặt &amp; Quản Trị Production V3.4</h2>
+      <button id="btn-close-drawer" class="lux-btn-sm" type="button">Đóng ✕</button>
+    </div>
+
+    <div class="drawer-body">
+      <section class="drawer-section">
+        <h3 class="ds-title mono">1. TRẠNG THÁI PRODUCTION &amp; AN TOÀN</h3>
+        <div id="readiness-checklist" class="checklist-grid mono"></div>
+      </section>
+
+      <section class="drawer-section">
+        <div class="ds-row">
+          <h3 class="ds-title mono">2. NÃO AI V3.3 (ADWIN / META) &amp; 500+ CẶP</h3>
+          <div class="inline-group">
+            <button id="btn-learning-mode" class="lux-btn-sm" type="button">QUAN SÁT</button>
+            <button id="btn-refresh-universe" class="lux-btn-sm" type="button">Quét Sàn ↻</button>
+          </div>
+        </div>
+        <div id="learning-drawer-grid" class="checklist-grid mono"></div>
+      </section>
+
+      <section class="drawer-section">
+        <div class="ds-row">
+          <h3 class="ds-title mono">3. TELEGRAM PRODUCTION &amp; ĐỒ HỌA</h3>
+          <div class="inline-group">
+            <button id="btn-low-gpu-mode" class="lux-btn-sm" type="button" title="Tắt xoay 3D cho máy yếu / GT 710">🖥 Nhẹ GPU (2D)</button>
+            <button id="btn-tg-autoconnect" class="lux-btn-sm btn-accent" type="button">🔗 Kết Nối &amp; Tự Lấy ID</button>
+          </div>
+        </div>
+        <div class="cfg-grid mono">
+          <div>
+            <span class="qo-lbl">Telegram Bot Token (lấy từ @BotFather — để trống = giữ nguyên)</span>
+            <input id="set-tg-token" class="lux-input-sm mono qo-full" type="password" placeholder="7123456789:AAH..."
+              autocomplete="off" />
+          </div>
+          <div>
+            <span class="qo-lbl">Chat ID (để trống để tự nhận sau khi bấm Start trên Bot; hoặc điền ID Nhóm)</span>
+            <input id="set-tg-chat-id" class="lux-input-sm mono qo-full" type="text" placeholder="Tự động nhận khi bấm Kết Nối..." />
+          </div>
+          <div id="tg-prod-status" class="cfg-warn mono">Chưa kết nối — Dán Bot Token rồi bấm "🔗 Kết Nối &amp; Tự Lấy ID".</div>
+        </div>
+      </section>
+
+      <section class="drawer-section">
+        <div class="ds-row">
+          <h3 class="ds-title mono">3B. AI GROQ / GEMINI (TỰ XOAY ĐA KEY KHI HẾT QUOTA)</h3>
+          <div class="inline-group">
+            <button id="btn-save-ai" class="lux-btn-sm btn-accent" type="button">💾 Lưu &amp; Bật AI</button>
+            <button id="btn-test-ai" class="lux-btn-sm" type="button">🤖 Test AI</button>
+          </div>
+        </div>
+        <div class="cfg-grid mono">
+          <div class="qo-row-2">
+            <label class="cfg-check"><input id="set-ai-enabled" type="checkbox" /> Bật AI Cố Vấn &amp; Phản Biện</label>
+            <select id="set-ai-provider" class="lux-select-sm mono qo-full">
+              <option value="auto">⚡ Tự Động (Groq + Gemini)</option>
+              <option value="groq">🚀 Groq Siêu Tốc 0.2s</option>
+              <option value="gemini" selected>Gemini (Auto-Rotate)</option>
+              <option value="openai">OpenAI Compatible</option>
+              <option value="ollama">Ollama Local</option>
+            </select>
+          </div>
+          <div>
+            <span class="qo-lbl">Model AI (Groq: llama-3.3-70b-versatile · Gemini: gemini-2.5-flash)</span>
+            <input id="set-ai-model" class="lux-input-sm mono qo-full" type="text" value="gemini-2.5-flash" />
+          </div>
+          <div>
+            <span class="qo-lbl">Danh sách API Keys (dán chung cả gsk_ Groq &amp; AIza Gemini · mỗi dòng 1 key · để trống = giữ nguyên)</span>
+            <textarea id="set-ai-keys" class="cfg-textarea mono" rows="3"
+              placeholder="gsk_...key_groq_1&#10;gsk_...key_groq_2&#10;AIzaSy...key_gemini_1"></textarea>
+          </div>
+          <div id="ai-prod-status" class="cfg-warn mono">Chưa bật AI — Dán API Key Groq/Gemini rồi bấm "💾 Lưu &amp; Bật AI".</div>
+          <div id="ai-key-pool-badges" class="key-pool-badges mono"></div>
+        </div>
+      </section>
+
+      <section class="drawer-section">
+        <div class="ds-row">
+          <h3 class="ds-title mono">3C. API KEY 4 SÀN (ĐỂ TRỐNG KHI CHỈ CHẠY SNIPER)</h3>
+          <button id="btn-save-all-settings" class="lux-btn-sm btn-accent" type="button">💾 Lưu API 4 Sàn</button>
+        </div>
+        <div class="cfg-warn mono">⚠ Bắt buộc TẮT quyền Rút tiền (Withdraw OFF) trên sàn trước khi nạp API Key!</div>
+        <div class="cfg-grid mono">
+          <div class="qo-row-2">
+            <input id="set-mexc-key" class="lux-input-sm mono qo-full" type="password" placeholder="MEXC API Key"
+              autocomplete="off" />
+            <input id="set-mexc-secret" class="lux-input-sm mono qo-full" type="password" placeholder="MEXC Secret"
+              autocomplete="off" />
+          </div>
+          <div class="qo-row-2">
+            <input id="set-bybit-key" class="lux-input-sm mono qo-full" type="password" placeholder="Bybit API Key"
+              autocomplete="off" />
+            <input id="set-bybit-secret" class="lux-input-sm mono qo-full" type="password" placeholder="Bybit Secret"
+              autocomplete="off" />
+          </div>
+          <div class="qo-row-2">
+            <input id="set-binance-key" class="lux-input-sm mono qo-full" type="password" placeholder="Binance API Key"
+              autocomplete="off" />
+            <input id="set-binance-secret" class="lux-input-sm mono qo-full" type="password"
+              placeholder="Binance Secret" autocomplete="off" />
+          </div>
+          <div class="qo-row-3">
+            <input id="set-okx-key" class="lux-input-sm mono qo-full" type="password" placeholder="OKX Key"
+              autocomplete="off" />
+            <input id="set-okx-secret" class="lux-input-sm mono qo-full" type="password" placeholder="OKX Secret"
+              autocomplete="off" />
+            <input id="set-okx-pass" class="lux-input-sm mono qo-full" type="password" placeholder="Passphrase"
+              autocomplete="off" />
+          </div>
+        </div>
+      </section>
+
+      <section class="drawer-section">
+        <div class="ds-row">
+          <h3 class="ds-title mono">4. PHÍ 5 SÀN</h3>
+          <button id="btn-sync-fees" class="lux-btn-sm" type="button">Cập Nhật Phí</button>
+        </div>
+        <table class="mini-table mono">
+          <thead>
+            <tr>
+              <th>Sàn</th>
+              <th class="num">Spot M/T</th>
+              <th class="num">Fut M/T</th>
+              <th>Nguồn</th>
+            </tr>
+          </thead>
+          <tbody id="fee-matrix-tbody"></tbody>
+        </table>
+      </section>
+
+      <section class="drawer-section">
+        <h3 class="ds-title mono">5. KHÓA &amp; SINH TỒN LIVE</h3>
+        <div class="token-row">
+          <input id="input-api-token" class="lux-input-sm mono" style="flex:1;" type="password"
+            value="change-me-local-dev-token" autocomplete="off" />
+          <button id="btn-save-token" class="lux-btn-sm btn-accent" type="button">Lưu</button>
+        </div>
+        <div class="drawer-ops">
+          <button id="btn-reconcile" class="lux-btn-sm" type="button">Đối Soát ADL</button>
+          <button id="btn-dead-man" class="lux-btn-sm" type="button">Dead-Man 90s</button>
+          <button id="btn-reset-kill" class="lux-btn-sm" type="button">Mở Khóa Cắt</button>
+          <button id="btn-reset-hwm" class="lux-btn-sm" type="button">Mở Khóa HWM</button>
+          <button id="btn-curate-db" class="lux-btn-sm" type="button">🧹 Dọn DB</button>
+          <a class="lux-btn-sm link-btn" href="/api/export/positions.csv" download="trade_pro_max_positions.csv">Xuất
+            CSV</a>
+        </div>
+        <div id="db-curation-stat" class="lr-meta mono" style="margin-top:6px;">DB: đang kiểm tra...</div>
+      </section>
+
+      <section class="drawer-section">
+        <div class="ds-row">
+          <h3 class="ds-title mono">6. NHẬT KÝ HỆ THỐNG</h3>
+          <button id="btn-refresh-audit" class="lux-btn-sm" type="button">Tải lại</button>
+        </div>
+        <div id="audit-feed" class="audit-feed mono"></div>
+      </section>
+    </div>
+  </aside>
+
+  <!-- =================================================================== -->
+  <!-- DEDICATED SIGNAL CHART SCREEN (FULLSCREEN OVERLAY + POPOUT WINDOW)  -->
+  <!-- =================================================================== -->
+  <div id="sniper-modal-backdrop" class="sniper-modal-backdrop hidden"></div>
+  <section id="sniper-chart-modal" class="sniper-chart-modal hidden" role="dialog" aria-modal="true"
+    aria-label="Màn hình riêng biểu đồ & vị trí vào TP SL">
+    <header class="scm-head">
+      <div class="scm-title-group">
+        <h2 id="scm-title" class="scm-title mono">📍 BIỂU ĐỒ KÈO SNIPER</h2>
+        <span id="scm-score-pill" class="lux-pill pill-pass mono">—</span>
+        <span id="scm-lev-pill" class="lux-pill mono">—</span>
+        <span id="scm-outcome-pill" class="lux-pill mono hidden">—</span>
+        <span id="scm-live-price" class="scm-live-price mono">Đang lấy giá...</span>
+      </div>
+      <div class="scm-actions">
+        <div class="scm-tf-bar" id="scm-tf-bar">
+          <button class="cm-btn" data-scm-tf="1m" type="button">1m</button>
+          <button class="cm-btn" data-scm-tf="3m" type="button">3m</button>
+          <button class="cm-btn active" data-scm-tf="5m" type="button">5m</button>
+          <button class="cm-btn" data-scm-tf="15m" type="button">15m</button>
+          <button class="cm-btn" data-scm-tf="1h" type="button">1h</button>
+        </div>
+        <button id="btn-scm-refresh" class="lux-btn-sm" type="button" title="Tải lại nến mới nhất">↻ Nến</button>
+        <button id="btn-scm-popout" class="lux-btn-sm btn-accent" type="button"
+          title="Mở thành 1 cửa sổ/tab độc lập để kéo sang màn hình phụ">↗ Cửa Sổ Riêng</button>
+        <button id="btn-scm-close" class="lux-btn-sm" type="button">Đóng ✕</button>
+      </div>
+    </header>
+
+    <div class="scm-body">
+      <div class="scm-chart-pane">
+        <div id="scm-ind-legend" class="scm-ind-legend mono">Đang tải nến &amp; đường Entry / TP1 / TP2 / SL...</div>
+        <div id="scm-tv-host" class="scm-tv-host"></div>
+      </div>
+      <aside id="scm-sidebar" class="scm-sidebar"></aside>
+    </div>
+  </section>
+
+  <script type="module" src="/static/app.js?v=63"></script>
+</body>
+
+</html>

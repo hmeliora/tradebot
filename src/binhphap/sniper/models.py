@@ -1,0 +1,151 @@
+"""Pydantic models for Manual M1/M3/M5 Scalp Sniper V2 (100% isolated from Auto-Bot execution).
+
+Backward-compatible with Contract #015 while adding A+ Only Confluence Grading,
+News/Macro Shield metadata, AI Devil's Advocate verdict, and Real Hit-Rate Scorecard.
+Python 3.9+ compatible.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
+from uuid import uuid4
+
+from pydantic import BaseModel, Field
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def new_sniper_id() -> str:
+    return f"snp_{uuid4().hex[:12]}"
+
+
+class SniperSignal(BaseModel):
+    """Actionable manual scalp alert formatted for 3-second execution on MEXC Web/App (0% fee).
+
+    Matches Contract #015 strictly; never triggers Paper/Live auto-execution.
+    """
+
+    signal_id: str = Field(default_factory=new_sniper_id)
+    symbol: str
+    timeframe: str  # '1m' | '3m' | '5m'
+    # 'SFP_LIQUIDITY_SWEEP' | 'VWAP_EMA9_PULLBACK' | 'MICRO_FLUSH_RECLAIM'
+    # 'FUNDING_COUNTDOWN_REBOUND' | 'VOLATILITY_SQUEEZE_BREAKOUT' | 'SESSION_ORB_BREAKOUT'
+    # 'BTC_LEADER_ALT_LAGGARD' | 'CVD_ABSORPTION_REVERSAL' | 'VWAP_STRUCTURE_BREAKOUT'
+    # 'BREAK_AND_RETEST_FLIP' | 'FVG_VWAP_MITIGATION' | 'VALUE_AREA_FAILED_AUCTION'
+    # 'OI_TRAPPED_SQUEEZE_CASCADE'
+    setup_name: str
+    side: str  # 'LONG' | 'SHORT'
+
+    entry_low: float
+    entry_high: float
+    max_chase_price: float
+    stop_loss: float
+    tp1: float
+    tp2: float
+
+    ttl_seconds: int = Field(default=120, ge=30, le=600)
+    time_exit_minutes: int = Field(default=12, ge=3, le=60)
+    suggested_leverage: float = Field(default=10.0, ge=1.0, le=20.0)
+    risk_pct: float = Field(default=0.35, gt=0.0, le=1.0)
+    confidence_score: float = Field(default=0.65, ge=0.0, le=1.0)
+    created_at: datetime = Field(default_factory=utc_now)
+
+    # Helpful display & sizing metadata (all defaulted for full forward compatibility)
+    sl_distance_pct: float = 0.0
+    tp1_distance_pct: float = 0.0
+    tp2_distance_pct: float = 0.0
+    rr_tp1: float = 0.0
+    rr_tp2: float = 0.0
+    suggested_notional_usd: float = 0.0
+    suggested_margin_usd: float = 0.0
+    mexc_ref_price: Optional[float] = None
+    btc_15m_zscore: float = 0.0
+    btc_shock_state: str = "calm"
+    obi: float = 0.0
+    session_label: str = "STANDARD"
+    reasons: List[str] = Field(default_factory=list)
+
+    # V2 Autonomous A+ Only & Intelligence metadata (all safely defaulted)
+    grade: str = "B"  # 'A+' | 'A' | 'B' | 'REJECTED'
+    confluence_score: float = Field(default=0.0, ge=0.0, le=100.0)
+    passed_gates: List[str] = Field(default_factory=list)
+    failed_gates: List[str] = Field(default_factory=list)
+    news_status_vi: str = "Chưa bật lá chắn tin"
+    ai_verdict: Optional[str] = None  # 'APPROVE' | 'CAUTION' | 'REJECT' | None
+    ai_note_vi: Optional[str] = None
+    spot_perp_basis_bps: Optional[float] = None
+    funding_rate_8h: Optional[float] = None
+    liquidation_burst_usd: float = 0.0
+    # V2.6 Fast-Scalp Orderflow (MEXC 0% high-leverage quick TP1 70% @ 1.0R -> BE)
+    tp1_close_pct: int = Field(default=70, ge=30, le=90)
+    expected_tp1_roe_pct: float = 0.0
+    expected_tp2_roe_pct: float = 0.0
+    cvd_60s_usd: float = 0.0
+    cvd_buy_ratio_60s: float = 0.5
+    fast_scalp_profile: bool = True
+    # V2.7 Orthogonal Futures Filters (Open Interest Delta + Previous Day High/Low Liquidity)
+    oi_delta_5m_pct: Optional[float] = None
+    pdh_price: Optional[float] = None
+    pdl_price: Optional[float] = None
+
+
+class SniperTrackedOutcome(BaseModel):
+    """Real candle outcome of a previously emitted or shadow-tracked Sniper signal."""
+
+    signal_id: str
+    symbol: str
+    setup_name: str
+    timeframe: str
+    side: str
+    grade: str = "B"
+    confluence_score: float = 0.0
+    entry_mid: float
+    stop_loss: float
+    tp1: float
+    tp2: float
+    tp1_close_pct: int = 70
+    time_exit_minutes: int = 12
+    created_at: datetime
+    status: str = "PENDING"  # 'PENDING' | 'HIT_TP2' | 'HIT_TP1' | 'HIT_SL' | 'TIME_EXIT' | 'UNFILLED'
+    realized_r: Optional[float] = None
+    resolved_at: Optional[datetime] = None
+
+
+class SniperSetupStats(BaseModel):
+    """Per-setup empirical hit-rate and health status for autonomous self-filtering."""
+
+    setup_name: str
+    evaluated_count: int = 0
+    wins: int = 0
+    losses: int = 0
+    tp1_hits: int = 0
+    tp2_hits: int = 0
+    win_rate_pct: float = 0.0
+    avg_r: float = 0.0
+    healthy: bool = True
+    health_reason: str = "Đang thu thập dữ liệu (chưa đủ mẫu tối thiểu)"
+
+
+class SniperScorecard(BaseModel):
+    """Overall autonomous real hit-rate scorecard across all Sniper setups."""
+
+    total_tracked: int = 0
+    pending_count: int = 0
+    evaluated_count: int = 0
+    overall_win_rate_pct: float = 0.0
+    a_plus_win_rate_pct: float = 0.0
+    overall_avg_r: float = 0.0
+    suspended_setups: List[str] = Field(default_factory=list)
+    by_setup: Dict[str, SniperSetupStats] = Field(default_factory=dict)
+
+
+class APlusWaveResult(BaseModel):
+    """Result of the strict A+ Only autonomous filter wave."""
+
+    approved_signals: List[SniperSignal] = Field(default_factory=list)
+    rejected_signals: List[SniperSignal] = Field(default_factory=list)
+    total_scanned_candidates: int = 0
+    abstention_summary_vi: str = ""

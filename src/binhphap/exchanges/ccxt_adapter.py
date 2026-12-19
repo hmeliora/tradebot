@@ -1,0 +1,306 @@
+"""Async CCXT exchange adapter supporting MEXC, Bybit, Binance, OKX, and future Hyperliquid."""
+
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
+
+import ccxt.async_support as ccxt_async
+
+from binhphap.config.models import ExchangeFeeConfig
+from binhphap.core.domain import (
+    Candle,
+    FundingSnapshot,
+    MarketTicker,
+    OrderBookLevel,
+    OrderBookSnapshot,
+)
+from binhphap.core.enums import MarketType
+from binhphap.exchanges.base import ExchangeAdapter
+
+logger = logging.getLogger("binhphap.exchanges.ccxt")
+
+
+class CCXTExchangeAdapter(ExchangeAdapter):
+    """Rate-limited async CCXT wrapper separating Spot and Perpetual Futures markets cleanly."""
+
+    def __init__(
+        self,
+        name: str,
+        fee_config: ExchangeFeeConfig,
+        api_key: str = "",
+        api_secret: str = "",
+        passphrase: str = "",
+        timeout_ms: int = 8000,
+    ) -> None:
+        self._name = name
+        self._fee_config = fee_config
+        self._api_key = api_key
+        self._api_secret = api_secret
+        self._passphrase = passphrase
+        self._timeout_ms = timeout_ms
+        self._clients: Dict[MarketType, ccxt_async.Exchange] = {}
+        # Cache funding history (changes only every 1h-8h) to cut REST traffic by ~33%
+        self._funding_hist_cache: Dict[str, Tuple[float, List[float]]] = {}
+        self._funding_hist_ttl_seconds: float = 1800.0
+
+    @property
+    def has_credentials(self) -> bool:
+        return bool(self._api_key.strip() and self._api_secret.strip())
+
+    @property
+    def exchange_id(self) -> str:
+        return self._name
+
+    def _get_client(self, market_type: MarketType) -> ccxt_async.Exchange:
+        if market_type not in self._clients:
+            exchange_cls = getattr(ccxt_async, self._fee_config.ccxt_id)
+            default_type = "spot" if market_type == MarketType.SPOT else "swap"
+            params: Dict[str, object] = {
+                "enableRateLimit": True,
+                "rateLimit": self._fee_config.rate_limit_ms,
+                "timeout": self._timeout_ms,
+                "options": {"defaultType": default_type},
+            }
+            if self._api_key and self._api_secret:
+                params["apiKey"] = self._api_key
+                params["secret"] = self._api_secret
+                if self._passphrase:
+                    params["password"] = self._passphrase
+            self._clients[market_type] = exchange_cls(params)
+        return self._clients[market_type]
+
+    @staticmethod
+    def _format_symbol(symbol: str, market_type: MarketType) -> str:
+        if market_type == MarketType.FUTURES and ":USDT" not in symbol and symbol.endswith("/USDT"):
+            return f"{symbol}:USDT"
+        return symbol
+
+    async def fetch_ticker(self, symbol: str, market_type: MarketType) -> Optional[MarketTicker]:
+        if market_type == MarketType.SPOT and not self._fee_config.supports_spot:
+            return None
+        if market_type == MarketType.FUTURES and not self._fee_config.supports_futures:
+            return None
+
+        client = self._get_client(market_type)
+        ccxt_symbol = self._format_symbol(symbol, market_type)
+        try:
+            raw = await client.fetch_ticker(ccxt_symbol)
+            last = float(raw.get("last") or raw.get("close") or 0.0)
+            bid = float(raw.get("bid") or last or 0.0)
+            ask = float(raw.get("ask") or last or 0.0)
+            quote_vol = float(raw.get("quoteVolume") or 0.0)
+            if quote_vol <= 0.0 and raw.get("baseVolume") and last > 0.0:
+                quote_vol = float(raw["baseVolume"]) * last
+            return MarketTicker(
+                exchange=self._name,
+                symbol=symbol,
+                market_type=market_type,
+                last_price=last,
+                bid=bid,
+                ask=ask,
+                volume_24h_usd=max(0.0, quote_vol),
+            )
+        except Exception as exc:
+            logger.debug("fetch_ticker failed [%s %s %s]: %s", self._name, market_type.value, symbol, exc)
+            return None
+
+    async def fetch_orderbook(
+        self, symbol: str, market_type: MarketType, depth: int = 20
+    ) -> Optional[OrderBookSnapshot]:
+        if market_type == MarketType.SPOT and not self._fee_config.supports_spot:
+            return None
+        if market_type == MarketType.FUTURES and not self._fee_config.supports_futures:
+            return None
+
+        client = self._get_client(market_type)
+        ccxt_symbol = self._format_symbol(symbol, market_type)
+        try:
+            raw = await client.fetch_order_book(ccxt_symbol, limit=depth)
+            bids = [
+                OrderBookLevel(price=float(p), amount=float(a))
+                for p, a in raw.get("bids", [])[:depth]
+                if float(p) > 0.0 and float(a) > 0.0
+            ]
+            asks = [
+                OrderBookLevel(price=float(p), amount=float(a))
+                for p, a in raw.get("asks", [])[:depth]
+                if float(p) > 0.0 and float(a) > 0.0
+            ]
+            if not bids or not asks:
+                return None
+            return OrderBookSnapshot(
+                exchange=self._name,
+                symbol=symbol,
+                market_type=market_type,
+                bids=bids,
+                asks=asks,
+            )
+        except Exception as exc:
+            logger.debug("fetch_orderbook failed [%s %s %s]: %s", self._name, market_type.value, symbol, exc)
+            return None
+
+    async def fetch_funding(self, symbol: str) -> Optional[FundingSnapshot]:
+        if not self._fee_config.supports_futures:
+            return None
+
+        client = self._get_client(MarketType.FUTURES)
+        ccxt_symbol = self._format_symbol(symbol, MarketType.FUTURES)
+        try:
+            raw = await client.fetch_funding_rate(ccxt_symbol)
+            rate = float(raw.get("fundingRate") or 0.0)
+            next_ts_ms = raw.get("fundingTimestamp") or raw.get("nextFundingTimestamp")
+            next_dt = (
+                datetime.fromtimestamp(float(next_ts_ms) / 1000.0, tz=timezone.utc)
+                if next_ts_ms
+                else None
+            )
+            interval_hours = self._fee_config.default_funding_interval_hours
+            if raw.get("interval"):
+                raw_int = str(raw["interval"]).lower().replace("h", "")
+                if raw_int.isdigit() and 1 <= int(raw_int) <= 24:
+                    interval_hours = int(raw_int)
+
+            history: List[float] = []
+            now_mono = time.monotonic()
+            cached = self._funding_hist_cache.get(symbol)
+            if cached is not None and (now_mono - cached[0]) < self._funding_hist_ttl_seconds:
+                history = cached[1]
+            else:
+                try:
+                    if client.has.get("fetchFundingRateHistory"):
+                        hist_raw = await client.fetch_funding_rate_history(ccxt_symbol, limit=6)
+                        history = [float(item.get("fundingRate") or 0.0) for item in hist_raw]
+                        self._funding_hist_cache[symbol] = (now_mono, history)
+                except Exception:
+                    history = cached[1] if cached is not None else []
+
+            return FundingSnapshot(
+                exchange=self._name,
+                symbol=symbol,
+                funding_rate=rate,
+                interval_hours=interval_hours,
+                next_funding_time=next_dt,
+                historical_rates=history,
+            )
+        except Exception as exc:
+            logger.debug("fetch_funding failed [%s %s]: %s", self._name, symbol, exc)
+            return None
+
+    async def fetch_ohlcv(
+        self,
+        symbol: str,
+        timeframe: str,
+        limit: int = 300,
+        market_type: MarketType = MarketType.FUTURES,
+        since_ms: Optional[int] = None,
+    ) -> List[Candle]:
+        client = self._get_client(market_type)
+        ccxt_symbol = self._format_symbol(symbol, market_type)
+        try:
+            raw = await client.fetch_ohlcv(
+                ccxt_symbol,
+                timeframe=timeframe,
+                since=since_ms,
+                limit=limit,
+            )
+            candles: List[Candle] = []
+            for row in raw:
+                if len(row) < 6:
+                    continue
+                ts_ms, o, h, l, c, v = row[:6]
+                if float(o) <= 0.0 or float(h) <= 0.0 or float(l) <= 0.0 or float(c) <= 0.0:
+                    continue
+                candles.append(
+                    Candle(
+                        timestamp=datetime.fromtimestamp(float(ts_ms) / 1000.0, tz=timezone.utc),
+                        open=float(o),
+                        high=float(h),
+                        low=float(l),
+                        close=float(c),
+                        volume=max(0.0, float(v)),
+                    )
+                )
+            return candles
+        except Exception as exc:
+            logger.debug("fetch_ohlcv failed [%s %s %s]: %s", self._name, symbol, timeframe, exc)
+            return []
+
+    async def fetch_all_tickers_summary(
+        self, market_type: MarketType
+    ) -> Dict[str, Dict[str, float]]:
+        """Batch fetch all market tickers in 1 HTTP call for Stage-1 Dynamic Universe scanning."""
+        from binhphap.exchanges.universe_scanner import canonicalize_usdt_symbol
+
+        client = self._get_client(market_type)
+        if not client.has.get("fetchTickers"):
+            return {}
+        try:
+            raw = await client.fetch_tickers()
+            out: Dict[str, Dict[str, float]] = {}
+            for raw_sym, t in raw.items():
+                if not isinstance(t, dict):
+                    continue
+                sym = canonicalize_usdt_symbol(str(raw_sym))
+                if sym is None:
+                    continue
+                last = float(t.get("last") or t.get("close") or 0.0)
+                if last <= 0.0:
+                    continue
+                q_vol = float(t.get("quoteVolume") or 0.0)
+                if q_vol <= 0.0:
+                    b_vol = float(t.get("baseVolume") or 0.0)
+                    q_vol = b_vol * last
+                pct = float(t.get("percentage") or 0.0)
+                prev = out.get(sym)
+                if prev is None or q_vol > prev["volume_24h_usd"]:
+                    out[sym] = {
+                        "last_price": last,
+                        "volume_24h_usd": max(0.0, q_vol),
+                        "change_24h_pct": pct,
+                    }
+            return out
+        except Exception as exc:
+            logger.debug("fetch_all_tickers_summary failed [%s %s]: %s", self._name, market_type.value, exc)
+            return {}
+
+    async def fetch_all_funding_summary(self) -> Dict[str, Tuple[float, int]]:
+        """Batch fetch all futures funding rates in 1 HTTP call for Stage-1 ranking."""
+        from binhphap.exchanges.universe_scanner import canonicalize_usdt_symbol
+
+        client = self._get_client(MarketType.FUTURES)
+        if not client.has.get("fetchFundingRates"):
+            return {}
+        try:
+            raw = await client.fetch_funding_rates()
+            out: Dict[str, Tuple[float, int]] = {}
+            default_interval = self._fee_config.default_funding_interval_hours
+            for raw_sym, item in raw.items():
+                if not isinstance(item, dict):
+                    continue
+                sym = canonicalize_usdt_symbol(str(raw_sym))
+                if sym is None:
+                    continue
+                rate = item.get("fundingRate")
+                if rate is None:
+                    continue
+                interval_h = default_interval
+                if item.get("interval"):
+                    s_int = str(item["interval"]).lower().replace("h", "")
+                    if s_int.isdigit() and 1 <= int(s_int) <= 24:
+                        interval_h = int(s_int)
+                out[sym] = (float(rate), interval_h)
+            return out
+        except Exception as exc:
+            logger.debug("fetch_all_funding_summary failed [%s]: %s", self._name, exc)
+            return {}
+
+    async def close(self) -> None:
+        for client in self._clients.values():
+            try:
+                await client.close()
+            except Exception:
+                pass
+        self._clients.clear()

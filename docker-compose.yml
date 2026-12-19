@@ -1,0 +1,16 @@
+services:
+  binhphap:
+    build: .
+    container_name: binhphap-v2
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8000
+      DATABASE_PATH: /app/data/binhphap.db
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
