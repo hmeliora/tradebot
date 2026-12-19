@@ -317,6 +317,9 @@ class NewsMacroShield:
                     if allow_trade:
                         risk_level = "CAUTION"
                         size_cap = min(size_cap, 0.5)
+                        block_reasons.append(
+                            f"Thận trọng {norm_sym} ({item.category}): {item.ai_summary_vi or item.title[:65]}"
+                        )
 
             # Fresh Listing pump shield -> block SHORTing into a Binance/Upbit listing rocket!
             elif mentions_coin and item.category == "LISTING" and age_min <= global_shock_ttl_minutes:
@@ -331,6 +334,9 @@ class NewsMacroShield:
                 elif allow_trade:
                     risk_level = "CAUTION"
                     size_cap = min(size_cap, 0.7)
+                    block_reasons.append(
+                        f"Thận trọng {norm_sym} mới có tin niêm yết ({item.source})"
+                    )
 
             # Medium regulatory / coin warning -> caution
             elif mentions_coin and item.severity_score >= 6.5 and age_min <= global_shock_ttl_minutes:
@@ -353,10 +359,11 @@ class NewsMacroShield:
                 )
 
         # Build concise 1-line Vietnamese summary for Telegram / Web HUD
+        first_reason = block_reasons[0] if block_reasons else "Có cảnh báo tin tức biến động mạnh"
         if not allow_trade:
-            summary_vi = f"⛔ CHẶN BÃO TIN ({risk_level}): {block_reasons[0]}"
+            summary_vi = f"⛔ CHẶN BÃO TIN ({risk_level}): {first_reason}"
         elif risk_level == "CAUTION":
-            summary_vi = f"⚠️ THẬN TRỌNG TIN: {block_reasons[0]}"
+            summary_vi = f"⚠️ THẬN TRỌNG TIN: {first_reason}"
         elif next_event_title and next_event_mins is not None and next_event_mins > 0:
             hrs = next_event_mins / 60.0
             if hrs < 24.0:

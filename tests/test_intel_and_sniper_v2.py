@@ -1318,3 +1318,173 @@ def test_intel_shield_anti_spam_no_false_bnb_and_no_stale_delist_flood() -> None
         }
     )
     assert len(cc_items) == 1 and cc_items[0].category == "HACK_EXPLOIT" and "ETH/USDT" in cc_items[0].symbols_mentioned
+
+
+def test_permanent_winrate_ledger_immortal_across_5day_db_cleanup_and_report_api(tmp_path) -> None:
+    """Prove sniper_outcomes_ledger NEVER loses win-rate stats across 5-day DB cleanup & verify /api/sniper/report + CSV."""
+    from fastapi.testclient import TestClient
+
+    from binhphap.api.server import create_app
+    from binhphap.config.settings import AppConfig, EnvSettings
+    from binhphap.storage.sqlite_repo import SQLiteRepository
+
+    db_path = tmp_path / "immortal_winrate.db"
+    repo = SQLiteRepository(db_path)
+    repo.initialize()
+    now = datetime.now(timezone.utc)
+    old_10d = now - timedelta(days=10)
+    recent_1h = now - timedelta(hours=1)
+
+    # 1. Seed an OLD 10-day resolved signal (> 5-day cleanup window)
+    repo.save_sniper_signal(
+        {
+            "signal_id": "old_10d_tp2",
+            "symbol": "SOL/USDT",
+            "setup_name": "SFP_LIQUIDITY_SWEEP",
+            "side": "LONG",
+            "timeframe": "5m",
+            "confluence_score": 86.0,
+            "grade": "A+",
+            "entry_low": 150.0,
+            "entry_high": 150.2,
+            "stop_loss": 149.2,
+            "tp1": 151.0,
+            "tp2": 152.0,
+            "suggested_leverage": 12.0,
+            "created_at": old_10d.isoformat(),
+        },
+        dedup_window_minutes=0,
+    )
+    repo.update_sniper_signal_outcome(
+        "old_10d_tp2",
+        "HIT_TP2",
+        realized_r=1.18,
+        resolved_at=(old_10d + timedelta(minutes=8)).isoformat(),
+    )
+
+    # 2. Seed 10 HOT wins on FVG_VWAP_MITIGATION (including an S-Tier >=90 signal)
+    for i in range(10):
+        sid = f"hot_fvg_{i}"
+        t_open = (recent_1h - timedelta(minutes=15 * i)).isoformat()
+        t_close = (recent_1h - timedelta(minutes=15 * i - 6)).isoformat()
+        repo.save_permanent_outcome(
+            {
+                "signal_id": sid,
+                "symbol": "BTC/USDT" if i % 2 == 0 else "ETH/USDT",
+                "setup_name": "FVG_VWAP_MITIGATION",
+                "timeframe": "3m",
+                "side": "LONG",
+                "grade": "S" if i == 0 else "A+",
+                "confluence_score": 93.0 if i == 0 else 84.0,
+                "entry_mid": 95000.0,
+                "stop_loss": 94600.0,
+                "tp1": 95360.0,
+                "tp2": 95620.0,
+                "suggested_leverage": 15.0,
+                "sl_distance_pct": 0.42,
+                "status": "HIT_TP2" if i < 7 else "HIT_TP1",
+                "realized_r": 1.10 if i < 7 else 0.63,
+                "created_at": t_open,
+                "resolved_at": t_close,
+            }
+        )
+
+    # 3. Seed 8 weak/losing trades on SESSION_ORB_BREAKOUT -> must classify SUSPENDED
+    for i in range(8):
+        sid = f"weak_orb_{i}"
+        t_open = (old_10d - timedelta(hours=i + 1)).isoformat()
+        t_close = (old_10d - timedelta(hours=i + 1) + timedelta(minutes=9)).isoformat()
+        is_win = i < 2  # 25% WR -> SUSPENDED
+        repo.save_permanent_outcome(
+            {
+                "signal_id": sid,
+                "symbol": "DOGE/USDT",
+                "setup_name": "SESSION_ORB_BREAKOUT",
+                "timeframe": "5m",
+                "side": "SHORT",
+                "grade": "A",
+                "confluence_score": 73.0,
+                "entry_mid": 0.25,
+                "stop_loss": 0.252,
+                "tp1": 0.248,
+                "tp2": 0.246,
+                "suggested_leverage": 10.0,
+                "sl_distance_pct": 0.80,
+                "status": "HIT_TP1" if is_win else "HIT_SL",
+                "realized_r": 0.63 if is_win else -1.0,
+                "created_at": t_open,
+                "resolved_at": t_close,
+            }
+        )
+
+    # 4. Run 5-day DB cleanup! Old sniper_signals (>5d) MUST be pruned, while sniper_outcomes_ledger MUST stay 100% IMMORTAL!
+    rep_clean = repo.curate_and_prune_database(sniper_retention_days=5, run_vacuum=False)
+    assert rep_clean["deleted_by_table"]["sniper_signals"] == 1
+    assert repo.list_sniper_signals(min_score=70.0, limit=50) == []
+
+    immortal_rows = repo.list_permanent_outcomes(days=None, limit=100)
+    assert len(immortal_rows) == 19  # 1 + 10 + 8 = 19, ZERO rows lost!
+    assert any(r["signal_id"] == "old_10d_tp2" and r["status"] == "HIT_TP2" for r in immortal_rows)
+
+    # 5. Verify aggregated permanent report metrics
+    report = repo.build_permanent_winrate_report(days=None)
+    assert report["permanent_storage"] is True
+    assert report["overall"]["evaluated"] == 19
+    assert report["overall"]["wins"] == 13
+    assert report["overall"]["losses"] == 6
+    assert report["overall"]["profit_factor"] > 1.5
+    assert report["by_tier"]["S_TIER"]["evaluated"] == 1
+    assert report["by_tier"]["S_TIER"]["win_rate_pct"] == 100.0
+    assert len(report["by_setup"]) >= 16
+
+    by_setup_map = {x["setup_name"]: x for x in report["by_setup"]}
+    assert by_setup_map["FVG_VWAP_MITIGATION"]["evolution_status"] == "HOT"
+    assert by_setup_map["SESSION_ORB_BREAKOUT"]["evolution_status"] == "SUSPENDED"
+    assert by_setup_map["SFP_LIQUIDITY_SWEEP"]["evaluated"] == 1
+    assert len(report["equity_curve"]) == 19
+    assert len(report["by_hour_vn"]) >= 1
+    assert len(report["by_symbol"]) >= 3
+    repo.close()
+
+    # 6. Verify /api/sniper/report, /api/export/sniper-report.csv, & Telegram /report on the SAME reopened DB!
+    env = EnvSettings(
+        APP_ENV="dev",
+        EXECUTION_MODE="signal",
+        DATABASE_PATH=str(db_path),
+        DASHBOARD_API_TOKEN="secret-report-token",
+        ALLOW_SYNTHETIC_FALLBACK=False,
+        LIVE_TRADING_ENABLED=False,
+        TELEGRAM_ENABLED=False,
+        TELEGRAM_ALLOWED_USER_IDS="777",
+        AI_ENABLED=False,
+    )
+    app = create_app(AppConfig.load(env=env), enable_background_tasks=False)
+    try:
+        with TestClient(app) as client:
+            r_json = client.get("/api/sniper/report?days=0")
+            assert r_json.status_code == 200
+            body = r_json.json()
+            assert body["overall"]["evaluated"] == 19
+            assert body["by_tier"]["S_TIER"]["evaluated"] == 1
+
+            r_7d = client.get("/api/sniper/report?days=7")
+            assert r_7d.status_code == 200
+            assert r_7d.json()["overall"]["evaluated"] == 10  # Only recent 10 within 7d
+
+            r_csv = client.get("/api/export/sniper-report.csv?days=0")
+            assert r_csv.status_code == 200
+            assert "text/csv" in r_csv.headers.get("content-type", "")
+            assert "old_10d_tp2" in r_csv.text
+            assert "FVG_VWAP_MITIGATION" in r_csv.text
+
+        # Verify startup hydrated SniperHitRateTracker from permanent ledger + HOT bonus +8pt works!
+        plat = app.state.platform
+        bonus_pts, bonus_msg = plat.sniper_tracker.get_setup_score_bonus("FVG_VWAP_MITIGATION")
+        assert bonus_pts == 8.0 and "HOT" in bonus_msg
+        healthy, _ = plat.sniper_tracker.is_setup_healthy("SESSION_ORB_BREAKOUT")
+        assert healthy is False
+
+        tg_rep = asyncio.run(plat.telegram.handle_incoming_command(777, "/report"))
+        assert tg_rep is not None and "BÁO CÁO WIN-RATE VĨNH VIỄN" in tg_rep and "FVG_VWAP_MITIGATION" in tg_rep
+    finally:
+        app.state.platform.repo.close()

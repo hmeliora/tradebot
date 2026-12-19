@@ -146,3 +146,18 @@ class StorageRepository(ABC):
     ) -> bool:
         """Persist resolved TP/SL/TIME_EXIT/UNFILLED outcome into sniper_signals journal."""
         return False
+
+    # --- PERMANENT IMMORTAL Win-Rate Performance Ledger (NEVER deleted by 5-day DB cleanup) ---
+    def save_permanent_outcome(self, outcome_dict: Dict[str, object]) -> None:
+        """Upsert a Sniper signal outcome into the permanent win-rate ledger (never pruned)."""
+        return None
+
+    def list_permanent_outcomes(
+        self, days: Optional[int] = None, limit: int = 10000
+    ) -> List[Dict[str, object]]:
+        """List permanent win-rate ledger entries ordered newest first."""
+        return []
+
+    def build_permanent_winrate_report(self, days: Optional[int] = None) -> Dict[str, object]:
+        """Compute full per-strategy permanent win-rate analytics report."""
+        return {}

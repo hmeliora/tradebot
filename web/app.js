@@ -192,6 +192,13 @@ const state = {
     tickTimer: null,
     fetchSeq: 0,
   },
+  reportModal: {
+    open: false,
+    standalone: false,
+    days: 0,
+    loading: false,
+    data: null,
+  },
   inspector: {
     enabled: true, // Default ON: bot autonomously inspects 1 pair end-to-end before switching to the next
     busy: false,
@@ -532,6 +539,18 @@ const SNIPER_SETUP_EXPLAIN = {
   OI_TRAPPED_SQUEEZE_CASCADE: {
     name: "Bẫy Đòn Bẩy ΔOI & Ép Cắt Lỗ Dây Chuyền",
     why: "Giá quét đáy/đỉnh 10 nến kèm biến động ΔOI 5p cực đoan (nhốt đội FOMO hoặc quét thanh lý hàng loạt) và CVD đảo pha — ép cắt lỗ chạy nhanh 3–10 phút.",
+  },
+  WHALE_WALL_BOUNCE: {
+    name: "Tường Cá Mập L2 Đỡ Giá (Chống Spoof)",
+    why: "Giá tiếp cận vùng tường thanh khoản L2 thật (Bid/Ask Wall sâu đã được xác nhận bởi CVD khớp thật chống kê ảo) rồi bật nảy gọn với SL đặt ngay sau tường.",
+  },
+  STAT_BTC_ZSCORE_SNAPBACK: {
+    name: "Hồi Quy Thống Kê BTC Z-Score (Chống Dao Rơi)",
+    why: "Altcoin bị kéo lệch quá mức so với BTC (Z-Score cực trị) nhưng nến đã ổn định ngừng rơi & CVD bắt đầu gom lại — ăn nhịp đàn hồi thống kê về trung bình.",
+  },
+  DUAL_RSI_CVD_DIVERGENCE: {
+    name: "Phân Kỳ Kép RSI + CVD Khớp Thật",
+    why: "Giá tạo đáy/đỉnh mới nhưng đồng thời cả động lượng RSI lẫn dòng tiền khớp thật CVD đều tạo phân kỳ ngược chiều — xác suất đảo chiều ngắn hạn cao.",
   },
 };
 
@@ -4157,6 +4176,476 @@ function closeDedicatedSignalChart() {
   $("sniper-chart-modal")?.classList.add("hidden");
 }
 
+// ============================================================================
+// PERMANENT WIN-RATE REPORT SCREEN (IMMORTAL SQLITE LEDGER · 0 FPS STATIC)
+// ============================================================================
+function _evoStatusVi(code) {
+  const s = String(code || "COLLECTING").toUpperCase();
+  if (s === "HOT") return { text: "👑 HOT +8đ", cls: "pill-pass" };
+  if (s === "HEALTHY") return { text: "✅ KHỎE", cls: "pill-pass" };
+  if (s === "SUSPENDED") return { text: "⛔ TỰ KHÓA", cls: "pill-veto" };
+  return { text: "⏳ ĐANG HỌC", cls: "pill-warn" };
+}
+
+function _updateReportCsvLink(days) {
+  const a = $("btn-rep-csv");
+  if (!a) return;
+  const d = Number(days || 0);
+  a.href = `/api/export/sniper-report.csv?days=${d}`;
+  a.download = d > 0 ? `trade_pro_max_winrate_${d}d.csv` : "trade_pro_max_winrate_all.csv";
+}
+
+function _syncReportPeriodButtons(days) {
+  const target = String(Number(days || 0));
+  document.querySelectorAll("#rep-period-bar [data-rep-days]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.repDays === target);
+  });
+}
+
+async function openWinrateReportModal(standalone = false) {
+  state.reportModal.open = true;
+  state.reportModal.standalone = Boolean(standalone);
+  if (standalone) {
+    document.body.classList.add("standalone-report-mode");
+    $("btn-rep-popout")?.classList.add("hidden");
+    $("btn-rep-close")?.classList.add("hidden");
+  } else {
+    document.body.classList.remove("standalone-report-mode");
+    $("btn-rep-popout")?.classList.remove("hidden");
+    $("btn-rep-close")?.classList.remove("hidden");
+    $("report-modal-backdrop")?.classList.remove("hidden");
+  }
+  $("report-modal")?.classList.remove("hidden");
+  await loadWinrateReport(state.reportModal.days);
+}
+
+function closeWinrateReportModal() {
+  if (state.reportModal.standalone) return;
+  state.reportModal.open = false;
+  $("report-modal-backdrop")?.classList.add("hidden");
+  $("report-modal")?.classList.add("hidden");
+}
+
+async function loadWinrateReport(days = 0) {
+  const d = Math.max(0, Number(days || 0));
+  state.reportModal.days = d;
+  _syncReportPeriodButtons(d);
+  _updateReportCsvLink(d);
+
+  if (state.reportModal.loading) return;
+  state.reportModal.loading = true;
+  const upd = $("rep-updated-at");
+  if (upd) upd.textContent = "Đang tải từ SQLite vĩnh viễn...";
+  try {
+    const data = await apiFetch(`/api/sniper/report?days=${d}`);
+    state.reportModal.data = data;
+    renderWinrateReport(data);
+  } catch (err) {
+    if (upd) upd.textContent = `Lỗi tải báo cáo: ${err.message}`;
+    showToast(`Lỗi tải báo cáo tỷ lệ thắng: ${err.message}`);
+  } finally {
+    state.reportModal.loading = false;
+  }
+}
+
+function drawReportEquityCurve(points) {
+  const canvas = $("rep-equity-canvas");
+  if (!canvas) return;
+  const wrap = canvas.parentElement;
+  const rect = wrap ? wrap.getBoundingClientRect() : { width: 760, height: 190 };
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const w = Math.max(320, Math.round(rect.width || 760));
+  const h = Math.max(150, Math.round(rect.height || 190));
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const dark = state.theme === "dark";
+  ctx.fillStyle = dark ? "#070D1D" : "#F8FAFC";
+  ctx.fillRect(0, 0, w, h);
+
+  const pts = Array.isArray(points) ? points : [];
+  if (!pts.length) {
+    ctx.strokeStyle = dark ? "rgba(148,163,184,0.22)" : "rgba(100,116,139,0.25)";
+    ctx.setLineDash([5, 5]);
+    ctx.beginPath();
+    ctx.moveTo(46, h / 2);
+    ctx.lineTo(w - 20, h / 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = dark ? "#94A3B8" : "#64748B";
+    ctx.font = "600 11.5px 'JetBrains Mono', monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(
+      "Chưa có lệnh đã chấm TP/SL — Đường cong R tích lũy vĩnh viễn sẽ tự vẽ khi kèo đầu tiên đóng.",
+      w / 2,
+      h / 2 - 10
+    );
+    ctx.textAlign = "left";
+    return;
+  }
+
+  const series = [{ idx: 0, cum_r: 0, status: "START" }, ...pts];
+  const vals = series.map((p) => Number(p.cum_r || 0));
+  const rawMin = Math.min(0, ...vals);
+  const rawMax = Math.max(0.5, ...vals);
+  const span = Math.max(0.5, rawMax - rawMin);
+  const minY = rawMin - span * 0.14;
+  const maxY = rawMax + span * 0.14;
+  const pad = { l: 50, r: 18, t: 18, b: 24 };
+  const plotW = Math.max(40, w - pad.l - pad.r);
+  const plotH = Math.max(40, h - pad.t - pad.b);
+  const mapX = (i) => pad.l + (i / Math.max(1, series.length - 1)) * plotW;
+  const mapY = (v) => pad.t + (1 - (v - minY) / Math.max(1e-6, maxY - minY)) * plotH;
+
+  // Horizontal grid + 0.0R zero line
+  const gridSteps = 4;
+  ctx.font = "500 10px 'JetBrains Mono', monospace";
+  for (let g = 0; g <= gridSteps; g += 1) {
+    const val = minY + (g / gridSteps) * (maxY - minY);
+    const y = mapY(val);
+    ctx.strokeStyle = dark ? "rgba(148,163,184,0.10)" : "rgba(15,23,42,0.08)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pad.l, y);
+    ctx.lineTo(w - pad.r, y);
+    ctx.stroke();
+    ctx.fillStyle = dark ? "#94A3B8" : "#64748B";
+    ctx.fillText(`${val >= 0 ? "+" : ""}${val.toFixed(1)}R`, 6, y + 3.5);
+  }
+
+  const zeroY = mapY(0);
+  ctx.save();
+  ctx.strokeStyle = dark ? "rgba(148,163,184,0.45)" : "rgba(71,85,105,0.45)";
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath();
+  ctx.moveTo(pad.l, zeroY);
+  ctx.lineTo(w - pad.r, zeroY);
+  ctx.stroke();
+  ctx.restore();
+
+  const lastR = vals[vals.length - 1];
+  const lineColor = lastR >= 0 ? (dark ? "#34D399" : "#059669") : (dark ? "#FB7185" : "#E11D48");
+  const fillGrad = ctx.createLinearGradient(0, pad.t, 0, h - pad.b);
+  fillGrad.addColorStop(0, lastR >= 0 ? "rgba(52,211,153,0.26)" : "rgba(251,113,133,0.24)");
+  fillGrad.addColorStop(1, "rgba(52,211,153,0.0)");
+
+  ctx.beginPath();
+  series.forEach((p, i) => {
+    const x = mapX(i);
+    const y = mapY(Number(p.cum_r || 0));
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.lineTo(mapX(series.length - 1), zeroY);
+  ctx.lineTo(mapX(0), zeroY);
+  ctx.closePath();
+  ctx.fillStyle = fillGrad;
+  ctx.fill();
+
+  ctx.beginPath();
+  series.forEach((p, i) => {
+    const x = mapX(i);
+    const y = mapY(Number(p.cum_r || 0));
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = lineColor;
+  ctx.lineWidth = 2.2;
+  ctx.stroke();
+
+  if (series.length <= 90) {
+    for (let i = 1; i < series.length; i += 1) {
+      const p = series[i];
+      const x = mapX(i);
+      const y = mapY(Number(p.cum_r || 0));
+      const rVal = Number(p.r || 0);
+      ctx.beginPath();
+      ctx.arc(x, y, 2.7, 0, Math.PI * 2);
+      ctx.fillStyle = rVal > 0 ? "#34D399" : rVal < 0 ? "#FB7185" : "#F59E0B";
+      ctx.fill();
+    }
+  }
+
+  ctx.fillStyle = dark ? "#94A3B8" : "#64748B";
+  ctx.fillText("Lệnh #1", pad.l, h - 7);
+  const endLbl = `Lệnh #${pts.length} · ${lastR >= 0 ? "+" : ""}${lastR.toFixed(2)}R`;
+  ctx.textAlign = "right";
+  ctx.fillStyle = lineColor;
+  ctx.fillText(endLbl, w - pad.r, h - 7);
+  ctx.textAlign = "left";
+}
+
+function renderWinrateReport(data) {
+  if (!data) return;
+  const ov = data.overall || {};
+  const tiers = data.by_tier || {};
+  const setups = Array.isArray(data.by_setup) ? data.by_setup : [];
+  const curve = Array.isArray(data.equity_curve) ? data.equity_curve : [];
+  const hours = Array.isArray(data.by_hour_vn) ? data.by_hour_vn : [];
+  const syms = Array.isArray(data.by_symbol) ? data.by_symbol : [];
+  const bots = Array.isArray(data.autobot_strategies) ? data.autobot_strategies : [];
+  const recent = Array.isArray(data.recent_resolved) ? data.recent_resolved : [];
+
+  const daysLbl = Number(data.days || 0) > 0 ? `${data.days} ngày gần nhất` : "Toàn thời gian (Vĩnh viễn)";
+  if ($("rep-updated-at")) {
+    $("rep-updated-at").textContent = `${daysLbl} · Cập nhật ${fmtVnClock(data.generated_at)} VN`;
+  }
+
+  // 1. 6 Hero KPI Cards
+  const kpiHost = $("rep-kpi-grid");
+  if (kpiHost) {
+    clear(kpiHost);
+    const evalN = Number(ov.evaluated || 0);
+    const wr = Number(ov.win_rate_pct || 0);
+    const totR = Number(ov.total_r || 0);
+    const avgR = Number(ov.avg_r || 0);
+    const pf = Number(ov.profit_factor || 0);
+    const roe = Number(ov.avg_roe_pct || 0);
+
+    const makeKpi = (lbl, valTxt, valCls, subTxt) => {
+      const card = el("div", "rep-kpi-card");
+      card.appendChild(el("span", "rep-kpi-lbl", lbl));
+      card.appendChild(el("strong", `rep-kpi-val ${valCls || ""}`, valTxt));
+      if (subTxt) card.appendChild(el("span", "rep-kpi-sub", subTxt));
+      return card;
+    };
+
+    kpiHost.appendChild(
+      makeKpi(
+        "Win-Rate Tổng",
+        evalN > 0 ? `${wr.toFixed(1)}%` : "—",
+        evalN > 0 ? (wr >= 60 ? "pos" : wr < 50 ? "neg" : "warn") : "",
+        evalN > 0 ? `${ov.wins || 0} thắng / ${ov.losses || 0} thua` : "Chờ lệnh đầu tiên đóng"
+      )
+    );
+    kpiHost.appendChild(
+      makeKpi(
+        "Tổng R Tích Lũy",
+        `${totR >= 0 ? "+" : ""}${totR.toFixed(2)}R`,
+        totR > 0 ? "pos" : totR < 0 ? "neg" : "",
+        `Avg ${avgR >= 0 ? "+" : ""}${avgR.toFixed(2)}R · ROE TB ${roe >= 0 ? "+" : ""}${roe.toFixed(1)}%`
+      )
+    );
+    kpiHost.appendChild(
+      makeKpi(
+        "Profit Factor",
+        evalN > 0 ? pf.toFixed(2) : "—",
+        pf >= 1.5 ? "pos" : pf > 0 && pf < 1.0 ? "neg" : "warn",
+        `TP2: ${ov.tp2_hits || 0} · TP1: ${ov.tp1_hits || 0} · SL: ${ov.sl_hits || 0} · Hết giờ: ${ov.time_exits || 0}`
+      )
+    );
+    kpiHost.appendChild(
+      makeKpi(
+        "Quy Mô Sổ Vĩnh Viễn",
+        `${evalN} đã chấm`,
+        "q-accent",
+        `${ov.pending || 0} đang chạy · ${ov.unfilled || 0} không khớp · Tổng ${ov.total_tracked || 0}`
+      )
+    );
+
+    const tierCard = el("div", "rep-kpi-card");
+    tierCard.appendChild(el("span", "rep-kpi-lbl", "Win-Rate Theo Hạng"));
+    const tierList = el("div", "rep-tier-row");
+    [
+      ["💎 S-Tier (≥90đ)", tiers.S_TIER],
+      ["🏆 A+ (80–89đ)", tiers.A_PLUS],
+      ["🔥 A (70–79đ)", tiers.A_70_79],
+    ].forEach(([lbl, obj]) => {
+      const n = Number(obj?.evaluated || 0);
+      const tWr = Number(obj?.win_rate_pct || 0);
+      const tR = Number(obj?.total_r || 0);
+      tierList.appendChild(
+        el(
+          "div",
+          n > 0 ? (tWr >= 60 ? "pos" : tWr < 50 ? "neg" : "warn") : "rep-sub",
+          n > 0 ? `${lbl}: ${tWr.toFixed(0)}% (${n} · ${tR >= 0 ? "+" : ""}${tR.toFixed(1)}R)` : `${lbl}: 0 kèo`
+        )
+      );
+    });
+    tierCard.appendChild(tierList);
+    kpiHost.appendChild(tierCard);
+
+    kpiHost.appendChild(
+      makeKpi(
+        "Chuỗi Thắng / Thua",
+        `+${ov.max_win_streak || 0} / -${ov.max_loss_streak || 0}`,
+        (ov.max_win_streak || 0) >= (ov.max_loss_streak || 0) ? "pos" : "warn",
+        "Bất tử qua chu kỳ dọn DB 5 ngày"
+      )
+    );
+  }
+
+  // 2. Static 0-FPS Equity Curve
+  if ($("rep-equity-meta")) {
+    $("rep-equity-meta").textContent = curve.length
+      ? `${curve.length} lệnh đã chấm · Đỉnh hiện tại ${Number(ov.total_r || 0) >= 0 ? "+" : ""}${Number(ov.total_r || 0).toFixed(2)}R`
+      : "Chưa có lệnh đã chấm · Tự vẽ ngay khi lệnh đóng TP/SL";
+  }
+  drawReportEquityCurve(curve);
+
+  // 3. Full 16-Strategy Permanent Leaderboard
+  const tbody = $("rep-setup-tbody");
+  if (tbody) {
+    clear(tbody);
+    const hotN = setups.filter((s) => s.evolution_status === "HOT").length;
+    const healthyN = setups.filter((s) => s.evolution_status === "HEALTHY").length;
+    const suspN = setups.filter((s) => s.evolution_status === "SUSPENDED").length;
+    if ($("rep-setup-summary")) {
+      $("rep-setup-summary").textContent = `${setups.length} chiến lược · 👑 ${hotN} HOT · ✅ ${healthyN} KHỎE · ⛔ ${suspN} TỰ KHÓA`;
+    }
+
+    setups.forEach((s, idx) => {
+      const n = Number(s.evaluated || 0);
+      const pend = Number(s.pending || 0);
+      const wr = Number(s.win_rate_pct || 0);
+      const avgR = Number(s.avg_r || 0);
+      const totR = Number(s.total_r || 0);
+      const pf = Number(s.profit_factor || 0);
+      const info = explainSniperSetup(s.setup_name);
+      const evo = _evoStatusVi(s.evolution_status);
+
+      const tr = el("tr", n === 0 && pend === 0 ? "rep-row-dim" : "");
+      tr.appendChild(el("td", "", String(idx + 1)));
+
+      const nameTd = el("td");
+      nameTd.appendChild(el("span", "rep-setup-name", info.name));
+      nameTd.appendChild(el("span", "rep-setup-code", s.setup_name));
+      tr.appendChild(nameTd);
+
+      tr.appendChild(el("td", "num", pend > 0 ? `${n} (+${pend} chạy)` : String(n)));
+      tr.appendChild(el("td", "num pos", `${s.tp2_hits || 0} / ${s.tp1_hits || 0}`));
+      tr.appendChild(el("td", "num neg", `${s.sl_hits || 0} / ${s.time_exits || 0}`));
+
+      const wrTd = el("td");
+      const wrWrap = el("div", "rep-wr-cell");
+      const track = el("div", "rep-wr-track");
+      const fill = el("div", `rep-wr-fill${wr < 50 ? " wr-low" : wr < 62 ? " wr-mid" : ""}`);
+      fill.style.width = `${n > 0 ? Math.max(4, Math.min(100, wr)).toFixed(0) : 0}%`;
+      track.appendChild(fill);
+      wrWrap.appendChild(track);
+      wrWrap.appendChild(el("strong", n > 0 ? (wr >= 60 ? "pos" : wr < 50 ? "neg" : "warn") : "rep-sub", n > 0 ? `${wr.toFixed(1)}%` : "—"));
+      wrTd.appendChild(wrWrap);
+      tr.appendChild(wrTd);
+
+      tr.appendChild(el("td", `num ${n > 0 ? (avgR >= 0 ? "pos" : "neg") : ""}`, n > 0 ? `${avgR >= 0 ? "+" : ""}${avgR.toFixed(2)}R` : "—"));
+      tr.appendChild(el("td", `num ${n > 0 ? (totR >= 0 ? "pos" : "neg") : ""}`, n > 0 ? `${totR >= 0 ? "+" : ""}${totR.toFixed(2)}R` : "—"));
+      tr.appendChild(el("td", "num", n > 0 ? pf.toFixed(2) : "—"));
+
+      const evoTd = el("td");
+      evoTd.appendChild(el("span", `lux-pill ${evo.cls}`, n < 8 ? `⏳ HỌC (${n}/8)` : evo.text));
+      tr.appendChild(evoTd);
+
+      tbody.appendChild(tr);
+    });
+  }
+
+  // 4. Golden Hours (VN 00h–23h)
+  const hrHost = $("rep-hours-host");
+  if (hrHost) {
+    clear(hrHost);
+    if (!hours.length) {
+      hrHost.appendChild(
+        el(
+          "div",
+          "rep-empty-banner",
+          "Chưa đủ dữ liệu giờ vàng. Khi các kèo ≥70đ được tự chấm TP/SL, bảng sẽ tự lọc ra các khung giờ Việt Nam (00h–23h) có tỷ lệ thắng cao nhất và giờ hay dính bẫy nhất."
+        )
+      );
+    } else {
+      const sortedH = [...hours].sort((a, b) => Number(b.total_r || 0) - Number(a.total_r || 0));
+      const bestH = sortedH[0];
+      if ($("rep-hours-meta") && bestH) {
+        $("rep-hours-meta").textContent = `Giờ vàng nhất: ${String(bestH.hour_vn).padStart(2, "0")}h VN (${Number(bestH.win_rate_pct).toFixed(0)}% · ${Number(bestH.total_r) >= 0 ? "+" : ""}${Number(bestH.total_r).toFixed(2)}R)`;
+      }
+      sortedH.forEach((h) => {
+        const wr = Number(h.win_rate_pct || 0);
+        const totR = Number(h.total_r || 0);
+        const row = el("div", "rep-insight-row");
+        const hh = `${String(h.hour_vn).padStart(2, "0")}:00–${String(h.hour_vn).padStart(2, "0")}:59 VN`;
+        row.appendChild(el("span", "", `${totR > 0 && wr >= 60 ? "🌟 " : totR < 0 ? "⚠ " : ""}${hh} (${h.evaluated} kèo)`));
+        row.appendChild(
+          el(
+            "strong",
+            totR >= 0 ? "pos" : "neg",
+            `WR ${wr.toFixed(0)}% · ${totR >= 0 ? "+" : ""}${totR.toFixed(2)}R`
+          )
+        );
+        hrHost.appendChild(row);
+      });
+    }
+  }
+
+  // 5. Top Symbols + Auto-Bot Permanent Strategies
+  const symHost = $("rep-symbols-host");
+  if (symHost) {
+    clear(symHost);
+    if (!syms.length) {
+      symHost.appendChild(el("div", "rep-empty-banner", "Chưa có thống kê theo cặp coin — sẽ tự cập nhật sau khi có lệnh đã chấm."));
+    } else {
+      syms.slice(0, 10).forEach((s) => {
+        const totR = Number(s.total_r || 0);
+        const wr = Number(s.win_rate_pct || 0);
+        const row = el("div", "rep-insight-row");
+        row.appendChild(el("span", "", `${totR >= 0 ? "🟢 " : "🔴 "}${s.symbol} (${s.evaluated} kèo · ${s.wins}W/${s.losses}L)`));
+        row.appendChild(el("strong", totR >= 0 ? "pos" : "neg", `WR ${wr.toFixed(0)}% · ${totR >= 0 ? "+" : ""}${totR.toFixed(2)}R`));
+        symHost.appendChild(row);
+      });
+    }
+  }
+
+  const botHost = $("rep-autobot-host");
+  if (botHost) {
+    clear(botHost);
+    if (!bots.length) {
+      botHost.appendChild(el("div", "rep-sub", "Chưa có lệnh đóng của Auto-Bot (Funding / Chênh / Sóng H1 / Lướt M5 / Đảo Chiều)."));
+    } else {
+      bots.forEach((b) => {
+        const pnl = Number(b.net_pnl_usd || 0);
+        const row = el("div", "rep-insight-row");
+        row.appendChild(el("span", "", `${STRATEGY_VI[b.strategy_kind] || b.strategy_kind} (${b.evaluated} lệnh · ${b.wins}W/${b.losses}L)`));
+        row.appendChild(el("strong", pnl >= 0 ? "pos" : "neg", `WR ${Number(b.win_rate_pct || 0).toFixed(0)}% · ${fmtSignedUsd(pnl)}`));
+        botHost.appendChild(row);
+      });
+    }
+  }
+
+  // 6. Recent 30 Resolved Signals
+  const recHost = $("rep-recent-host");
+  if ($("rep-recent-count")) $("rep-recent-count").textContent = `${recent.length} kèo đã chấm`;
+  if (recHost) {
+    clear(recHost);
+    if (!recent.length) {
+      recHost.appendChild(
+        el(
+          "div",
+          "rep-empty-banner",
+          "Sổ vĩnh viễn sniper_outcomes_ledger đã bật & bất tử qua chu kỳ dọn DB 5 ngày. Ngay khi các kèo ≥70đ chạm TP1 / TP2 / SL / Hết giờ, kết quả sẽ ghi vĩnh viễn tại đây."
+        )
+      );
+    } else {
+      recent.forEach((r) => {
+        const info = explainSniperSetup(r.setup_name);
+        const out = viSniperOutcome(r.status, r.realized_r);
+        const rv = Number(r.realized_r || 0);
+        const gradeTxt = String(r.grade || "A");
+        const gradeIcon = gradeTxt === "S" ? "💎" : gradeTxt === "A+" ? "🏆" : "🔥";
+        const row = el("div", "rep-recent-row");
+        const left = el(
+          "span",
+          "",
+          `${fmtVnDateTime(r.resolved_at || r.created_at)} · ${gradeIcon} ${r.symbol} ${viSide(r.side)} (${String(r.timeframe || "5m").toUpperCase()}) · ${info.name} · ${Math.round(Number(r.confluence_score || 0))}đ`
+        );
+        const right = el("span", `lux-pill ${out ? out.cls : (rv >= 0 ? "pill-pass" : "pill-veto")}`, out ? out.text : `${rv >= 0 ? "+" : ""}${rv.toFixed(2)}R`);
+        row.appendChild(left);
+        row.appendChild(right);
+        recHost.appendChild(row);
+      });
+    }
+  }
+}
+
 function drawPayoffProjection(opp) {
   const canvas = $("payoff-canvas");
   if (!canvas || !opp) return;
@@ -5136,8 +5625,10 @@ function renderSniperDeck() {
   }
   signals.forEach((sig) => {
     const score = Math.round(Number(sig.confluence_score || 0));
-    const isRejected = String(sig.grade || "").toUpperCase() === "REJECTED";
-    const isAPlus = !isRejected && (sig.is_a_plus || score >= 80);
+    const gradeUp = String(sig.grade || "").toUpperCase();
+    const isRejected = gradeUp === "REJECTED";
+    const isSTier = !isRejected && (gradeUp === "S" || score >= 90);
+    const isAPlus = !isRejected && !isSTier && (sig.is_a_plus || score >= 80);
     const isLong = String(sig.side || "").toLowerCase() === "long";
     const setupInfo = explainSniperSetup(sig.setup_name);
     const outcome = viSniperOutcome(sig.outcome_status, sig.realized_r);
@@ -5145,13 +5636,13 @@ function renderSniperDeck() {
 
     const row = el("div", `ladder-row${selected && sig.signal_id === selected.signal_id ? " selected" : ""}`);
     const left = el("div");
-    const icon = isAPlus ? "🏆" : isRejected ? "🛑" : "🔥";
+    const icon = isSTier ? "💎" : isAPlus ? "🏆" : isRejected ? "🛑" : "🔥";
     const symLine = el("div", "lr-sym mono", `${icon} ${sig.symbol} · ${viSide(sig.side)}`);
     symLine.appendChild(
       el(
         "span",
-        `lux-pill ${isRejected ? "pill-veto" : isAPlus ? (isLong ? "pill-pass" : "pill-veto") : "pill-warn"}`,
-        `${isAPlus ? "A+" : isRejected ? "AI CHẶN" : "≥70đ"} · ${score}đ · ${String(sig.timeframe || "5m").toUpperCase()}`
+        `lux-pill ${isRejected ? "pill-veto" : (isSTier || isAPlus) ? (isLong ? "pill-pass" : "pill-veto") : "pill-warn"}`,
+        `${isSTier ? "S-TIER" : isAPlus ? "A+" : isRejected ? "AI CHẶN" : "≥70đ"} · ${score}đ · ${String(sig.timeframe || "5m").toUpperCase()}`
       )
     );
     if (outcome) {
@@ -5295,16 +5786,19 @@ function renderSniperDeck() {
     );
   } else if (sel) {
     const score = Math.round(Number(sel.confluence_score || 0));
-    const isRejected = String(sel.grade || "").toUpperCase() === "REJECTED";
-    const isAPlus = !isRejected && (sel.is_a_plus || score >= 80);
+    const gradeUp = String(sel.grade || "").toUpperCase();
+    const isRejected = gradeUp === "REJECTED";
+    const isSTier = !isRejected && (gradeUp === "S" || score >= 90);
+    const isAPlus = !isRejected && !isSTier && (sel.is_a_plus || score >= 80);
     const setupInfo = explainSniperSetup(sel.setup_name);
     const outcome = viSniperOutcome(sel.outcome_status, sel.realized_r);
     const createdClock = sel.created_at ? `${fmtVnClock(sel.created_at)} VN` : "";
 
-    const badgePrefix = isAPlus ? "🏆 CHỐT A+" : isRejected ? "🛑 ≥70đ (AI CẢNH BÁO)" : "🔥 KÈO MẠNH ≥70đ";
+    const badgePrefix = isSTier ? "💎 SIÊU KÈO S-TIER" : isAPlus ? "🏆 CHỐT A+" : isRejected ? "🛑 ≥70đ (AI CẢNH BÁO)" : "🔥 KÈO MẠNH ≥70đ";
     $("sn-detail-title").textContent = `${badgePrefix} · ${sel.symbol} ${viSide(sel.side)}`;
     $("sn-detail-sub").textContent =
       `${setupInfo.name} (${String(sel.timeframe || "5m").toUpperCase()}) · ${score}/100đ` +
+      `${sel.regime_label ? ` · ${sel.regime_label}` : ""}` +
       `${createdClock ? ` · Lúc ${createdClock}` : ""}${outcome ? ` · ${outcome.text}` : ""}`;
     $("sn-detail-lev").textContent = `${sel.suggested_leverage}× ISO`;
 
@@ -5318,11 +5812,21 @@ function renderSniperDeck() {
     barRow.appendChild(plotBtn);
     const tierNote = el(
       "span",
-      `lux-pill mono ${isAPlus ? "pill-pass" : isRejected ? "pill-veto" : "pill-warn"}`,
-      isAPlus ? "Đã đủ chuẩn bắn Tele" : isRejected ? "AI phản biện chặn" : "70–79đ (Xem & tự quyết)"
+      `lux-pill mono ${(isSTier || isAPlus) ? "pill-pass" : isRejected ? "pill-veto" : "pill-warn"}`,
+      isSTier
+        ? `💎 S-Tier · ${Math.max(1, Number(sel.confluent_schools_count || 1))} trường phái`
+        : isAPlus
+          ? "Đã đủ chuẩn bắn Tele"
+          : isRejected
+            ? "AI phản biện chặn"
+            : "70–79đ (Xem & tự quyết)"
     );
     barRow.appendChild(tierNote);
     detailHost.appendChild(barRow);
+    if (Array.isArray(sel.confluent_setups) && sel.confluent_setups.length > 1) {
+      const cfTxt = sel.confluent_setups.map((c) => explainSniperSetup(c).name).join(" + ");
+      detailHost.appendChild(el("div", "lr-meta mono pos", `💎 Đồng thuận ${sel.confluent_setups.length} bài: ${cfTxt}`));
+    }
 
     // 6-cell crystal-clear Entry / Max Chase / Hard SL / TP1 / TP2 / Time-Exit grid
     const kv = el("div", "sig-kv mono");
@@ -6249,6 +6753,9 @@ function toggleTheme() {
   if (STRATEGIES[state.strategy].deck === "arb" && state.arbChartMode === "payoff") {
     drawPayoffProjection(getSelectedOpp());
   }
+  if (state.reportModal.open && state.reportModal.data) {
+    drawReportEquityCurve(state.reportModal.data.equity_curve || []);
+  }
 }
 
 function connectWebSocket() {
@@ -6877,6 +7384,20 @@ function bindEvents() {
   });
   $("btn-refresh-audit").addEventListener("click", refreshAuditLogs);
 
+  // Permanent Win-Rate Report Screen controls (Overlay + Standalone Window)
+  $("btn-open-report")?.addEventListener("click", () => openWinrateReportModal(false));
+  $("btn-sniper-open-report")?.addEventListener("click", () => openWinrateReportModal(false));
+  $("btn-rep-close")?.addEventListener("click", closeWinrateReportModal);
+  $("report-modal-backdrop")?.addEventListener("click", closeWinrateReportModal);
+  $("btn-rep-refresh")?.addEventListener("click", () => loadWinrateReport(state.reportModal.days));
+  $("btn-rep-popout")?.addEventListener("click", () => {
+    const popup = window.open("/?view=report", "_blank", "width=1380,height=860");
+    if (!popup) showToast("Trình duyệt đang chặn cửa sổ mới — hãy cho phép popup cho 127.0.0.1.");
+  });
+  document.querySelectorAll("#rep-period-bar [data-rep-days]").forEach((btn) => {
+    btn.addEventListener("click", () => loadWinrateReport(Number(btn.dataset.repDays || 0)));
+  });
+
   // Dedicated Signal Chart Screen controls (Overlay + Popout Standalone Window)
   $("btn-scm-close")?.addEventListener("click", closeDedicatedSignalChart);
   $("sniper-modal-backdrop")?.addEventListener("click", closeDedicatedSignalChart);
@@ -6887,22 +7408,40 @@ function bindEvents() {
     window.open(
       `/?signal=${encodeURIComponent(sig.signal_id)}&view=signal`,
       "_blank",
-      "noopener,width=1380,height=840"
+      "width=1380,height=840"
     );
   });
   document.querySelectorAll("#scm-tf-bar [data-scm-tf]").forEach((btn) => {
     btn.addEventListener("click", () => loadDedicatedSignalChartCandles(btn.dataset.scmTf));
   });
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && state.signalModal.open && !state.signalModal.standalone) {
-      closeDedicatedSignalChart();
+    if (e.key === "Escape") {
+      if (state.reportModal.open && !state.reportModal.standalone) {
+        closeWinrateReportModal();
+        return;
+      }
+      if (state.signalModal.open && !state.signalModal.standalone) {
+        closeDedicatedSignalChart();
+      }
+    }
+  });
+  window.addEventListener("resize", () => {
+    if (state.reportModal.open && state.reportModal.data) {
+      drawReportEquityCurve(state.reportModal.data.equity_curve || []);
     }
   });
 }
 
 async function boot() {
-  // Standalone popout window mode (`/?signal=<id>&view=signal`): 100% fullscreen dedicated chart, 0% 3D GPU overhead!
+  // Standalone popout window mode (`/?view=report` or `/?signal=<id>&view=signal`): 100% fullscreen, 0% 3D GPU overhead!
   const urlParams = new URLSearchParams(window.location.search);
+  if (urlParams.get("view") === "report") {
+    state.lowGpuMode = true;
+    document.documentElement.setAttribute("data-effects", "sleep");
+    bindEvents();
+    await openWinrateReportModal(true);
+    return;
+  }
   if (urlParams.get("view") === "signal") {
     state.lowGpuMode = true;
     document.documentElement.setAttribute("data-effects", "sleep");

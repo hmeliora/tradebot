@@ -10,7 +10,7 @@
   <link
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
     rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=61" />
+  <link rel="stylesheet" href="/static/styles.css?v=67" />
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
     defer></script>
 </head>
@@ -70,6 +70,10 @@
           title="Tự động tắt hết hiệu ứng (0 FPS) khi bạn không xem; nhích chuột hoặc quay lại tab sẽ tự bật đẹp lại. Bấm để khóa tắt hẳn hiệu ứng.">✨ 3D Tự Động</button>
         <button id="btn-theme-toggle" class="lux-btn lux-btn-quantum" type="button"
           title="Chuyển Nền Tối 3D ↔ Nền Trắng">☀ Nền Trắng</button>
+        <button id="btn-open-report" class="lux-btn lux-btn-report" type="button"
+          title="Mở Màn Hình Báo Cáo Tỷ Lệ Thắng Vĩnh Viễn (16 chiến lược · Bất tử qua dọn DB 5 ngày)">
+          📊 Báo Cáo
+        </button>
         <button id="btn-open-drawer" class="lux-btn lux-btn-setup" type="button">
           ⚙ Cài Đặt <span id="drawer-pos-pill" class="mini-count mono">0</span>
         </button>
@@ -558,6 +562,8 @@
           </div>
 
           <div class="exec-btn-stack">
+            <button id="btn-sniper-open-report" class="lux-btn-sm btn-accent" type="button"
+              title="Xem bảng tỷ lệ thắng vĩnh viễn của đủ 16 bài, biểu đồ R & giờ vàng VN">📊 Xem Báo Cáo Tỷ Lệ Thắng Vĩnh Viễn</button>
             <button id="btn-sniper-toggle" class="btn-main" type="button">⚡ Bật Kênh Sniper Tự Động</button>
           </div>
         </div>
@@ -768,7 +774,104 @@
     </div>
   </section>
 
-  <script type="module" src="/static/app.js?v=66"></script>
+  <!-- =================================================================== -->
+  <!-- PERMANENT WIN-RATE REPORT SCREEN (IMMORTAL SQLITE LEDGER + POPOUT)  -->
+  <!-- =================================================================== -->
+  <div id="report-modal-backdrop" class="report-modal-backdrop hidden"></div>
+  <section id="report-modal" class="report-modal hidden" role="dialog" aria-modal="true"
+    aria-label="Màn hình báo cáo tỷ lệ thắng vĩnh viễn">
+    <header class="rep-head">
+      <div class="rep-title-group">
+        <h2 class="rep-title mono">📊 BÁO CÁO TỶ LỆ THẮNG VĨNH VIỄN</h2>
+        <span id="rep-immortal-badge" class="lux-pill pill-pass mono">🔒 LƯU VĨNH VIỄN · BẤT TỬ QUA DỌN DB 5 NGÀY</span>
+        <span id="rep-updated-at" class="rep-sub mono">Đang tải...</span>
+      </div>
+      <div class="rep-actions">
+        <div id="rep-period-bar" class="scm-tf-bar" role="group" aria-label="Khoảng thời gian báo cáo">
+          <button class="cm-btn active" data-rep-days="0" type="button">Vĩnh viễn</button>
+          <button class="cm-btn" data-rep-days="30" type="button">30 Ngày</button>
+          <button class="cm-btn" data-rep-days="7" type="button">7 Ngày</button>
+          <button class="cm-btn" data-rep-days="1" type="button">Hôm nay</button>
+        </div>
+        <button id="btn-rep-refresh" class="lux-btn-sm" type="button" title="Làm mới báo cáo từ sổ SQLite vĩnh viễn">↻ Tải lại</button>
+        <a id="btn-rep-csv" class="lux-btn-sm link-btn" href="/api/export/sniper-report.csv?days=0"
+          download="trade_pro_max_winrate_all.csv" title="Tải toàn bộ lịch sử chấm lệnh ra Excel/CSV">📥 Xuất CSV</a>
+        <button id="btn-rep-popout" class="lux-btn-sm btn-accent" type="button"
+          title="Mở thành cửa sổ độc lập (0% GPU 3D) để theo dõi song song">↗ Cửa Sổ Riêng</button>
+        <button id="btn-rep-close" class="lux-btn-sm" type="button">Đóng ✕</button>
+      </div>
+    </header>
+
+    <div id="rep-body" class="rep-body">
+      <div id="rep-kpi-grid" class="rep-kpi-grid mono"></div>
+
+      <article class="rep-card">
+        <div class="rep-card-head">
+          <h3 class="rep-card-title mono">📈 ĐƯỜNG CONG TĂNG TRƯỞNG R TÍCH LŨY (TĨNH 0 FPS)</h3>
+          <span id="rep-equity-meta" class="rep-sub mono">Chưa có lệnh đã chấm</span>
+        </div>
+        <div class="rep-canvas-wrap">
+          <canvas id="rep-equity-canvas" class="rep-equity-canvas"></canvas>
+        </div>
+      </article>
+
+      <article class="rep-card">
+        <div class="rep-card-head">
+          <h3 class="rep-card-title mono">🏆 BẢNG XẾP HẠNG TỶ LỆ THẮNG TỪNG CHIẾN LƯỢC (16 BÀI QUANT)</h3>
+          <span id="rep-setup-summary" class="rep-sub mono">—</span>
+        </div>
+        <div class="rep-table-wrap">
+          <table class="rep-table mono">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Chiến Lược</th>
+                <th class="num">Đã Chấm</th>
+                <th class="num">TP2 / TP1</th>
+                <th class="num">SL / Hết Giờ</th>
+                <th>Tỷ Lệ Thắng (Win-Rate)</th>
+                <th class="num">Avg R</th>
+                <th class="num">Tổng R</th>
+                <th class="num">PF</th>
+                <th>Tiến Hóa AI</th>
+              </tr>
+            </thead>
+            <tbody id="rep-setup-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <div class="rep-insights-grid">
+        <article class="rep-card">
+          <div class="rep-card-head">
+            <h3 class="rep-card-title mono">🕒 GIỜ VÀNG GIAO DỊCH (GIỜ VIỆT NAM 00H–23H)</h3>
+            <span id="rep-hours-meta" class="rep-sub mono">Theo giờ mở kèo (UTC+7)</span>
+          </div>
+          <div id="rep-hours-host" class="rep-insight-list mono"></div>
+        </article>
+
+        <article class="rep-card">
+          <div class="rep-card-head">
+            <h3 class="rep-card-title mono">🪙 TOP CẶP COIN THẮNG / THUA &amp; AUTO-BOT</h3>
+            <span id="rep-symbols-meta" class="rep-sub mono">Xếp theo Tổng R tích lũy</span>
+          </div>
+          <div id="rep-symbols-host" class="rep-insight-list mono"></div>
+          <div class="rep-sub-divider mono">🤖 AUTO-BOT (SỔ TRADE_TELEMETRY VĨNH VIỄN)</div>
+          <div id="rep-autobot-host" class="rep-insight-list mono"></div>
+        </article>
+      </div>
+
+      <article class="rep-card">
+        <div class="rep-card-head">
+          <h3 class="rep-card-title mono">📜 30 KÈO ĐÃ CHẤM GẦN NHẤT (LƯU VĨNH VIỄN TRONG SQLITE)</h3>
+          <span id="rep-recent-count" class="rep-sub mono">0 kèo</span>
+        </div>
+        <div id="rep-recent-host" class="rep-recent-list mono"></div>
+      </article>
+    </div>
+  </section>
+
+  <script type="module" src="/static/app.js?v=67"></script>
 </body>
 
 </html>

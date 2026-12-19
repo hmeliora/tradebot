@@ -151,6 +151,35 @@ class SQLiteRepository(StorageRepository):
                     ON sniper_signals(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_sniper_signals_dedup
                     ON sniper_signals(symbol, setup_name, side, created_at DESC);
+
+                -- PERMANENT IMMORTAL WIN-RATE LEDGER (NEVER PRUNED BY 5-DAY DB CLEANUP!)
+                CREATE TABLE IF NOT EXISTS sniper_outcomes_ledger (
+                    signal_id TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    setup_name TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    grade TEXT NOT NULL,
+                    confluence_score REAL NOT NULL,
+                    entry_mid REAL NOT NULL,
+                    stop_loss REAL NOT NULL,
+                    tp1 REAL NOT NULL,
+                    tp2 REAL NOT NULL,
+                    tp1_close_pct INTEGER NOT NULL DEFAULT 70,
+                    suggested_leverage REAL NOT NULL DEFAULT 10.0,
+                    sl_distance_pct REAL NOT NULL DEFAULT 0.0,
+                    time_exit_minutes INTEGER NOT NULL DEFAULT 12,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    realized_r REAL,
+                    estimated_roe_pct REAL,
+                    confluent_setups_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    resolved_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_outcomes_ledger_created
+                    ON sniper_outcomes_ledger(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_outcomes_ledger_setup
+                    ON sniper_outcomes_ledger(setup_name, status);
                 """
             )
             conn.commit()
@@ -566,6 +595,8 @@ class SQLiteRepository(StorageRepository):
                 "reflection_memories": _cnt("SELECT COUNT(*) FROM reflection_memories"),
                 "positions": _cnt("SELECT COUNT(*) FROM positions"),
                 "pending_orders": _cnt("SELECT COUNT(*) FROM pending_orders"),
+                "sniper_signals": _cnt("SELECT COUNT(*) FROM sniper_signals"),
+                "sniper_outcomes_ledger": _cnt("SELECT COUNT(*) FROM sniper_outcomes_ledger"),
             }
         size_bytes = 0
         if str(self._db_path) != ":memory:":
@@ -881,6 +912,7 @@ class SQLiteRepository(StorageRepository):
                             """,
                             (tf, round(score, 1), grade, json.dumps(payload, ensure_ascii=False), prev_id),
                         )
+                        self._upsert_permanent_ledger_row(conn, payload)
                         conn.commit()
                     return prev_id
 
@@ -907,6 +939,9 @@ class SQLiteRepository(StorageRepository):
                     json.dumps(payload, ensure_ascii=False),
                 ),
             )
+            conn.commit()
+            # Mirror into IMMORTAL permanent win-rate ledger (never deleted by 5-day cleanup!)
+            self._upsert_permanent_ledger_row(conn, payload)
             conn.commit()
             return sig_id
 
@@ -955,6 +990,7 @@ class SQLiteRepository(StorageRepository):
                 "UPDATE sniper_signals SET payload_json = ? WHERE signal_id = ?",
                 (json.dumps(payload, ensure_ascii=False), sid),
             )
+            self._upsert_permanent_ledger_row(conn, payload)
             conn.commit()
             return True
 
@@ -996,3 +1032,369 @@ class SQLiteRepository(StorageRepository):
                 except Exception:
                     continue
             return out
+
+    # --- PERMANENT IMMORTAL WIN-RATE LEDGER (NEVER PRUNED BY 5-DAY DB CLEANUP) ---
+    @staticmethod
+    def _upsert_permanent_ledger_row(conn: sqlite3.Connection, data: Dict[str, Any]) -> None:
+        sig_id = str(data.get("signal_id") or "").strip()
+        sym = str(data.get("symbol") or "").upper().strip()
+        setup = str(data.get("setup_name") or "").strip()
+        side = str(data.get("side") or "").upper().strip()
+        if not (sig_id and sym and setup and side):
+            return
+        e_lo = float(data.get("entry_low") or 0.0)
+        e_hi = float(data.get("entry_high") or 0.0)
+        entry_mid = float(data.get("entry_mid") or data.get("entry_price") or 0.0) or (
+            (e_lo + e_hi) / 2.0 if (e_lo > 0.0 and e_hi > 0.0) else (e_lo or e_hi)
+        )
+        sl = float(data.get("stop_loss") or 0.0)
+        tp1 = float(data.get("tp1") or 0.0)
+        tp2 = float(data.get("tp2") or 0.0)
+        lev = float(data.get("suggested_leverage") or 10.0)
+        sl_dist_pct = float(data.get("sl_distance_pct") or 0.0)
+        if sl_dist_pct <= 0.0 and entry_mid > 0.0 and sl > 0.0:
+            sl_dist_pct = abs(entry_mid - sl) / entry_mid * 100.0
+        status = str(data.get("outcome_status") or data.get("status") or "PENDING").upper().strip()
+        if status not in ("PENDING", "HIT_TP2", "HIT_TP1", "HIT_SL", "TIME_EXIT", "UNFILLED"):
+            status = "PENDING"
+        realized_r = float(data["realized_r"]) if data.get("realized_r") is not None else None
+        est_roe = (
+            round(realized_r * sl_dist_pct * lev, 2)
+            if (realized_r is not None and sl_dist_pct > 0.0)
+            else None
+        )
+        confluent = data.get("confluent_setups") or []
+        confluent_json = (
+            confluent
+            if isinstance(confluent, str)
+            else json.dumps(list(confluent), ensure_ascii=False)
+        )
+        created_iso = str(data.get("created_at") or datetime.now(timezone.utc).isoformat())
+        resolved_iso = str(data["resolved_at"]) if data.get("resolved_at") else None
+        conn.execute(
+            """
+            INSERT INTO sniper_outcomes_ledger (
+                signal_id, symbol, setup_name, timeframe, side, grade, confluence_score,
+                entry_mid, stop_loss, tp1, tp2, tp1_close_pct, suggested_leverage,
+                sl_distance_pct, time_exit_minutes, status, realized_r, estimated_roe_pct,
+                confluent_setups_json, created_at, resolved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(signal_id) DO UPDATE SET
+                grade = excluded.grade,
+                confluence_score = MAX(sniper_outcomes_ledger.confluence_score, excluded.confluence_score),
+                status = CASE
+                    WHEN excluded.status != 'PENDING' THEN excluded.status
+                    ELSE sniper_outcomes_ledger.status
+                END,
+                realized_r = COALESCE(excluded.realized_r, sniper_outcomes_ledger.realized_r),
+                estimated_roe_pct = COALESCE(excluded.estimated_roe_pct, sniper_outcomes_ledger.estimated_roe_pct),
+                confluent_setups_json = CASE
+                    WHEN length(excluded.confluent_setups_json) > 2 THEN excluded.confluent_setups_json
+                    ELSE sniper_outcomes_ledger.confluent_setups_json
+                END,
+                resolved_at = COALESCE(excluded.resolved_at, sniper_outcomes_ledger.resolved_at)
+            """,
+            (
+                sig_id,
+                sym,
+                setup,
+                str(data.get("timeframe") or "5m").lower().strip(),
+                side,
+                str(data.get("grade") or ("A+" if float(data.get("confluence_score") or 0.0) >= 80.0 else "A")),
+                round(float(data.get("confluence_score") or 0.0), 1),
+                entry_mid,
+                sl,
+                tp1,
+                tp2,
+                int(data.get("tp1_close_pct") or 70),
+                lev,
+                round(sl_dist_pct, 4),
+                int(data.get("time_exit_minutes") or 12),
+                status,
+                round(realized_r, 3) if realized_r is not None else None,
+                est_roe,
+                confluent_json,
+                created_iso,
+                resolved_iso,
+            ),
+        )
+
+    def save_permanent_outcome(self, outcome_dict: Dict[str, Any]) -> None:
+        """Upsert any tracked Sniper signal or resolved outcome into the permanent win-rate ledger."""
+        with self._lock:
+            conn = self._get_conn()
+            self._upsert_permanent_ledger_row(conn, outcome_dict)
+            conn.commit()
+
+    def list_permanent_outcomes(
+        self, days: Optional[int] = None, limit: int = 10000
+    ) -> List[Dict[str, Any]]:
+        """List permanent Sniper ledger rows (never deleted by 5-day DB cleanup)."""
+        with self._lock:
+            conn = self._get_conn()
+            if days is not None and int(days) > 0:
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat()
+                rows = conn.execute(
+                    """
+                    SELECT * FROM sniper_outcomes_ledger
+                    WHERE created_at >= ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (cutoff, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM sniper_outcomes_ledger
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (max(1, int(limit)),),
+                ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["confluent_setups"] = json.loads(d.pop("confluent_setups_json", "[]") or "[]")
+                except Exception:
+                    d["confluent_setups"] = []
+                d["outcome_status"] = d["status"]
+                out.append(d)
+            return out
+
+    def build_permanent_winrate_report(self, days: Optional[int] = None) -> Dict[str, Any]:
+        """Compute full All-Time / N-day Win-Rate analytics across all 16 Sniper strategies & Auto-Bot."""
+        all_rows = self.list_permanent_outcomes(days=days, limit=20000)
+        eval_statuses = ("HIT_TP2", "HIT_TP1", "HIT_SL", "TIME_EXIT")
+        evaluated = [r for r in all_rows if r.get("status") in eval_statuses]
+        pending = [r for r in all_rows if r.get("status") == "PENDING"]
+        unfilled = [r for r in all_rows if r.get("status") == "UNFILLED"]
+
+        # Chronological sort for equity curve & streak calculations
+        eval_chrono = sorted(evaluated, key=lambda r: str(r.get("resolved_at") or r.get("created_at") or ""))
+
+        def _summarize(group: List[Dict[str, Any]]) -> Dict[str, Any]:
+            n = len(group)
+            if n == 0:
+                return {
+                    "evaluated": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "tp2_hits": 0,
+                    "tp1_hits": 0,
+                    "sl_hits": 0,
+                    "time_exits": 0,
+                    "win_rate_pct": 0.0,
+                    "total_r": 0.0,
+                    "avg_r": 0.0,
+                    "profit_factor": 0.0,
+                    "avg_roe_pct": 0.0,
+                }
+            wins = sum(1 for r in group if float(r.get("realized_r") or 0.0) > 0.0)
+            losses = n - wins
+            tp2 = sum(1 for r in group if r.get("status") == "HIT_TP2")
+            tp1 = sum(1 for r in group if r.get("status") == "HIT_TP1")
+            sl = sum(1 for r in group if r.get("status") == "HIT_SL")
+            te = sum(1 for r in group if r.get("status") == "TIME_EXIT")
+            rs = [float(r.get("realized_r") or 0.0) for r in group]
+            gross_win = sum(x for x in rs if x > 0.0)
+            gross_loss = abs(sum(x for x in rs if x < 0.0))
+            pf = round(gross_win / gross_loss, 2) if gross_loss > 1e-9 else (9.99 if gross_win > 0.0 else 0.0)
+            roes = [float(r["estimated_roe_pct"]) for r in group if r.get("estimated_roe_pct") is not None]
+            return {
+                "evaluated": n,
+                "wins": wins,
+                "losses": losses,
+                "tp2_hits": tp2,
+                "tp1_hits": tp1,
+                "sl_hits": sl,
+                "time_exits": te,
+                "win_rate_pct": round((wins / n) * 100.0, 2),
+                "total_r": round(sum(rs), 3),
+                "avg_r": round(sum(rs) / n, 3),
+                "profit_factor": pf,
+                "avg_roe_pct": round(sum(roes) / len(roes), 2) if roes else 0.0,
+            }
+
+        # Streaks + Cumulative R Equity Curve
+        cur_w = cur_l = max_w = max_l = 0
+        cum_r = 0.0
+        equity_curve: List[Dict[str, Any]] = []
+        for idx, r in enumerate(eval_chrono, start=1):
+            rv = float(r.get("realized_r") or 0.0)
+            if rv > 0.0:
+                cur_w += 1
+                cur_l = 0
+                max_w = max(max_w, cur_w)
+            else:
+                cur_l += 1
+                cur_w = 0
+                max_l = max(max_l, cur_l)
+            cum_r = round(cum_r + rv, 3)
+            equity_curve.append(
+                {
+                    "idx": idx,
+                    "time": r.get("resolved_at") or r.get("created_at"),
+                    "symbol": r.get("symbol"),
+                    "setup_name": r.get("setup_name"),
+                    "grade": r.get("grade"),
+                    "status": r.get("status"),
+                    "r": round(rv, 3),
+                    "cum_r": cum_r,
+                }
+            )
+
+        overall = {
+            **_summarize(evaluated),
+            "total_tracked": len(all_rows),
+            "pending": len(pending),
+            "unfilled": len(unfilled),
+            "max_win_streak": max_w,
+            "max_loss_streak": max_l,
+        }
+
+        # Breakdown by Tier: S-Tier (>=90 / grade S), A+ (80-89), A (70-79)
+        s_rows = [r for r in evaluated if r.get("grade") == "S" or float(r.get("confluence_score") or 0.0) >= 90.0]
+        ap_rows = [
+            r
+            for r in evaluated
+            if r not in s_rows and (r.get("grade") == "A+" or float(r.get("confluence_score") or 0.0) >= 80.0)
+        ]
+        a_rows = [r for r in evaluated if r not in s_rows and r not in ap_rows]
+        by_tier = {
+            "S_TIER": _summarize(s_rows),
+            "A_PLUS": _summarize(ap_rows),
+            "A_70_79": _summarize(a_rows),
+        }
+
+        # Breakdown across ALL 16 Sniper setups (always list every known setup so leaderboard is complete!)
+        all_16_setups = [
+            "SFP_LIQUIDITY_SWEEP",
+            "VWAP_EMA9_PULLBACK",
+            "MICRO_FLUSH_RECLAIM",
+            "FUNDING_COUNTDOWN_REBOUND",
+            "VOLATILITY_SQUEEZE_BREAKOUT",
+            "SESSION_ORB_BREAKOUT",
+            "BTC_LEADER_ALT_LAGGARD",
+            "CVD_ABSORPTION_REVERSAL",
+            "VWAP_STRUCTURE_BREAKOUT",
+            "BREAK_AND_RETEST_FLIP",
+            "FVG_VWAP_MITIGATION",
+            "VALUE_AREA_FAILED_AUCTION",
+            "OI_TRAPPED_SQUEEZE_CASCADE",
+            "WHALE_WALL_BOUNCE",
+            "STAT_BTC_ZSCORE_SNAPBACK",
+            "DUAL_RSI_CVD_DIVERGENCE",
+        ]
+        seen_names = list(all_16_setups)
+        for r in all_rows:
+            sn = str(r.get("setup_name") or "")
+            if sn and sn not in seen_names:
+                seen_names.append(sn)
+
+        by_setup: List[Dict[str, Any]] = []
+        for sname in seen_names:
+            grp = [r for r in evaluated if r.get("setup_name") == sname]
+            pend_n = sum(1 for r in pending if r.get("setup_name") == sname)
+            st = _summarize(grp)
+            n = st["evaluated"]
+            if n < 8:
+                evo_state = "COLLECTING"
+            elif st["win_rate_pct"] < 52.0 or st["avg_r"] < 0.05:
+                evo_state = "SUSPENDED"
+            elif n >= 10 and st["win_rate_pct"] >= 65.0 and st["avg_r"] >= 0.35:
+                evo_state = "HOT"
+            else:
+                evo_state = "HEALTHY"
+            by_setup.append(
+                {
+                    "setup_name": sname,
+                    "pending": pend_n,
+                    "evolution_status": evo_state,
+                    **st,
+                }
+            )
+        by_setup.sort(key=lambda x: (x["evaluated"] > 0, x["total_r"], x["win_rate_pct"]), reverse=True)
+
+        # Breakdown by VN Hour (UTC+7) -> discover Golden Trading Hours!
+        by_hour_map: Dict[int, List[Dict[str, Any]]] = {}
+        for r in evaluated:
+            try:
+                dt = datetime.fromisoformat(str(r.get("created_at") or "").replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                hr_vn = (dt + timedelta(hours=7)).hour
+                by_hour_map.setdefault(hr_vn, []).append(r)
+            except Exception:
+                continue
+        by_hour_vn = [
+            {"hour_vn": h, **_summarize(by_hour_map[h])}
+            for h in sorted(by_hour_map.keys())
+        ]
+
+        # Breakdown by Symbol -> top best & worst coins
+        by_sym_map: Dict[str, List[Dict[str, Any]]] = {}
+        for r in evaluated:
+            sym = str(r.get("symbol") or "")
+            if sym:
+                by_sym_map.setdefault(sym, []).append(r)
+        by_symbol = sorted(
+            [{"symbol": s, **_summarize(rows)} for s, rows in by_sym_map.items()],
+            key=lambda x: (x["total_r"], x["win_rate_pct"]),
+            reverse=True,
+        )[:20]
+
+        # Auto-Bot Permanent Closed Trade Telemetry by strategy_kind
+        autobot_strategies: List[Dict[str, Any]] = []
+        with self._lock:
+            conn = self._get_conn()
+            if days is not None and int(days) > 0:
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat()
+                t_rows = conn.execute(
+                    """
+                    SELECT strategy_kind, source, net_pnl_usd, label_win
+                    FROM trade_telemetry
+                    WHERE status = 'closed' AND source != 'backtest' AND opened_at >= ?
+                    """,
+                    (cutoff,),
+                ).fetchall()
+            else:
+                t_rows = conn.execute(
+                    """
+                    SELECT strategy_kind, source, net_pnl_usd, label_win
+                    FROM trade_telemetry
+                    WHERE status = 'closed' AND source != 'backtest'
+                    """
+                ).fetchall()
+        bot_map: Dict[str, List[Dict[str, Any]]] = {}
+        for tr in t_rows:
+            bot_map.setdefault(str(tr["strategy_kind"]), []).append(dict(tr))
+        for sk, rows in sorted(bot_map.items()):
+            n = len(rows)
+            wins = sum(1 for x in rows if int(x.get("label_win") or 0) == 1)
+            pnl = sum(float(x.get("net_pnl_usd") or 0.0) for x in rows)
+            autobot_strategies.append(
+                {
+                    "strategy_kind": sk,
+                    "evaluated": n,
+                    "wins": wins,
+                    "losses": n - wins,
+                    "win_rate_pct": round((wins / n) * 100.0, 2) if n else 0.0,
+                    "net_pnl_usd": round(pnl, 2),
+                }
+            )
+
+        return {
+            "days": int(days) if (days is not None and int(days) > 0) else 0,
+            "permanent_storage": True,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "overall": overall,
+            "by_tier": by_tier,
+            "by_setup": by_setup,
+            "equity_curve": equity_curve[-250:],
+            "by_hour_vn": by_hour_vn,
+            "by_symbol": by_symbol,
+            "autobot_strategies": autobot_strategies,
+            "recent_resolved": list(reversed(eval_chrono[-30:])),
+        }

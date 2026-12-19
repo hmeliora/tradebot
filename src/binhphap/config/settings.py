@@ -142,6 +142,9 @@ class EnvSettings(BaseSettings):
     sniper_symbol_cooldown_seconds: int = Field(default=540, alias="SNIPER_SYMBOL_COOLDOWN_SECONDS")
     sniper_telegram_min_score: float = Field(default=70.0, alias="SNIPER_TELEGRAM_MIN_SCORE")
     sniper_journal_retention_days: int = Field(default=5, ge=1, le=90, alias="SNIPER_JOURNAL_RETENTION_DAYS")
+    sniper_dynamic_hot_coins_enabled: bool = Field(default=True, alias="SNIPER_DYNAMIC_HOT_COINS_ENABLED")
+    sniper_hot_coins_max: int = Field(default=6, ge=0, le=10, alias="SNIPER_HOT_COINS_MAX")
+    sniper_hot_coins_min_vol_usd: float = Field(default=50_000_000.0, ge=10_000_000.0, alias="SNIPER_HOT_COINS_MIN_VOL_USD")
     sniper_symbols: str = Field(
         default=(
             "BTC/USDT,ETH/USDT,SOL/USDT,ZEC/USDT,XRP/USDT,BNB/USDT,SUI/USDT,DOGE/USDT,"

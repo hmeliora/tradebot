@@ -61,6 +61,9 @@ class SniperHitRateTracker:
             tp1=signal.tp1,
             tp2=signal.tp2,
             tp1_close_pct=int(getattr(signal, "tp1_close_pct", 70) or 70),
+            suggested_leverage=float(getattr(signal, "suggested_leverage", 10.0) or 10.0),
+            sl_distance_pct=float(getattr(signal, "sl_distance_pct", 0.0) or 0.0),
+            confluent_setups=list(getattr(signal, "confluent_setups", []) or []),
             time_exit_minutes=signal.time_exit_minutes,
             created_at=_ensure_utc(signal.created_at),
         )
@@ -82,7 +85,7 @@ class SniperHitRateTracker:
             side = str(row.get("side") or "").upper().strip()
             e_lo = float(row.get("entry_low") or 0.0)
             e_hi = float(row.get("entry_high") or 0.0)
-            entry_mid = float(row.get("entry_price") or 0.0) or (
+            entry_mid = float(row.get("entry_mid") or row.get("entry_price") or 0.0) or (
                 (e_lo + e_hi) / 2.0 if (e_lo > 0.0 and e_hi > 0.0) else (e_lo or e_hi)
             )
             sl = float(row.get("stop_loss") or 0.0)
@@ -127,6 +130,9 @@ class SniperHitRateTracker:
                 tp1=tp1,
                 tp2=tp2,
                 tp1_close_pct=int(row.get("tp1_close_pct") or 70),
+                suggested_leverage=float(row.get("suggested_leverage") or 10.0),
+                sl_distance_pct=float(row.get("sl_distance_pct") or 0.0),
+                confluent_setups=list(row.get("confluent_setups") or []),
                 time_exit_minutes=int(row.get("time_exit_minutes") or 12),
                 created_at=created_dt,
                 status=status,
@@ -325,6 +331,21 @@ class SniperHitRateTracker:
             )
         return True, f"Khỏe mạnh: WinRate {win_rate:.1f}% · Kỳ vọng {avg_r:+.2f}R ({n} kèo)"
 
+    def get_setup_score_bonus(self, setup_name: str) -> Tuple[float, str]:
+        """V4.0 Self-Evolution: award +8pt HOT SETUP bonus when empirical performance excels (>=10 trades, >=65% WR, >=+0.35R)."""
+        rows = self._evaluated_for_setup(setup_name)
+        n = len(rows)
+        if n < max(10, self.min_samples_for_suspension):
+            return 0.0, ""
+        wins = sum(1 for r in rows if (r.realized_r or 0.0) > 0.0)
+        wr = (wins / n) * 100.0
+        avg_r = sum(r.realized_r or 0.0 for r in rows) / n
+        if wr >= 65.0 and avg_r >= 0.35:
+            return 8.0, f"👑 HOT SETUP (+8đ): WinRate thật {wr:.1f}% · Kỳ vọng {avg_r:+.2f}R ({n} kèo)"
+        if wr >= 60.0 and avg_r >= 0.20:
+            return 4.0, f"⭐ Bài đánh đang vào form (+4đ): WinRate {wr:.1f}% ({n} kèo)"
+        return 0.0, ""
+
     def get_scorecard(self) -> SniperScorecard:
         all_recs = list(self._records.values())
         pending = sum(1 for r in all_recs if r.status == "PENDING")
@@ -340,7 +361,7 @@ class SniperHitRateTracker:
             if evaluated
             else 0.0
         )
-        a_plus_eval = [r for r in evaluated if r.grade == "A+"]
+        a_plus_eval = [r for r in evaluated if r.grade in ("S", "A+")]
         a_plus_wr = (
             (sum(1 for r in a_plus_eval if (r.realized_r or 0.0) > 0.0) / len(a_plus_eval)) * 100.0
             if a_plus_eval
@@ -361,6 +382,7 @@ class SniperHitRateTracker:
             wr = (wins / n) * 100.0 if n else 0.0
             avg_r = sum(r.realized_r or 0.0 for r in rows) / n if n else 0.0
             healthy, reason = self.is_setup_healthy(sname)
+            bonus, _ = self.get_setup_score_bonus(sname)
             if not healthy:
                 suspended.append(sname)
             by_setup[sname] = SniperSetupStats(
@@ -373,6 +395,7 @@ class SniperHitRateTracker:
                 win_rate_pct=round(wr, 2),
                 avg_r=round(avg_r, 3),
                 healthy=healthy,
+                hot_setup=bool(bonus >= 8.0),
                 health_reason=reason,
             )
 

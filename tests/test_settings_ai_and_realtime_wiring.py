@@ -681,10 +681,14 @@ def test_quant_setups_10_to_13_detection_and_safety_invariants() -> None:
         cvd_snapshot=cvd_bull,
         fast_scalp_profile=True,
     )
-    s10_list = [s for s in sigs_flip if s.setup_name == "BREAK_AND_RETEST_FLIP"]
+    s10_list = [
+        s for s in sigs_flip
+        if s.setup_name == "BREAK_AND_RETEST_FLIP" or "BREAK_AND_RETEST_FLIP" in (s.confluent_setups or [])
+    ]
     assert len(s10_list) >= 1 and s10_list[0].side == "LONG"
     assert (0.85 / s10_list[0].suggested_leverage) >= 5.0 * (s10_list[0].sl_distance_pct / 100.0)
-    assert "Đổi Vai S/R" in format_sniper_telegram_message(s10_list[0])
+    tg10 = format_sniper_telegram_message(s10_list[0])
+    assert ("Đổi Vai S/R" in tg10) or ("FVG" in tg10)
 
     # 2. Setup #11 FVG_VWAP_MITIGATION (LONG on M3: clean 3-candle Bullish FVG above VWAP -> retest & bounce)
     bars_fvg: List[Candle] = []

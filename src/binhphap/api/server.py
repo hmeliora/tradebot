@@ -82,7 +82,7 @@ from binhphap.learning import ADWINDetector, CouncilCalibrator, HierarchicalBand
 from binhphap.notifications.cooldown import AlertCooldownGuard
 from binhphap.notifications.telegram_bot import TelegramController
 from binhphap.risk.manager import RiskManager
-from binhphap.sniper import SniperHitRateTracker
+from binhphap.sniper import DynamicHotMoneyTracker, SniperHitRateTracker
 from binhphap.storage.sqlite_repo import SQLiteRepository
 from binhphap.strategies.arbitrage_v2 import SmartArbitrageV2Engine
 from binhphap.strategies.base import candles_to_dataframe
@@ -294,22 +294,31 @@ class TradingPlatform:
             max_per_hour=config.env.sniper_max_alerts_per_hour,
         )
         self.sniper_tracker = SniperHitRateTracker()
-        # Load persisted >=70pt Sniper signal journal from SQLite so signals survive scans & restarts
+        # Load persisted >=70pt Sniper signal journal (5-day rolling) + IMMORTAL permanent win-rate ledger
         sniper_days = max(1, int(config.env.sniper_journal_retention_days))
         self.repo.prune_expired_sniper_signals(retention_days=sniper_days)
         self.latest_sniper_signals: List[Dict[str, object]] = self.repo.list_sniper_signals(
             min_score=70.0, limit=300, max_age_days=sniper_days
         )
-        # Hydrate SniperHitRateTracker from SQLite so TP/SL grading & Scorecard survive restarts
-        self.sniper_tracker.restore_from_journal(self.latest_sniper_signals)
+        # Backfill any existing sniper_signals into immortal ledger once, then hydrate tracker permanently
+        for sig_row in self.latest_sniper_signals:
+            self.repo.save_permanent_outcome(sig_row)
+        permanent_ledger = self.repo.list_permanent_outcomes(limit=5000)
+        self.sniper_tracker.restore_from_journal(permanent_ledger or self.latest_sniper_signals)
         self.recent_sniper_scan_log: List[Dict[str, object]] = []
         self.last_sniper_abstention_vi: str = "Sẵn sàng quét chuẩn A+ (≥80đ) — Không chắc không đánh."
         self.last_sniper_scan: Optional[datetime] = None
 
         # #024 Autonomous News/Macro/Polymarket Shield & #025 Sub-Second Public WebSocket Stream
         self.intel_shield = NewsMacroShield()
+        # V4.0 Tier 4: Dynamic Hot-Money Universe (22 core + up to 6 liquid MEXC+Binance/Bybit hot coins)
+        self.hot_money = DynamicHotMoneyTracker(
+            enabled=config.env.sniper_dynamic_hot_coins_enabled,
+            max_hot_coins=config.env.sniper_hot_coins_max,
+            min_volume_24h_usd=config.env.sniper_hot_coins_min_vol_usd,
+        )
         self.realtime_stream = RealtimeMarketStream(
-            tracked_symbols=config.env.sniper_symbol_list,
+            tracked_symbols=self.hot_money.get_active_universe(config.env.sniper_symbol_list),
             tick_callback_interval_seconds=1.0,
             on_tick_batch=self._on_realtime_tick_batch,
         )
@@ -339,6 +348,7 @@ class TradingPlatform:
         self._db_curation_task: Optional[asyncio.Task[None]] = None
         self._ai_pulse_task: Optional[asyncio.Task[None]] = None
         self._oi_levels_task: Optional[asyncio.Task[None]] = None
+        self._hot_money_task: Optional[asyncio.Task[None]] = None
         self._last_db_curation: Optional[Dict[str, object]] = None
         self._ws_clients: Set[WebSocket] = set()
         self._register_telegram_commands()
@@ -534,6 +544,7 @@ class TradingPlatform:
         self.telegram.register_arg_command("why", self._cmd_why)
         self.telegram.register_command("news", self._cmd_news)
         self.telegram.register_command("score", self._cmd_score)
+        self.telegram.register_command("report", self._cmd_score)
         self.telegram.register_command("cleandb", self._cmd_cleandb)
         self.telegram.register_command("status", self._cmd_status)
         self.telegram.register_command("top", self._cmd_top)
@@ -551,7 +562,8 @@ class TradingPlatform:
                 {"command": "watch", "description": "👀 Xem kèo đang QUAN SÁT & lý do chưa vào"},
                 {"command": "why", "description": "🧠 Giải trình AI cho 1 cặp (vd: /why SOL)"},
                 {"command": "news", "description": "📰 Check Bão Tin & Lịch Mỹ (CPI/FOMC/Hack)"},
-                {"command": "score", "description": "🏆 Xem Win-Rate thật của 13 bài Quant Sniper"},
+                {"command": "report", "description": "📊 Báo cáo Win-Rate vĩnh viễn từng chiến lược"},
+                {"command": "score", "description": "🏆 Xem Win-Rate thật & tổng R tích lũy"},
                 {"command": "sniper", "description": "🎯 Bật/Tắt/Xem Sniper (/sniper on|off)"},
                 {"command": "status", "description": "📡 Tổng quan Bot, WebSocket, Cháy 60s & AI"},
                 {"command": "top", "description": "💎 Top 5 kèo Funding / Chênh lệch 5 sàn"},
@@ -602,6 +614,7 @@ class TradingPlatform:
             self._db_curation_task = asyncio.create_task(self._db_curation_loop(), name="db-curation-loop")
             self._ai_pulse_task = asyncio.create_task(self._ai_market_pulse_loop(), name="ai-market-pulse-loop")
             self._oi_levels_task = asyncio.create_task(self._oi_and_levels_loop(), name="oi-levels-loop")
+            self._hot_money_task = asyncio.create_task(self._hot_money_loop(), name="hot-money-universe-loop")
             await self.realtime_stream.start()
             self.telegram.start_polling()
 
@@ -618,6 +631,7 @@ class TradingPlatform:
             self._db_curation_task,
             self._ai_pulse_task,
             self._oi_levels_task,
+            self._hot_money_task,
         ):
             if task is not None:
                 task.cancel()
@@ -635,20 +649,61 @@ class TradingPlatform:
         self._db_curation_task = None
         self._ai_pulse_task = None
         self._oi_levels_task = None
+        self._hot_money_task = None
         await self.telegram.stop_polling()
         await self.hub.close()
         self.repo.close()
 
-    async def _db_curation_loop(self) -> None:
-        """Periodic (every 6h) smart DB curation: prune noisy bloat, keep high-value AI learning samples."""
+    async def _hot_money_loop(self) -> None:
+        """V4.0 Tier 4: Refresh top 4..6 liquid hot-money Futures pairs every 15 minutes (0 trash coins)."""
+        await asyncio.sleep(10.0)
         while True:
             try:
-                await asyncio.sleep(6 * 3600)
+                if self.hot_money.enabled:
+                    await self.hot_money.refresh_from_hub(
+                        hub=self.hub,
+                        base_symbols=self.config.env.sniper_symbol_list,
+                        news_shield=self.intel_shield,
+                    )
+                    active_syms = self.hot_money.get_active_universe(self.config.env.sniper_symbol_list)
+                    self.realtime_stream.set_tracked_symbols(active_syms)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Hot-money universe refresh skipped: %s", exc)
+            await asyncio.sleep(900.0)
+
+    async def _db_curation_loop(self) -> None:
+        """Periodic (every 5 days) smart DB curation: prune 5-day bloat while NEVER deleting permanent Win-Rate ledger."""
+        interval_days = max(1, int(self.config.env.sniper_journal_retention_days or 5))
+        interval_sec = float(interval_days * 86400)
+        if not self.repo.load_learning_state("last_db_curation_iso_v1"):
+            self.repo.save_learning_state(
+                "last_db_curation_iso_v1",
+                datetime.now(timezone.utc).isoformat(),
+                datetime.now(timezone.utc).isoformat(),
+            )
+        while True:
+            try:
+                await asyncio.sleep(3600)
+                now_utc = datetime.now(timezone.utc)
+                last_iso = self.repo.load_learning_state("last_db_curation_iso_v1")
+                if last_iso:
+                    try:
+                        last_dt = datetime.fromisoformat(last_iso.replace("Z", "+00:00"))
+                        if last_dt.tzinfo is None:
+                            last_dt = last_dt.replace(tzinfo=timezone.utc)
+                        if (now_utc - last_dt).total_seconds() < interval_sec:
+                            continue
+                    except Exception:
+                        pass
+
                 sniper_days = max(1, int(self.config.env.sniper_journal_retention_days))
                 report = self.repo.curate_and_prune_database(
                     l2_retention_days=min(7, max(1, self.config.env.l2_recorder_retention_days)),
                     sniper_retention_days=sniper_days,
                 )
+                self.repo.save_learning_state("last_db_curation_iso_v1", now_utc.isoformat(), now_utc.isoformat())
                 self.latest_sniper_signals = self.repo.list_sniper_signals(
                     min_score=70.0, limit=300, max_age_days=sniper_days
                 )
@@ -660,8 +715,8 @@ class TradingPlatform:
                             component="db_curator",
                             event_type="SMART_DB_CURATION",
                             message=(
-                                f"Dọn DB định kỳ: xóa {report['total_deleted']} dòng rác, "
-                                f"giữ {report['kept_telemetry_total']} mẫu AI hay "
+                                f"Dọn DB định kỳ {interval_days} ngày: xóa {report['total_deleted']} dòng rác, "
+                                f"giữ nguyên vĩnh viễn Sổ Win-Rate & {report['kept_telemetry_total']} mẫu AI "
                                 f"({report['size_before_kb']}KB → {report['size_after_kb']}KB)."
                             ),
                         )
@@ -1067,7 +1122,7 @@ class TradingPlatform:
             if "mexc" in self.hub.active_exchanges
             else ("bybit" if "bybit" in self.hub.active_exchanges else (self.hub.active_exchanges[0] if self.hub.active_exchanges else "bybit"))
         )
-        symbols = self.config.env.sniper_symbol_list[:24]
+        symbols = self.hot_money.get_active_universe(self.config.env.sniper_symbol_list)[:28]
         total_syms = len(symbols)
         sem = asyncio.Semaphore(4)
 
@@ -1095,9 +1150,10 @@ class TradingPlatform:
                 if not candles_m1 or (prefer_live and is_synth and dispatch_telegram):
                     return []
 
-                # Auto-grade previous Sniper signals against real subsequent M1 bars & persist outcomes to SQLite
+                # Auto-grade previous Sniper signals against real subsequent M1 bars & persist PERMANENTLY to SQLite
                 newly_resolved = self.sniper_tracker.evaluate_with_candles(sym, candles_m1)
                 for res_out in newly_resolved:
+                    self.repo.save_permanent_outcome(res_out.model_dump(mode="json"))
                     if self.repo.update_sniper_signal_outcome(
                         signal_id=res_out.signal_id,
                         outcome_status=res_out.status,
@@ -1141,6 +1197,25 @@ class TradingPlatform:
                     self.realtime_stream.get_aligned_liquidation_burst_for_sniper(sym, "SHORT", window_seconds=60),
                 )
                 cvd_snap = self.realtime_stream.get_cvd_snapshot(sym)
+                of_snap = self.realtime_stream.get_orderflow_snapshot(sym, limit_symbol=4, limit_global=4)
+                ob_walls: Optional[Dict[str, float]] = None
+                for v in self.latest_snapshots.get(sym, []):
+                    if v.market_type.value == "futures" and v.orderbook and v.orderbook.bids and v.orderbook.asks:
+                        top_b = [lv.price * lv.amount for lv in v.orderbook.bids[:12] if lv.price > 0 and lv.amount > 0]
+                        top_a = [lv.price * lv.amount for lv in v.orderbook.asks[:12] if lv.price > 0 and lv.amount > 0]
+                        if top_b and top_a:
+                            b_max_idx = max(range(len(top_b)), key=lambda i: top_b[i])
+                            a_max_idx = max(range(len(top_a)), key=lambda i: top_a[i])
+                            ob_walls = {
+                                "bid_wall_price": v.orderbook.bids[b_max_idx].price,
+                                "bid_wall_usd": top_b[b_max_idx],
+                                "bid_avg_usd": sum(top_b) / len(top_b),
+                                "ask_wall_price": v.orderbook.asks[a_max_idx].price,
+                                "ask_wall_usd": top_a[a_max_idx],
+                                "ask_avg_usd": sum(top_a) / len(top_a),
+                                "whale_net_60s_usd": float(of_snap.get("whale_net_60s_usd", 0.0) or 0.0),
+                            }
+                            break
                 oi_d5 = self._oi_delta_cache.get(sym.upper())
                 pdh_pdl = self._pdh_pdl_cache.get(sym.upper())
                 pdh_v = pdh_pdl[0] if pdh_pdl else None
@@ -1161,6 +1236,7 @@ class TradingPlatform:
                     oi_delta_5m_pct=oi_d5,
                     pdh_price=pdh_v,
                     pdl_price=pdl_v,
+                    orderbook_walls=ob_walls,
                     fast_scalp_profile=True,
                 )
 
@@ -1197,6 +1273,8 @@ class TradingPlatform:
                     if not news_dec.allow_trade:
                         decision_action = "KHÔNG ĐẶT"
                         missing_reasons.insert(0, news_dec.summary_line_vi)
+                    elif best_score >= 90.0 and getattr(best_sig, "grade", "") == "S":
+                        decision_action = "💎 S-TIER"
                     elif best_score >= 80.0:
                         decision_action = "CHỐT A+"
                     elif best_score >= 62.0:
@@ -1222,7 +1300,7 @@ class TradingPlatform:
                     else:
                         cvd_u = float(cvd_snap.get("cvd_60s_usd", 0.0) or 0.0)
                         missing_reasons.append(
-                            f"Đã soi đủ 13 bài Quant (SFP·VWAP·Flush·Fund·Sqz·ORB·Lag·CVD·Brk·Flip·FVG·POC·OI): chưa có điểm vào (OBI {obi:+.2f} · CVD {cvd_u / 1000.0:+.0f}K)"
+                            f"Đã soi đủ 16 trường phái Quant V4.0 (Cấu trúc · Thanh khoản · Dòng tiền · Liên sàn): chưa có điểm vào (OBI {obi:+.2f} · CVD {cvd_u / 1000.0:+.0f}K)"
                         )
                     if abs(obi) >= 0.25 or liq_burst >= 500_000.0 or abs(float(cvd_snap.get("cvd_60s_usd", 0.0) or 0.0)) >= 40_000.0:
                         decision_action = "QUAN SÁT"
@@ -1755,19 +1833,28 @@ class TradingPlatform:
         return "\n".join(lines)
 
     async def _cmd_score(self) -> str:
-        sc = self.sniper_tracker.get_scorecard()
+        rep = self.repo.build_permanent_winrate_report(days=None)
+        ov = rep.get("overall") or {}
+        tiers = rep.get("by_tier") or {}
+        ap = tiers.get("A_PLUS") or {}
+        st = tiers.get("S_TIER") or {}
+        ev_n = int(ov.get("evaluated") or 0)
         lines = [
-            "🏆 BẢNG ĐIỂM THẮNG THẬT (SNIPER SCORECARD)",
-            f"• Tổng kèo theo dõi: {sc.total_tracked} (Đã chấm: {sc.evaluated_count} · Đang chạy: {sc.pending_count})",
-            f"• Win-Rate tổng: {sc.overall_win_rate_pct:.1f}% | Win-Rate A+: {sc.a_plus_win_rate_pct:.1f}% | Kỳ vọng: {sc.overall_avg_r:+.2f}R",
+            "📊 BÁO CÁO WIN-RATE VĨNH VIỄN (SNIPER SCORECARD)",
+            f"• Tổng kèo theo dõi: {ov.get('total_tracked', 0)} (Đã chấm: {ev_n} · Đang chạy: {ov.get('pending', 0)})",
+            f"• Win-Rate tổng: {float(ov.get('win_rate_pct') or 0):.1f}% | Tổng R: {float(ov.get('total_r') or 0):+.2f}R | PF: {float(ov.get('profit_factor') or 0):.2f}",
+            f"• S-Tier: {float(st.get('win_rate_pct') or 0):.0f}% ({st.get('evaluated', 0)}) | A+: {float(ap.get('win_rate_pct') or 0):.0f}% ({ap.get('evaluated', 0)})",
         ]
-        if sc.suspended_setups:
-            lines.append(f"⛔ Bài đang tự khóa (<52%): {', '.join(sc.suspended_setups)}")
-        for name, st in sc.by_setup.items():
-            icon = "✅" if st.healthy else "⛔"
-            lines.append(f"  {icon} {name}: {st.win_rate_pct:.0f}% ({st.evaluated_count} kèo · {st.avg_r:+.2f}R)")
-        if sc.evaluated_count == 0:
-            lines.append("• Đang chờ đóng đủ nến thật để chấm điểm các kèo đầu tiên.")
+        by_setup = [x for x in (rep.get("by_setup") or []) if int(x.get("evaluated") or 0) > 0]
+        for row in by_setup[:10]:
+            evo = row.get("evolution_status", "COLLECTING")
+            icon = "👑" if evo == "HOT" else ("⛔" if evo == "SUSPENDED" else "✅")
+            lines.append(
+                f"  {icon} {row['setup_name']}: {float(row['win_rate_pct']):.0f}% "
+                f"({row['evaluated']} kèo · {float(row['total_r']):+.2f}R)"
+            )
+        if ev_n == 0:
+            lines.append("• Đang chờ đóng đủ nến thật để chấm điểm các kèo đầu tiên (dữ liệu lưu vĩnh viễn SQLite).")
         return "\n".join(lines)
 
     async def _cmd_cleandb(self) -> str:
@@ -2470,7 +2557,8 @@ def create_app(
             "sniper_module_available": mod_available,
             "isolated_from_autobot": True,
             "retention_days": sniper_days,
-            "symbols": platform.config.env.sniper_symbol_list,
+            "symbols": platform.hot_money.get_active_universe(platform.config.env.sniper_symbol_list),
+            "hot_universe": platform.hot_money.status_dict(),
             "alerts_sent_last_hour": platform.sniper_cooldown.sent_last_hour(),
             "max_alerts_per_hour": platform.config.env.sniper_max_alerts_per_hour,
             "last_scan": platform.last_sniper_scan.isoformat() if platform.last_sniper_scan else None,
@@ -2480,9 +2568,89 @@ def create_app(
             "signals": enriched_signals,
         }
 
+    @app.get("/api/sniper/hot-universe")
+    async def get_sniper_hot_universe() -> Dict[str, object]:
+        return platform.hot_money.status_dict()
+
+    @app.post("/api/sniper/hot-universe/toggle", dependencies=[Depends(verify_api_token)])
+    async def toggle_sniper_hot_universe(enabled: bool = Query(...)) -> Dict[str, object]:
+        platform.hot_money.enabled = bool(enabled)
+        active_syms = platform.hot_money.get_active_universe(platform.config.env.sniper_symbol_list)
+        platform.realtime_stream.set_tracked_symbols(active_syms)
+        return platform.hot_money.status_dict()
+
     @app.get("/api/sniper/scorecard")
     async def get_sniper_scorecard() -> Dict[str, object]:
         return platform.sniper_tracker.get_scorecard().model_dump(mode="json")
+
+    @app.get("/api/sniper/report")
+    async def get_sniper_permanent_report(
+        days: int = Query(default=0, ge=0, le=3650),
+    ) -> Dict[str, object]:
+        """Permanent all-time / N-day per-strategy Win-Rate report (immune to 5-day DB cleanup)."""
+        return platform.repo.build_permanent_winrate_report(days=days if days > 0 else None)
+
+    @app.get("/api/export/sniper-report.csv")
+    async def export_sniper_report_csv(
+        days: int = Query(default=0, ge=0, le=3650),
+    ) -> Response:
+        def _safe_cell(val: object) -> str:
+            text = "" if val is None else str(val)
+            if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+                return f"'{text}"
+            return text
+
+        rows = platform.repo.list_permanent_outcomes(days=days if days > 0 else None, limit=20000)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "signal_id",
+                "created_at",
+                "resolved_at",
+                "symbol",
+                "setup_name",
+                "timeframe",
+                "side",
+                "grade",
+                "confluence_score",
+                "entry_mid",
+                "stop_loss",
+                "tp1",
+                "tp2",
+                "suggested_leverage",
+                "status",
+                "realized_r",
+                "estimated_roe_pct",
+            ]
+        )
+        for r in rows:
+            writer.writerow(
+                [
+                    _safe_cell(r.get("signal_id")),
+                    _safe_cell(r.get("created_at")),
+                    _safe_cell(r.get("resolved_at")),
+                    _safe_cell(r.get("symbol")),
+                    _safe_cell(r.get("setup_name")),
+                    _safe_cell(r.get("timeframe")),
+                    _safe_cell(r.get("side")),
+                    _safe_cell(r.get("grade")),
+                    r.get("confluence_score"),
+                    r.get("entry_mid"),
+                    r.get("stop_loss"),
+                    r.get("tp1"),
+                    r.get("tp2"),
+                    r.get("suggested_leverage"),
+                    _safe_cell(r.get("status")),
+                    r.get("realized_r") if r.get("realized_r") is not None else "",
+                    r.get("estimated_roe_pct") if r.get("estimated_roe_pct") is not None else "",
+                ]
+            )
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="trade_pro_max_winrate_permanent.csv"'},
+        )
 
     @app.get("/api/intel/status")
     async def get_intel_status(refresh: bool = Query(default=False)) -> Dict[str, object]:

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -125,6 +125,173 @@ def _adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
     return dx.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean().fillna(0.0)
 
 
+def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
+    """Wilder RSI(14) for dual price+RSI+CVD exhaustion divergence."""
+    delta = close.astype(float).diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_g = gain.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    avg_l = loss.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean().replace(0.0, np.nan)
+    rs = avg_g / avg_l
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    return rsi.fillna(50.0)
+
+
+# V4.0 Quant Predator: 4 Strictly Orthogonal Strategy Schools (prevents double-counting same-family signals)
+SETUP_SCHOOL_MAP: Dict[str, str] = {
+    # School 1: Structure & Expansion
+    "VWAP_STRUCTURE_BREAKOUT": "STRUCTURE",
+    "BREAK_AND_RETEST_FLIP": "STRUCTURE",
+    "FVG_VWAP_MITIGATION": "STRUCTURE",
+    "VOLATILITY_SQUEEZE_BREAKOUT": "STRUCTURE",
+    "SESSION_ORB_BREAKOUT": "STRUCTURE",
+    "VWAP_EMA9_PULLBACK": "STRUCTURE",
+    # School 2: Liquidity & Range Boundaries
+    "SFP_LIQUIDITY_SWEEP": "LIQUIDITY",
+    "MICRO_FLUSH_RECLAIM": "LIQUIDITY",
+    "VALUE_AREA_FAILED_AUCTION": "LIQUIDITY",
+    "WHALE_WALL_BOUNCE": "LIQUIDITY",
+    # School 3: Derivatives & Real Orderflow
+    "CVD_ABSORPTION_REVERSAL": "ORDERFLOW",
+    "OI_TRAPPED_SQUEEZE_CASCADE": "ORDERFLOW",
+    "FUNDING_COUNTDOWN_REBOUND": "ORDERFLOW",
+    "DUAL_RSI_CVD_DIVERGENCE": "ORDERFLOW",
+    # School 4: Cross-Asset Statistical Relative Value
+    "BTC_LEADER_ALT_LAGGARD": "CROSS_ASSET",
+    "STAT_BTC_ZSCORE_SNAPBACK": "CROSS_ASSET",
+}
+
+
+def get_setup_school(setup_name: str) -> str:
+    return SETUP_SCHOOL_MAP.get(str(setup_name or "").upper().strip(), "STRUCTURE")
+
+
+def _classify_m15_regime(df_m15: pd.DataFrame) -> str:
+    """V4.0 Tier 2 Adaptive Regime Classifier using M15 ADX(14) + EMA9/EMA21 alignment.
+
+    Returns 'TRENDING_BULL' | 'TRENDING_BEAR' | 'RANGING' | 'NEUTRAL'.
+    """
+    if len(df_m15) < 16:
+        return "NEUTRAL"
+    adx15 = float(_adx(df_m15, 14).iloc[-1])
+    e9 = float(_ema(df_m15["close"], 9).iloc[-1])
+    e21 = float(_ema(df_m15["close"], 21).iloc[-1])
+    if adx15 >= 26.0:
+        if e9 > e21 * 1.0008:
+            return "TRENDING_BULL"
+        if e9 < e21 * 0.9992:
+            return "TRENDING_BEAR"
+    if adx15 <= 18.0:
+        return "RANGING"
+    return "NEUTRAL"
+
+
+def fuse_multi_school_signals(
+    signals: List[SniperSignal],
+    min_a_plus_score: float = 80.0,
+) -> List[SniperSignal]:
+    """V4.0 Tier 1 Multi-School S-Tier Fusion (4 Orthogonal Schools + Conflict Penalty).
+
+    - Groups non-rejected signals by symbol & side.
+    - If a symbol triggers BOTH LONG and SHORT setups simultaneously -> applies -10pt conflict penalty & blocks S-Tier.
+    - If >= 2 DISTINCT orthogonal schools agree on the same (symbol, side) with zero opposing conflict:
+      awards +9pt (2 schools) or +14pt (3+ schools), merges confluent_setups, and promotes to S-TIER when >= 90pt!
+    """
+    if not signals:
+        return []
+
+    by_symbol: Dict[str, List[SniperSignal]] = {}
+    for sig in signals:
+        by_symbol.setdefault(sig.symbol, []).append(sig)
+
+    fused: List[SniperSignal] = []
+    for _sym, group in by_symbol.items():
+        valid = [s for s in group if s.grade != "REJECTED"]
+        rejected = [s for s in group if s.grade == "REJECTED"]
+        sides_present: Set[str] = {s.side.upper() for s in valid}
+        has_conflict = len(sides_present) > 1
+
+        by_side: Dict[str, List[SniperSignal]] = {}
+        for s in valid:
+            by_side.setdefault(s.side.upper(), []).append(s)
+
+        for side_key, side_sigs in by_side.items():
+            side_sigs.sort(key=lambda s: (s.confluence_score, s.confidence_score, s.rr_tp2), reverse=True)
+            primary = side_sigs[0]
+            unique_setups: List[str] = []
+            seen_s: Set[str] = set()
+            for s in side_sigs:
+                for nm in (s.confluent_setups or [s.setup_name]):
+                    if nm and nm not in seen_s:
+                        seen_s.add(nm)
+                        unique_setups.append(nm)
+            distinct_schools: Set[str] = {get_setup_school(nm) for nm in unique_setups}
+            n_schools = max(1, len(distinct_schools))
+
+            passed = list(primary.passed_gates)
+            failed = list(primary.failed_gates)
+            score = float(primary.confluence_score)
+
+            if has_conflict:
+                score = round(max(0.0, score - 10.0), 1)
+                failed.append("⚠️ Xung đột hướng giữa các bài đánh trên cùng cặp (-10đ · Khóa S-Tier)")
+                grade = "A+" if score >= min_a_plus_score else ("A" if score >= 68.0 else "B")
+                fused.append(
+                    primary.model_copy(
+                        update={
+                            "grade": grade,
+                            "confluence_score": score,
+                            "passed_gates": passed,
+                            "failed_gates": failed,
+                            "confluent_setups": unique_setups,
+                            "confluent_schools_count": 1,
+                        }
+                    )
+                )
+            elif n_schools >= 2:
+                # Avoid double-adding fusion bonus if signal was already fused upstream
+                already_fused = primary.confluent_schools_count >= 2
+                bonus = 0.0 if already_fused else (14.0 if n_schools >= 3 else 9.0)
+                score = round(min(100.0, score + bonus), 1)
+                if bonus > 0.0:
+                    schools_txt = " + ".join(sorted(distinct_schools))
+                    passed.insert(
+                        0,
+                        f"💎 CỘNG HƯỞNG {n_schools} TRƯỜNG PHÁI ĐỘC LẬP (+{bonus:.0f}đ · {schools_txt}): {', '.join(unique_setups[:4])}",
+                    )
+                grade = "S" if score >= 90.0 else ("A+" if score >= min_a_plus_score else ("A" if score >= 68.0 else "B"))
+                fused.append(
+                    primary.model_copy(
+                        update={
+                            "grade": grade,
+                            "confluence_score": score,
+                            "passed_gates": passed,
+                            "failed_gates": failed,
+                            "confluent_setups": unique_setups,
+                            "confluent_schools_count": n_schools,
+                        }
+                    )
+                )
+            else:
+                fused.append(
+                    primary.model_copy(
+                        update={
+                            "confluent_setups": unique_setups or [primary.setup_name],
+                            "confluent_schools_count": max(1, primary.confluent_schools_count),
+                        }
+                    )
+                )
+
+        # Keep rejected items untouched only if caller passes them explicitly
+        fused.extend(rejected)
+
+    fused.sort(
+        key=lambda s: (1 if s.grade == "S" else 0, s.confluent_schools_count, s.confluence_score, s.confidence_score, s.rr_tp2),
+        reverse=True,
+    )
+    return fused
+
+
 def _session_label(ts: datetime) -> str:
     t = ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
     hour = t.hour
@@ -222,6 +389,7 @@ def grade_sniper_signal(
     oi_delta_5m_pct: Optional[float] = None,
     pdh_price: Optional[float] = None,
     pdl_price: Optional[float] = None,
+    regime_label: Optional[str] = None,
     min_a_plus_score: float = 80.0,
 ) -> SniperSignal:
     """Apply the 6-Gate Autonomous 'A+ ONLY' Confluence Grader (0..100).
@@ -318,6 +486,9 @@ def grade_sniper_signal(
         "FUNDING_COUNTDOWN_REBOUND",
         "VALUE_AREA_FAILED_AUCTION",
         "OI_TRAPPED_SQUEEZE_CASCADE",
+        "WHALE_WALL_BOUNCE",
+        "STAT_BTC_ZSCORE_SNAPBACK",
+        "DUAL_RSI_CVD_DIVERGENCE",
     )
     if entry_mid > 0.0:
         if eff_pdh is not None and eff_pdh > 0.0:
@@ -372,6 +543,54 @@ def grade_sniper_signal(
         else:
             score += 12.0
             passed.append("BTC ổn định (không sốc)")
+
+    # --- Pillar 3b: V4.0 Tier 2 Adaptive Regime Router (M15 ADX; Squeeze & ORB explicitly exempted!) ---
+    eff_regime = str(regime_label or getattr(signal, "regime_label", "NEUTRAL") or "NEUTRAL").upper()
+    if eff_regime in ("TRENDING_BULL", "TRENDING_BEAR"):
+        trend_is_bull = eff_regime == "TRENDING_BULL"
+        counter_trend = (trend_is_bull and side == "SHORT") or ((not trend_is_bull) and side == "LONG")
+        range_reversion_setups = (
+            "VALUE_AREA_FAILED_AUCTION",
+            "SFP_LIQUIDITY_SWEEP",
+            "STAT_BTC_ZSCORE_SNAPBACK",
+        )
+        trend_aligned_setups = (
+            "VWAP_STRUCTURE_BREAKOUT",
+            "BREAK_AND_RETEST_FLIP",
+            "FVG_VWAP_MITIGATION",
+            "VWAP_EMA9_PULLBACK",
+            "BTC_LEADER_ALT_LAGGARD",
+            "VOLATILITY_SQUEEZE_BREAKOUT",
+            "SESSION_ORB_BREAKOUT",
+        )
+        if counter_trend and signal.setup_name in range_reversion_setups:
+            hard_veto = True
+            failed.append(f"🧭 Regime Router CHẶN bắt đảo chiều biên ngược trend M15 ({eff_regime})")
+        elif (not counter_trend) and (
+            signal.setup_name in trend_aligned_setups or signal.setup_name == "SFP_LIQUIDITY_SWEEP"
+        ):
+            score += 4.0
+            passed.append(f"🧭 Hợp mùa Trend M15 ({eff_regime} · +4đ)")
+    elif eff_regime == "RANGING":
+        # Exempt Squeeze & Session ORB because they fire specifically on RANGING -> TRENDING transition!
+        late_trend_setups = (
+            "VWAP_EMA9_PULLBACK",
+            "VWAP_STRUCTURE_BREAKOUT",
+            "BREAK_AND_RETEST_FLIP",
+        )
+        range_edge_setups = (
+            "VALUE_AREA_FAILED_AUCTION",
+            "SFP_LIQUIDITY_SWEEP",
+            "WHALE_WALL_BOUNCE",
+            "CVD_ABSORPTION_REVERSAL",
+            "DUAL_RSI_CVD_DIVERGENCE",
+        )
+        if signal.setup_name in late_trend_setups:
+            score -= 12.0
+            failed.append("🧭 Regime Router phạt bài đuổi trend trong mùa đi ngang M15 ADX thấp (-12đ)")
+        elif signal.setup_name in range_edge_setups:
+            score += 4.0
+            passed.append("🧭 Hợp mùa Đi Ngang biên đẹp (RANGING · +4đ)")
 
     # --- Pillar 4: Spot-Perp Basis & Funding Microstructure Edge (0..14) ---
     basis_pts = 8.0  # neutral baseline when basis feed unavailable
@@ -438,12 +657,28 @@ def grade_sniper_signal(
         else:
             score += 4.0
             passed.append(f"Lịch sử bài đánh: {health_msg}")
+            bonus_fn = getattr(hit_rate_tracker, "get_setup_score_bonus", None)
+            if callable(bonus_fn):
+                hot_bonus, hot_msg = bonus_fn(signal.setup_name)
+                if hot_bonus > 0.0:
+                    score += float(hot_bonus)
+                    passed.append(hot_msg)
     else:
         score += 3.0
+
+    # Preserve existing multi-school fusion boost if re-graded downstream
+    eff_schools = max(1, int(getattr(signal, "confluent_schools_count", 1) or 1))
+    eff_setups = list(getattr(signal, "confluent_setups", []) or [signal.setup_name])
+    if eff_schools >= 2 and not hard_veto:
+        fuse_bonus = 14.0 if eff_schools >= 3 else 9.0
+        score += fuse_bonus
+        passed.insert(0, f"💎 Cộng hưởng {eff_schools} trường phái độc lập (+{fuse_bonus:.0f}đ)")
 
     final_score = 0.0 if hard_veto else round(max(0.0, min(100.0, score)), 1)
     if hard_veto:
         grade = "REJECTED"
+    elif final_score >= 90.0 and eff_schools >= 2:
+        grade = "S"
     elif final_score >= min_a_plus_score:
         grade = "A+"
     elif final_score >= 68.0:
@@ -466,6 +701,9 @@ def grade_sniper_signal(
             "oi_delta_5m_pct": round(eff_oi, 3) if eff_oi is not None else None,
             "pdh_price": round(eff_pdh, 8) if eff_pdh is not None else None,
             "pdl_price": round(eff_pdl, 8) if eff_pdl is not None else None,
+            "regime_label": eff_regime,
+            "confluent_setups": eff_setups,
+            "confluent_schools_count": eff_schools,
         }
     )
 
@@ -2390,6 +2628,408 @@ def _detect_oi_trapped_squeeze_cascade(
     return None
 
 
+def _detect_whale_wall_bounce(
+    symbol: str,
+    df_tf: pd.DataFrame,
+    timeframe: str,
+    btc_context: Optional[BTCMacroContext],
+    obi: float,
+    cvd_snapshot: Optional[Dict[str, float]],
+    orderbook_walls: Optional[Dict[str, Any]],
+    mexc_ref_price: Optional[float],
+    account_equity_usd: float,
+    trend_day_dir: Optional[str] = None,
+    fast_scalp_profile: bool = True,
+) -> Optional[SniperSignal]:
+    """Setup #14 (Anti-Spoof L2 Liquidity Wall): Price tests >=3.5x thick Bid/Ask wall DEFENDED by real CVD/Whales."""
+    if not orderbook_walls or len(df_tf) < 16:
+        return None
+    atr_s = _atr(df_tf, 14)
+    cur_atr = max(1e-9, float(atr_s.iloc[-1]))
+    bar = df_tf.iloc[-1]
+    bar_open = float(bar["open"])
+    bar_high = float(bar["high"])
+    bar_low = float(bar["low"])
+    bar_close = float(bar["close"])
+    bar_range = bar_high - bar_low
+    if bar_open <= 0.0 or bar_close <= 0.0 or bar_range <= 1e-12 or (cur_atr / bar_close) < 0.0008:
+        return None
+
+    cvd_60s = float((cvd_snapshot or {}).get("cvd_60s_usd", 0.0) or 0.0)
+    buy_ratio = float((cvd_snapshot or {}).get("buy_ratio_60s", 0.5) or 0.5)
+    cvd_cnt = int((cvd_snapshot or {}).get("trade_count_60s", 0) or 0)
+    whale_net = float(orderbook_walls.get("whale_net_60s_usd", 0.0) or 0.0)
+    ts = bar["timestamp"].to_pydatetime()
+
+    # Anti-spoof rule: wall must be >= 3.5x average top-12 level AND >= $50K AND defended by real aggressive flow
+    bid_px = float(orderbook_walls.get("bid_wall_price", 0.0) or 0.0)
+    bid_usd = float(orderbook_walls.get("bid_wall_usd", 0.0) or 0.0)
+    bid_avg = max(1.0, float(orderbook_walls.get("bid_avg_usd", 0.0) or 0.0))
+    lower_wick = (min(bar_open, bar_close) - bar_low) / bar_range
+    if (
+        trend_day_dir != "BEAR_TREND_DAY"
+        and bid_px > 0.0
+        and bid_usd >= 50_000.0
+        and (bid_usd / bid_avg) >= 3.5
+        and bar_close >= bid_px
+        and abs(bar_low - bid_px) / bar_close <= 0.0022
+        and (bar_close > bar_open or lower_wick >= 0.30)
+        and (
+            (cvd_cnt >= 3 and (cvd_60s >= 20_000.0 or buy_ratio >= 0.58))
+            or whale_net >= 15_000.0
+        )
+        and not (btc_context is not None and btc_context.shock_state == "dump_shock")
+    ):
+        sl = min(bar_low, bid_px) - 0.35 * cur_atr
+        sl_dist = abs(bar_close - sl)
+        wall_mult = bid_usd / bid_avg
+        conf = 0.76 + min(0.09, (wall_mult - 3.5) * 0.025) + (0.05 if whale_net >= 25_000.0 else 0.0)
+        return _build_signal(
+            symbol=symbol,
+            timeframe=timeframe,
+            setup_name="WHALE_WALL_BOUNCE",
+            side="LONG",
+            entry_low=max(bid_px, bar_close - 0.14 * cur_atr),
+            entry_high=bar_close + 0.05 * cur_atr,
+            max_chase_price=bar_close + 0.20 * cur_atr,
+            stop_loss=sl,
+            tp1=bar_close + 0.90 * sl_dist,
+            tp2=bar_close + 1.55 * sl_dist,
+            ttl_seconds=90,
+            time_exit_minutes=12,
+            confidence_score=min(0.93, conf),
+            ts=ts,
+            btc_context=btc_context,
+            obi=obi,
+            mexc_ref_price=mexc_ref_price,
+            account_equity_usd=account_equity_usd,
+            fast_scalp_profile=fast_scalp_profile,
+            reasons=[
+                f"Giá chạm tường Bid L2 thật tại {bid_px:g} (${bid_usd / 1000.0:.0f}K · dày {wall_mult:.1f}x TB) bật xanh",
+                f"Chống tường ảo: CVD +${cvd_60s / 1000.0:.0f}K · Cá mập ròng +${whale_net / 1000.0:.0f}K đang bảo vệ tường",
+            ],
+        )
+
+    ask_px = float(orderbook_walls.get("ask_wall_price", 0.0) or 0.0)
+    ask_usd = float(orderbook_walls.get("ask_wall_usd", 0.0) or 0.0)
+    ask_avg = max(1.0, float(orderbook_walls.get("ask_avg_usd", 0.0) or 0.0))
+    upper_wick = (bar_high - max(bar_open, bar_close)) / bar_range
+    if (
+        trend_day_dir != "BULL_TREND_DAY"
+        and ask_px > 0.0
+        and ask_usd >= 50_000.0
+        and (ask_usd / ask_avg) >= 3.5
+        and bar_close <= ask_px
+        and abs(bar_high - ask_px) / bar_close <= 0.0022
+        and (bar_close < bar_open or upper_wick >= 0.30)
+        and (
+            (cvd_cnt >= 3 and (cvd_60s <= -20_000.0 or buy_ratio <= 0.42))
+            or whale_net <= -15_000.0
+        )
+        and not (btc_context is not None and btc_context.shock_state == "pump_shock")
+    ):
+        sl = max(bar_high, ask_px) + 0.35 * cur_atr
+        sl_dist = abs(sl - bar_close)
+        wall_mult = ask_usd / ask_avg
+        conf = 0.76 + min(0.09, (wall_mult - 3.5) * 0.025) + (0.05 if whale_net <= -25_000.0 else 0.0)
+        return _build_signal(
+            symbol=symbol,
+            timeframe=timeframe,
+            setup_name="WHALE_WALL_BOUNCE",
+            side="SHORT",
+            entry_low=bar_close - 0.05 * cur_atr,
+            entry_high=min(ask_px, bar_close + 0.14 * cur_atr),
+            max_chase_price=bar_close - 0.20 * cur_atr,
+            stop_loss=sl,
+            tp1=bar_close - 0.90 * sl_dist,
+            tp2=bar_close - 1.55 * sl_dist,
+            ttl_seconds=90,
+            time_exit_minutes=12,
+            confidence_score=min(0.93, conf),
+            ts=ts,
+            btc_context=btc_context,
+            obi=obi,
+            mexc_ref_price=mexc_ref_price,
+            account_equity_usd=account_equity_usd,
+            fast_scalp_profile=fast_scalp_profile,
+            reasons=[
+                f"Giá đụng tường Ask L2 thật tại {ask_px:g} (${ask_usd / 1000.0:.0f}K · dày {wall_mult:.1f}x TB) bị đạp đỏ",
+                f"Chống tường ảo: CVD -${abs(cvd_60s) / 1000.0:.0f}K · Cá mập ròng -${abs(whale_net) / 1000.0:.0f}K xả đè tường",
+            ],
+        )
+
+    return None
+
+
+def _detect_stat_btc_zscore_snapback(
+    symbol: str,
+    df_m1: pd.DataFrame,
+    df_btc_m1: Optional[pd.DataFrame],
+    df_tf: pd.DataFrame,
+    timeframe: str,
+    btc_context: Optional[BTCMacroContext],
+    obi: float,
+    cvd_snapshot: Optional[Dict[str, float]],
+    news_decision: Optional[NewsShieldDecision],
+    mexc_ref_price: Optional[float],
+    account_equity_usd: float,
+    trend_day_dir: Optional[str] = None,
+    fast_scalp_profile: bool = True,
+) -> Optional[SniperSignal]:
+    """Setup #15 (Cross-Asset Stat-Arb Snapback — Anti-Falling-Knife): Altcoin stretched >=2.4σ vs calm BTC + confirmed reversal wick + CVD."""
+    if symbol.upper().startswith("BTC/") or df_btc_m1 is None or len(df_m1) < 60 or len(df_btc_m1) < 60 or len(df_tf) < 16:
+        return None
+    if news_decision is not None and not news_decision.allow_trade:
+        return None
+
+    # Compute 5-minute relative return series (Alt - BTC) over last 60 M1 bars
+    n_align = min(len(df_m1), len(df_btc_m1), 65)
+    alt_c = df_m1["close"].iloc[-n_align:].astype(float).reset_index(drop=True)
+    btc_c = df_btc_m1["close"].iloc[-n_align:].astype(float).reset_index(drop=True)
+    alt_r5 = alt_c.pct_change(5).dropna()
+    btc_r5 = btc_c.pct_change(5).dropna()
+    if len(alt_r5) < 35 or len(btc_r5) < 35:
+        return None
+
+    rel = (alt_r5 - btc_r5).to_numpy(dtype=float)
+    hist = rel[:-3]
+    std = float(np.std(hist))
+    if std <= 1e-5:
+        return None
+    mean = float(np.mean(hist))
+    # Peak relative dislocation over the last 3 minutes (before/at current bounce)
+    recent_z = (rel[-3:] - mean) / std
+    min_z = float(np.min(recent_z))
+    max_z = float(np.max(recent_z))
+    btc_move_5m = abs(float(btc_r5.iloc[-1]))
+    if btc_move_5m > 0.0065:
+        return None  # BTC itself is shocked — not an isolated altcoin dislocation
+
+    atr_s = _atr(df_tf, 14)
+    cur_atr = max(1e-9, float(atr_s.iloc[-1]))
+    bar = df_tf.iloc[-1]
+    bar_open = float(bar["open"])
+    bar_high = float(bar["high"])
+    bar_low = float(bar["low"])
+    bar_close = float(bar["close"])
+    bar_range = bar_high - bar_low
+    if bar_open <= 0.0 or bar_close <= 0.0 or bar_range <= 1e-12 or (cur_atr / bar_close) < 0.0010:
+        return None
+
+    cvd_60s = float((cvd_snapshot or {}).get("cvd_60s_usd", 0.0) or 0.0)
+    buy_ratio = float((cvd_snapshot or {}).get("buy_ratio_60s", 0.5) or 0.5)
+    cvd_cnt = int((cvd_snapshot or {}).get("trade_count_60s", 0) or 0)
+    ts = bar["timestamp"].to_pydatetime()
+
+    # Anti-Falling-Knife LONG: stretched <= -2.4σ vs calm BTC + CLOSED green reversal candle with lower wick >= 35% + CVD/OBI turning positive
+    lower_wick = (min(bar_open, bar_close) - bar_low) / bar_range
+    if (
+        trend_day_dir != "BEAR_TREND_DAY"
+        and min_z <= -2.40
+        and bar_close > bar_open
+        and lower_wick >= 0.35
+        and (obi >= 0.10 or (cvd_cnt >= 3 and (cvd_60s >= 15_000.0 or buy_ratio >= 0.56)))
+        and not (btc_context is not None and btc_context.shock_state == "dump_shock")
+    ):
+        sl = bar_low - 0.35 * cur_atr
+        sl_dist = abs(bar_close - sl)
+        conf = 0.74 + min(0.12, (abs(min_z) - 2.40) * 0.06) + (0.04 if obi >= 0.15 else 0.0)
+        return _build_signal(
+            symbol=symbol,
+            timeframe=timeframe,
+            setup_name="STAT_BTC_ZSCORE_SNAPBACK",
+            side="LONG",
+            entry_low=bar_close - 0.14 * cur_atr,
+            entry_high=bar_close + 0.05 * cur_atr,
+            max_chase_price=bar_close + 0.20 * cur_atr,
+            stop_loss=sl,
+            tp1=bar_close + 0.90 * sl_dist,
+            tp2=bar_close + 1.55 * sl_dist,
+            ttl_seconds=90,
+            time_exit_minutes=12,
+            confidence_score=min(0.92, conf),
+            ts=ts,
+            btc_context=btc_context,
+            obi=obi,
+            mexc_ref_price=mexc_ref_price,
+            account_equity_usd=account_equity_usd,
+            fast_scalp_profile=fast_scalp_profile,
+            reasons=[
+                f"Đàn hồi thống kê: {symbol} bị bán lệch {min_z:.2f}σ so với BTC đi êm ({btc_move_5m * 100:.2f}%)",
+                f"Chống dao rơi: Nến {timeframe.upper()} rút chân {lower_wick * 100:.0f}% đóng xanh + dòng tiền đảo dương",
+            ],
+        )
+
+    # Anti-Squeeze SHORT: pumped >= +2.4σ vs calm BTC + CLOSED red reversal candle with upper wick >= 35% + CVD/OBI turning negative
+    upper_wick = (bar_high - max(bar_open, bar_close)) / bar_range
+    if (
+        trend_day_dir != "BULL_TREND_DAY"
+        and max_z >= 2.40
+        and bar_close < bar_open
+        and upper_wick >= 0.35
+        and (obi <= -0.10 or (cvd_cnt >= 3 and (cvd_60s <= -15_000.0 or buy_ratio <= 0.44)))
+        and not (btc_context is not None and btc_context.shock_state == "pump_shock")
+    ):
+        sl = bar_high + 0.35 * cur_atr
+        sl_dist = abs(sl - bar_close)
+        conf = 0.74 + min(0.12, (max_z - 2.40) * 0.06) + (0.04 if obi <= -0.15 else 0.0)
+        return _build_signal(
+            symbol=symbol,
+            timeframe=timeframe,
+            setup_name="STAT_BTC_ZSCORE_SNAPBACK",
+            side="SHORT",
+            entry_low=bar_close - 0.05 * cur_atr,
+            entry_high=bar_close + 0.14 * cur_atr,
+            max_chase_price=bar_close - 0.20 * cur_atr,
+            stop_loss=sl,
+            tp1=bar_close - 0.90 * sl_dist,
+            tp2=bar_close - 1.55 * sl_dist,
+            ttl_seconds=90,
+            time_exit_minutes=12,
+            confidence_score=min(0.92, conf),
+            ts=ts,
+            btc_context=btc_context,
+            obi=obi,
+            mexc_ref_price=mexc_ref_price,
+            account_equity_usd=account_equity_usd,
+            fast_scalp_profile=fast_scalp_profile,
+            reasons=[
+                f"Đàn hồi thống kê: {symbol} bị kéo lệch +{max_z:.2f}σ so với BTC đi êm ({btc_move_5m * 100:.2f}%)",
+                f"Chống bẫy pump: Nến {timeframe.upper()} râu trên {upper_wick * 100:.0f}% đóng đỏ + dòng tiền đảo âm",
+            ],
+        )
+
+    return None
+
+
+def _detect_dual_rsi_cvd_divergence(
+    symbol: str,
+    df_tf: pd.DataFrame,
+    timeframe: str,
+    btc_context: Optional[BTCMacroContext],
+    obi: float,
+    cvd_snapshot: Optional[Dict[str, float]],
+    mexc_ref_price: Optional[float],
+    account_equity_usd: float,
+    trend_day_dir: Optional[str] = None,
+    fast_scalp_profile: bool = True,
+) -> Optional[SniperSignal]:
+    """Setup #16 (Dual Exhaustion Divergence): Price Lower-Low + RSI(14) Higher-Low + Real CVD Positive Absorption (and inverse)."""
+    if len(df_tf) < 26:
+        return None
+    rsi_s = _rsi(df_tf["close"], 14)
+    atr_s = _atr(df_tf, 14)
+    cur_atr = max(1e-9, float(atr_s.iloc[-1]))
+
+    bar = df_tf.iloc[-1]
+    bar_open = float(bar["open"])
+    bar_high = float(bar["high"])
+    bar_low = float(bar["low"])
+    bar_close = float(bar["close"])
+    bar_range = bar_high - bar_low
+    if bar_open <= 0.0 or bar_close <= 0.0 or bar_range <= 1e-12 or (cur_atr / bar_close) < 0.0010:
+        return None
+
+    cvd_60s = float((cvd_snapshot or {}).get("cvd_60s_usd", 0.0) or 0.0)
+    buy_ratio = float((cvd_snapshot or {}).get("buy_ratio_60s", 0.5) or 0.5)
+    cvd_cnt = int((cvd_snapshot or {}).get("trade_count_60s", 0) or 0)
+    if cvd_cnt < 3:
+        return None  # Strictly require real aggTrade CVD to avoid lagging retail-only RSI divergence
+
+    cur_rsi = float(rsi_s.iloc[-1])
+    prior_win = df_tf.iloc[-13:-2]
+    prior_rsi = rsi_s.iloc[-13:-2]
+    ts = bar["timestamp"].to_pydatetime()
+
+    # Bullish Dual Divergence: new low vs prior 11 bars, prior RSI oversold <= 36, current RSI >= prior_low_rsi + 3.0, CVD positive
+    low_pos = int(np.argmin(prior_win["low"].to_numpy(dtype=float)))
+    prev_low = float(prior_win["low"].iloc[low_pos])
+    prev_low_rsi = float(prior_rsi.iloc[low_pos])
+    lower_wick = (min(bar_open, bar_close) - bar_low) / bar_range
+    if (
+        trend_day_dir != "BEAR_TREND_DAY"
+        and bar_low <= prev_low * 1.0005
+        and prev_low_rsi <= 36.0
+        and cur_rsi >= prev_low_rsi + 3.0
+        and (bar_close > bar_open or lower_wick >= 0.30)
+        and (cvd_60s >= 15_000.0 or buy_ratio >= 0.57)
+        and not (btc_context is not None and btc_context.shock_state == "dump_shock")
+    ):
+        sl = min(bar_low, prev_low) - 0.35 * cur_atr
+        sl_dist = abs(bar_close - sl)
+        conf = 0.76 + min(0.08, (cur_rsi - prev_low_rsi - 3.0) * 0.01) + (0.05 if cvd_60s >= 30_000.0 else 0.0)
+        return _build_signal(
+            symbol=symbol,
+            timeframe=timeframe,
+            setup_name="DUAL_RSI_CVD_DIVERGENCE",
+            side="LONG",
+            entry_low=bar_close - 0.14 * cur_atr,
+            entry_high=bar_close + 0.05 * cur_atr,
+            max_chase_price=bar_close + 0.20 * cur_atr,
+            stop_loss=sl,
+            tp1=bar_close + 0.90 * sl_dist,
+            tp2=bar_close + 1.55 * sl_dist,
+            ttl_seconds=105,
+            time_exit_minutes=12,
+            confidence_score=min(0.92, conf),
+            ts=ts,
+            btc_context=btc_context,
+            obi=obi,
+            mexc_ref_price=mexc_ref_price,
+            account_equity_usd=account_equity_usd,
+            fast_scalp_profile=fast_scalp_profile,
+            reasons=[
+                f"Phân kỳ kép ĐÁY: Giá tạo đáy mới ({bar_low:g} ≤ {prev_low:g}) nhưng RSI tăng ({prev_low_rsi:.0f}→{cur_rsi:.0f})",
+                f"Xác nhận lớp 2 bằng dòng tiền khớp thật: CVD +${cvd_60s / 1000.0:.0f}K (Mua {buy_ratio * 100:.0f}%)",
+            ],
+        )
+
+    # Bearish Dual Divergence: new high vs prior 11 bars, prior RSI overbought >= 64, current RSI <= prior_high_rsi - 3.0, CVD negative
+    high_pos = int(np.argmax(prior_win["high"].to_numpy(dtype=float)))
+    prev_high = float(prior_win["high"].iloc[high_pos])
+    prev_high_rsi = float(prior_rsi.iloc[high_pos])
+    upper_wick = (bar_high - max(bar_open, bar_close)) / bar_range
+    if (
+        trend_day_dir != "BULL_TREND_DAY"
+        and bar_high >= prev_high * 0.9995
+        and prev_high_rsi >= 64.0
+        and cur_rsi <= prev_high_rsi - 3.0
+        and (bar_close < bar_open or upper_wick >= 0.30)
+        and (cvd_60s <= -15_000.0 or buy_ratio <= 0.43)
+        and not (btc_context is not None and btc_context.shock_state == "pump_shock")
+    ):
+        sl = max(bar_high, prev_high) + 0.35 * cur_atr
+        sl_dist = abs(sl - bar_close)
+        conf = 0.76 + min(0.08, (prev_high_rsi - cur_rsi - 3.0) * 0.01) + (0.05 if cvd_60s <= -30_000.0 else 0.0)
+        return _build_signal(
+            symbol=symbol,
+            timeframe=timeframe,
+            setup_name="DUAL_RSI_CVD_DIVERGENCE",
+            side="SHORT",
+            entry_low=bar_close - 0.05 * cur_atr,
+            entry_high=bar_close + 0.14 * cur_atr,
+            max_chase_price=bar_close - 0.20 * cur_atr,
+            stop_loss=sl,
+            tp1=bar_close - 0.90 * sl_dist,
+            tp2=bar_close - 1.55 * sl_dist,
+            ttl_seconds=105,
+            time_exit_minutes=12,
+            confidence_score=min(0.92, conf),
+            ts=ts,
+            btc_context=btc_context,
+            obi=obi,
+            mexc_ref_price=mexc_ref_price,
+            account_equity_usd=account_equity_usd,
+            fast_scalp_profile=fast_scalp_profile,
+            reasons=[
+                f"Phân kỳ kép ĐỈNH: Giá tạo đỉnh mới ({bar_high:g} ≥ {prev_high:g}) nhưng RSI giảm ({prev_high_rsi:.0f}→{cur_rsi:.0f})",
+                f"Xác nhận lớp 2 bằng dòng tiền khớp thật: CVD -${abs(cvd_60s) / 1000.0:.0f}K (Bán {(1.0 - buy_ratio) * 100:.0f}%)",
+            ],
+        )
+
+    return None
+
+
 def detect_sniper_setups(
     symbol: str,
     candles_m1: List[Candle],
@@ -2409,11 +3049,12 @@ def detect_sniper_setups(
     oi_delta_5m_pct: Optional[float] = None,
     pdh_price: Optional[float] = None,
     pdl_price: Optional[float] = None,
+    orderbook_walls: Optional[Dict[str, Any]] = None,
     fast_scalp_profile: bool = True,
 ) -> List[SniperSignal]:
-    """Detect M1/M3/M5 manual scalp setups from ONE M1 candle stream and apply 6-Gate grading.
+    """Detect all 16 orthogonal M1/M3/M5 Quant setups, route by M15 Regime, grade & fuse S-TIER signals.
 
-    100% backward-compatible with Contract #015 when optional V2 parameters are omitted.
+    100% backward-compatible with Contract #015 when optional V2/V4 parameters are omitted.
     """
     df_m1 = _candles_to_df(candles_m1)
     if len(df_m1) < 30:
@@ -2422,7 +3063,9 @@ def detect_sniper_setups(
     df_m3, m3_just_closed = _resample_ohlcv(df_m1, 3, closed_only=True)
     df_m5, m5_just_closed = _resample_ohlcv(df_m1, 5, closed_only=True)
     df_m15, _ = _resample_ohlcv(df_m1, 15, closed_only=False)
+    df_btc_m1 = _candles_to_df(btc_candles_m1) if btc_candles_m1 else None
     trend_day_dir = _detect_trend_day_direction(df_m15)
+    regime_label = _classify_m15_regime(df_m15)
 
     raw_found: List[SniperSignal] = []
 
@@ -2462,6 +3105,24 @@ def detect_sniper_setups(
         )
         if sig_oi_m3 is not None:
             raw_found.append(sig_oi_m3)
+
+        sig_wall_m3 = _detect_whale_wall_bounce(
+            symbol, df_m3, "3m", btc_context, obi, cvd_snapshot, orderbook_walls, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir, fast_scalp_profile=fast_scalp_profile
+        )
+        if sig_wall_m3 is not None:
+            raw_found.append(sig_wall_m3)
+
+        sig_z_m3 = _detect_stat_btc_zscore_snapback(
+            symbol, df_m1, df_btc_m1, df_m3, "3m", btc_context, obi, cvd_snapshot, news_decision, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir, fast_scalp_profile=fast_scalp_profile
+        )
+        if sig_z_m3 is not None:
+            raw_found.append(sig_z_m3)
+
+        sig_div_m3 = _detect_dual_rsi_cvd_divergence(
+            symbol, df_m3, "3m", btc_context, obi, cvd_snapshot, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir, fast_scalp_profile=fast_scalp_profile
+        )
+        if sig_div_m3 is not None:
+            raw_found.append(sig_div_m3)
 
     if m5_just_closed:
         sig_sfp_m5 = _detect_sfp_sweep(
@@ -2518,14 +3179,32 @@ def detect_sniper_setups(
         if sig_oi_m5 is not None:
             raw_found.append(sig_oi_m5)
 
+        sig_z_m5 = _detect_stat_btc_zscore_snapback(
+            symbol, df_m1, df_btc_m1, df_m5, "5m", btc_context, obi, cvd_snapshot, news_decision, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir, fast_scalp_profile=fast_scalp_profile
+        )
+        if sig_z_m5 is not None:
+            raw_found.append(sig_z_m5)
+
+        sig_div_m5 = _detect_dual_rsi_cvd_divergence(
+            symbol, df_m5, "5m", btc_context, obi, cvd_snapshot, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir, fast_scalp_profile=fast_scalp_profile
+        )
+        if sig_div_m5 is not None:
+            raw_found.append(sig_div_m5)
+
     sig_flush = _detect_micro_flush_reclaim(
         symbol, df_m1, btc_context, obi, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir
     )
     if sig_flush is not None:
         raw_found.append(sig_flush)
 
+    # Setup #14 on M1 as well for instant wall defense detection
+    sig_wall_m1 = _detect_whale_wall_bounce(
+        symbol, df_m1, "1m", btc_context, obi, cvd_snapshot, orderbook_walls, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir, fast_scalp_profile=fast_scalp_profile
+    )
+    if sig_wall_m1 is not None:
+        raw_found.append(sig_wall_m1)
+
     # Setup #7: BTC Leader -> Altcoin Laggard catch-up momentum (2-10m fast scalp)
-    df_btc_m1 = _candles_to_df(btc_candles_m1) if btc_candles_m1 else None
     sig_lag = _detect_btc_leader_alt_laggard(
         symbol,
         df_m1,
@@ -2570,17 +3249,19 @@ def detect_sniper_setups(
             oi_delta_5m_pct=oi_delta_5m_pct,
             pdh_price=pdh_price,
             pdl_price=pdl_price,
+            regime_label=regime_label,
             min_a_plus_score=min_a_plus_score,
         )
-        # Hard safety shield always suppresses REJECTED signals (Macro Blackout / Hack / Suspended setup)
+        # Hard safety shield always suppresses REJECTED signals (Macro Blackout / Hack / Suspended setup / Regime Veto)
         if g_sig.grade == "REJECTED":
-            continue
-        if strict_a_plus_only and g_sig.grade != "A+":
             continue
         graded.append(g_sig)
 
-    graded.sort(key=lambda s: (s.confluence_score, s.confidence_score, s.rr_tp2), reverse=True)
-    return graded
+    # V4.0 Tier 1: Fuse multiple orthogonal schools into S-TIER (or penalize direction conflict)
+    fused = fuse_multi_school_signals(graded, min_a_plus_score=min_a_plus_score)
+    if strict_a_plus_only:
+        fused = [s for s in fused if s.grade in ("S", "A+")]
+    return fused
 
 
 def select_top_sniper_wave(
@@ -2623,6 +3304,7 @@ def select_a_plus_sniper_wave(
     approved_pool: List[SniperSignal] = []
     rejected_pool: List[SniperSignal] = []
 
+    graded_all: List[SniperSignal] = []
     for sig in signals:
         news_dec = (
             news_shield.evaluate_trade_safety(sig.symbol, sig.side, now=now)
@@ -2638,24 +3320,34 @@ def select_a_plus_sniper_wave(
                 spot_perp_basis_bps=sig.spot_perp_basis_bps,
                 funding_rate_8h=sig.funding_rate_8h,
                 liquidation_burst_usd=sig.liquidation_burst_usd,
+                regime_label=sig.regime_label,
                 min_a_plus_score=min_confluence_score,
             )
         else:
             checked = sig
+        graded_all.append(checked)
 
+    # V4.0 Tier 1: Apply Multi-School Fusion before selecting wave
+    fused_all = fuse_multi_school_signals(graded_all, min_a_plus_score=min_confluence_score)
+
+    for checked in fused_all:
         if hit_rate_tracker is not None:
             hit_rate_tracker.record_signal(checked)
 
-        if checked.grade == "A+" and checked.confluence_score >= min_confluence_score:
+        if checked.grade in ("S", "A+") and checked.confluence_score >= min_confluence_score:
             approved_pool.append(checked)
         else:
             rejected_pool.append(checked)
 
-    # Deduplicate approved pool per symbol, pick highest confluence score
+    # Deduplicate approved pool per symbol, prioritizing S-TIER & highest confluence score
     best_by_symbol: Dict[str, SniperSignal] = {}
     for sig in approved_pool:
         prev = best_by_symbol.get(sig.symbol)
-        if prev is None or (sig.confluence_score, sig.rr_tp2) > (prev.confluence_score, prev.rr_tp2):
+        if prev is None or (1 if sig.grade == "S" else 0, sig.confluence_score, sig.rr_tp2) > (
+            1 if prev.grade == "S" else 0,
+            prev.confluence_score,
+            prev.rr_tp2,
+        ):
             if prev is not None:
                 rejected_pool.append(prev)
             best_by_symbol[sig.symbol] = sig
@@ -2664,16 +3356,18 @@ def select_a_plus_sniper_wave(
 
     ranked = sorted(
         best_by_symbol.values(),
-        key=lambda s: (s.confluence_score, s.confidence_score, s.rr_tp2),
+        key=lambda s: (1 if s.grade == "S" else 0, s.confluent_schools_count, s.confluence_score, s.confidence_score, s.rr_tp2),
         reverse=True,
     )
     approved = ranked[: max(0, max_signals)]
     if len(ranked) > len(approved):
         rejected_pool.extend(ranked[len(approved) :])
 
+    s_cnt = sum(1 for s in approved if s.grade == "S")
     if approved:
+        tier_txt = f" (gồm {s_cnt} 💎 S-TIER)" if s_cnt else ""
         summary = (
-            f"🏆 CHỐT {len(approved)} KÈO HẠNG A+ (>= {min_confluence_score:.0f}đ) · "
+            f"🏆 CHỐT {len(approved)} KÈO HẠNG A+/S{tier_txt} (>= {min_confluence_score:.0f}đ) · "
             f"Đã tự loại {len(rejected_pool)} kèo nhiễu/yếu."
         )
     else:

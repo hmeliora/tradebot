@@ -20,6 +20,9 @@ _SETUP_LABELS = {
     "FVG_VWAP_MITIGATION": "Lấp Khoảng Trống FVG Hội Tụ VWAP (ICT)",
     "VALUE_AREA_FAILED_AUCTION": "Phá Giả Biên Volume Profile VAH/VAL → POC",
     "OI_TRAPPED_SQUEEZE_CASCADE": "Bẫy Đòn Bẩy ΔOI & Ép Cắt Lỗ Dây Chuyền",
+    "WHALE_WALL_BOUNCE": "Nảy Tường Sổ Lệnh L2 Thật + Cá Mập Bảo Vệ",
+    "STAT_BTC_ZSCORE_SNAPBACK": "Đàn Hồi Thống Kê Lệch ±2.4σ So Với BTC",
+    "DUAL_RSI_CVD_DIVERGENCE": "Phân Kỳ Kép Giá + RSI(14) + CVD Khớp Thật",
 }
 
 
@@ -47,7 +50,12 @@ def format_sniper_telegram_message(signal: SniperSignal) -> str:
     tp2_pct = max(10, 100 - tp1_pct)
     roe1 = float(getattr(signal, "expected_tp1_roe_pct", 0.0) or round(signal.tp1_distance_pct * signal.suggested_leverage, 1))
     roe2 = float(getattr(signal, "expected_tp2_roe_pct", 0.0) or round(signal.tp2_distance_pct * signal.suggested_leverage, 1))
-    if signal.confluence_score >= 80.0:
+    schools_cnt = int(getattr(signal, "confluent_schools_count", 1) or 1)
+    confluent_list = list(getattr(signal, "confluent_setups", []) or [])
+    regime_lbl = str(getattr(signal, "regime_label", "NEUTRAL") or "NEUTRAL").upper()
+    if signal.grade == "S" or (signal.confluence_score >= 90.0 and schools_cnt >= 2):
+        grade_tag = f" · 💎 SIÊU KÈO S-TIER ({signal.confluence_score:.0f}/100 · {schools_cnt} TRƯỜNG PHÁI CÙNG HÔ)"
+    elif signal.confluence_score >= 80.0:
         grade_tag = f" · 🏆 HẠNG A+ ({signal.confluence_score:.0f}/100 · CHUẨN MẠNH)"
     elif signal.confluence_score >= 70.0:
         grade_tag = f" · ⚡ HẠNG A ({signal.confluence_score:.0f}/100 · NHẸ VỐN)"
@@ -60,6 +68,11 @@ def format_sniper_telegram_message(signal: SniperSignal) -> str:
         f"⚡ [MANUAL SCALP SNIPER · KHÔNG AUTO-BOT]{grade_tag}",
         f"{side_tag} {signal.symbol} | Khung {signal.timeframe.upper()} | Bẩy {signal.suggested_leverage:.0f}x Isolated",
         f"Bài đánh: {setup_label} (Tin cậy {signal.confidence_score * 100:.0f}%)",
+    ]
+    if schools_cnt >= 2 and len(confluent_list) >= 2:
+        human_fusion = " + ".join(_SETUP_LABELS.get(nm, nm) for nm in confluent_list[:3])
+        lines.append(f"💎 Cộng hưởng {schools_cnt} họ trường phái: {human_fusion}")
+    lines.extend([
         "",
         f"🎯 Vùng Limit: {_fmt_px(signal.entry_low)} – {_fmt_px(signal.entry_high)}",
         f"🚫 Không đuổi quá: {_fmt_px(signal.max_chase_price)} | ⏳ Hết hạn: {signal.ttl_seconds}s",
@@ -70,7 +83,7 @@ def format_sniper_telegram_message(signal: SniperSignal) -> str:
         "",
         f"⚖️ Quản trị vốn (MEXC Web 0% · Isolated · Thanh lý xa >= 5x SL):",
         f"  • Rủi ro {signal.risk_pct:.2f}% vốn -> Size ~${signal.suggested_notional_usd:,.0f} (Margin ~${signal.suggested_margin_usd:,.0f})",
-    ]
+    ])
     if signal.mexc_ref_price is not None:
         lines.append(f"  • Giá tham chiếu MEXC: {_fmt_px(signal.mexc_ref_price)}")
 
@@ -86,8 +99,9 @@ def format_sniper_telegram_message(signal: SniperSignal) -> str:
     pdh_v = getattr(signal, "pdh_price", None)
     pdl_v = getattr(signal, "pdl_price", None)
     lvl_part = f" · PDH {_fmt_px(pdh_v)}/PDL {_fmt_px(pdl_v)}" if (pdh_v and pdl_v) else ""
+    regime_part = f" · 🧭 {regime_lbl}" if regime_lbl and regime_lbl != "NEUTRAL" else ""
     lines.append(
-        f"📡 Bối cảnh: BTC z={signal.btc_15m_zscore:+.2f} ({signal.btc_shock_state}) · OBI {signal.obi:+.2f}{cvd_part}{oi_part}{lvl_part} · {signal.session_label}"
+        f"📡 Bối cảnh: BTC z={signal.btc_15m_zscore:+.2f} ({signal.btc_shock_state}) · OBI {signal.obi:+.2f}{cvd_part}{oi_part}{lvl_part}{regime_part} · {signal.session_label}"
     )
     if signal.news_status_vi and signal.news_status_vi != "Chưa bật lá chắn tin":
         lines.append(f"📰 Tin tức: {signal.news_status_vi}")

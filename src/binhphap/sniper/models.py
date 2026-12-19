@@ -90,6 +90,10 @@ class SniperSignal(BaseModel):
     oi_delta_5m_pct: Optional[float] = None
     pdh_price: Optional[float] = None
     pdl_price: Optional[float] = None
+    # V4.0 Quant Predator: Multi-School S-Tier Fusion & Adaptive Regime Context
+    confluent_setups: List[str] = Field(default_factory=list)
+    confluent_schools_count: int = Field(default=1, ge=1)
+    regime_label: str = "NEUTRAL"
 
 
 class SniperTrackedOutcome(BaseModel):
@@ -107,6 +111,9 @@ class SniperTrackedOutcome(BaseModel):
     tp1: float
     tp2: float
     tp1_close_pct: int = 70
+    suggested_leverage: float = 10.0
+    sl_distance_pct: float = 0.0
+    confluent_setups: List[str] = Field(default_factory=list)
     time_exit_minutes: int = 12
     created_at: datetime
     status: str = "PENDING"  # 'PENDING' | 'HIT_TP2' | 'HIT_TP1' | 'HIT_SL' | 'TIME_EXIT' | 'UNFILLED'
@@ -126,6 +133,7 @@ class SniperSetupStats(BaseModel):
     win_rate_pct: float = 0.0
     avg_r: float = 0.0
     healthy: bool = True
+    hot_setup: bool = False
     health_reason: str = "Đang thu thập dữ liệu (chưa đủ mẫu tối thiểu)"
 
 
