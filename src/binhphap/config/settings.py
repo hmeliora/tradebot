@@ -250,7 +250,10 @@ class AppConfig:
     ) -> "AppConfig":
         base_dir = root_dir or _default_root_dir()
         config_dir = base_dir / "config"
-        env_settings = env or EnvSettings()
+        # Resolve dotenv against the application root rather than the shell's current
+        # working directory. This keeps local API credentials available when the
+        # server is restarted by an updater, shortcut, or service from another folder.
+        env_settings = env or EnvSettings(_env_file=base_dir / ".env")
 
         # Production fail-fast security guardrail: refuse weak/default API token in prod
         if env_settings.app_env.lower() == "prod":
