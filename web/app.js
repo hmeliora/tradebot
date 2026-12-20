@@ -1076,7 +1076,7 @@ async function runAutonomousInspectorStep() {
         } else {
           clearInspectorPriceLines();
         }
-        const vTxt = `⚡ [TIỆM CẬN ${score.toFixed(0)}/80đ] ${target.symbol} (${tf3.toUpperCase()}) · ${it.best_setup || "Đang hình thành"} → Sang cặp kế`;
+        const vTxt = `⚡ [TIỆM CẬN ${score.toFixed(0)}/100đ] ${target.symbol} (${tf3.toUpperCase()}) · ${it.best_setup || "Đang hình thành"} → Sang cặp kế`;
         setInspectorHud(vTxt, vTxt);
         renderSniperDeck();
         updateKineticOverlay();
@@ -2766,14 +2766,14 @@ class AgentNeuralMeshEngine {
           vote: isSweepHit ? "YES" : "CAUTION", score: isSweepHit ? 0.92 : 0.48, weight: 1.0,
           role: "Động cơ Quét Râu SFP & Micro Flush (#1, #2)",
           shortTask: isSweepHit ? `${curScore.toFixed(0)}đ [1]` : "SCAN [~]",
-          reason: isSweepHit ? `${curSym}: Kích hoạt ${curItem.best_setup} (${curScore.toFixed(0)}/80đ).` : `${curSym}: Chưa xuất hiện bẫy quét thanh khoản SFP / Micro Flush.`,
+          reason: isSweepHit ? `${curSym}: Kích hoạt ${curItem.best_setup} (${curScore.toFixed(0)}/100đ).` : `${curSym}: Chưa xuất hiện bẫy quét thanh khoản SFP / Micro Flush.`,
         },
         {
           id: "SPEC2", label: "SQUEEZE/ORB", code: "α2", nx: 0.205, ny: 0.48, stage: 1,
           vote: isBreakHit ? "YES" : "CAUTION", score: isBreakHit ? 0.92 : 0.48, weight: 1.0,
           role: "Động cơ Nén Squeeze · Phiên ORB · BTC Laggard (#5–#7)",
           shortTask: isBreakHit ? `${curScore.toFixed(0)}đ [1]` : "SCAN [~]",
-          reason: isBreakHit ? `${curSym}: Phát hiện phá biên ${curItem.best_setup} (${curScore.toFixed(0)}/80đ).` : `${curSym}: Chưa phá biên nén Squeeze / Phiên Âu-Mỹ / Alt chạy bù BTC.`,
+          reason: isBreakHit ? `${curSym}: Phát hiện phá biên ${curItem.best_setup} (${curScore.toFixed(0)}/100đ).` : `${curSym}: Chưa phá biên nén Squeeze / Phiên Âu-Mỹ / Alt chạy bù BTC.`,
         },
         {
           id: "BOOK", label: "CVD / OBI α3", code: "α3", nx: 0.205, ny: 0.80, stage: 1,
@@ -2809,13 +2809,13 @@ class AgentNeuralMeshEngine {
           vote: binaryBit === 1 ? "YES" : binaryBit === 0 ? "VETO" : "CAUTION",
           score: Math.min(0.99, Math.max(0.15, curScore / 100)),
           weight: 1.0,
-          role: "Cổng Quyết Định Nhị Phân Lượng Tử (≥80đ = [1] · <80đ = [0])",
+          role: "Ngưỡng A 70đ cho phiếu tay · A+ 80đ cho CrossPaper và AI phản biện",
           shortTask: binaryBit === 1 ? `BIT [1] ${curScore.toFixed(0)}đ` : curScore >= 70 ? `BIT [~] ${curScore.toFixed(0)}đ` : `BIT [0] ${curScore.toFixed(0)}đ`,
           reason: curScore >= 80
-            ? `BIT [1] KÍCH HOẠT: ${curSym} đạt ${curScore.toFixed(0)}/80đ hội tụ 6 cửa ải → Thông qua cổng nhị phân!`
+            ? `BIT [1] A+ KÍCH HOẠT: ${curSym} đạt ${curScore.toFixed(0)}/100đ → Đủ ngưỡng A+ 80đ cho AI phản biện và CrossPaper.`
             : curScore >= 70
-              ? `BIT [~] CẬN A+: ${curSym} đạt ${curScore.toFixed(0)}/80đ → Lưu cố định vào Sổ Kèo ≥70đ để bạn tự quyết, chưa bắn Tele.`
-              : `BIT [0] KHÓA NHIỄU: ${curSym} mới đạt ${curScore.toFixed(0)}/80đ → Cổng nhị phân chặn FOMO.`,
+              ? `BIT [A] ĐỦ NGƯỠNG: ${curSym} đạt ${curScore.toFixed(0)}/100đ → Chờ xác nhận entry rồi gửi phiếu tay.`
+              : `BIT [0] CHƯA ĐỦ: ${curSym} mới đạt ${curScore.toFixed(0)}/100đ → Chờ setup rõ hơn.`,
         },
         {
           id: "EXECUTOR", label: "BULL-BEAR AI", code: "Ψ", nx: 0.755, ny: 0.48, stage: 4,
@@ -2824,7 +2824,7 @@ class AgentNeuralMeshEngine {
           shortTask: curScore >= 80 ? "APPROVE [1]" : pulseStance,
           reason: curScore >= 80
             ? `🏆 AI Bull vs Bear duyệt ${curSym} (${curScore.toFixed(0)}đ) → Bắn phiếu bấm tay Phí theo cấu hình qua Telegram!`
-            : `AI Check 10p: ${pulseStance} · Chờ cổng Binary [1] (≥80đ) để mở phiên tranh luận Bull vs Bear.`,
+            : `AI Check 10p: ${pulseStance} · AI Bull vs Bear chỉ tranh luận kèo A+ từ 80đ; kèo A 70–79đ vẫn qua kiểm tra entry riêng.`,
         },
         {
           id: "BRAIN", label: "QUANT BRAIN", code: "∞", nx: 0.925, ny: 0.48, stage: 5,
@@ -3954,7 +3954,7 @@ function renderDedicatedSignalSidebar(sig) {
       el(
         "div",
         "insp-sub mono",
-        isAPlus ? "⚠️ LƯU Ý NHỎ KHI VÀO LỆNH:" : "⚠️ ĐIỂM CÒN THIẾU (VÌ SAO CHƯA ĐẠT 80đ):"
+          isAPlus ? "⚠️ LƯU Ý NHỎ KHI VÀO LỆNH:" : "⚠️ ĐIỂM CÒN THIẾU / CỬA KIỂM TRA:"
       )
     );
     sig.failed_gates.forEach((g) => host.appendChild(el("div", "lr-meta mono warn", `• ${g}`)));
@@ -5204,6 +5204,97 @@ function renderRiskTelemetry(risk, limits = null) {
 
 function renderMacroTelemetry(macroResp) {
   state.macro = macroResp;
+  const scanLog = (state.sniperScanLog && state.sniperScanLog.length)
+    ? state.sniperScanLog
+    : (Array.isArray(state.sniper?.recent_scan_log) ? state.sniper.recent_scan_log : []);
+  const symbol = state.selectedScanSymbol || state.inspector.currentSymbol || $("sniper-chart-symbol")?.value || "BTC/USDT";
+  renderSniperSignalContext(scanLog.find((x) => x.symbol === symbol) || null, symbol, macroResp);
+}
+
+function renderSniperSignalContext(scanItem, symbol, macroResp = state.macro) {
+  const symbolEl = $("sniper-context-symbol");
+  if (symbolEl) symbolEl.textContent = `TÍN HIỆU GIAO DỊCH · ${symbol || "ĐANG CHỜ QUÉT"}`;
+
+  const scoreValue = $("sniper-score-value");
+  const scoreArc = $("sniper-score-arc");
+  const scoreStatus = $("sniper-score-status");
+  const scoreReason = $("sniper-score-reason");
+  const hasScan = Boolean(scanItem);
+  const score = hasScan ? Math.max(0, Math.min(100, Number(scanItem.best_score || 0))) : 0;
+  if (scoreValue) scoreValue.textContent = hasScan ? String(Math.round(score)) : "—";
+  if (scoreArc) {
+    scoreArc.setAttribute("stroke-dasharray", `${(score / 100) * 239} 239`);
+    scoreArc.classList.toggle("is-ready", hasScan && score >= 70);
+    scoreArc.classList.toggle("is-empty", !hasScan);
+  }
+
+  const action = String(scanItem?.decision_action || "").toUpperCase();
+  let statusText = "Đang đợi vòng quét";
+  if (hasScan) {
+    if (action.includes("CHỐT A+") || action.includes("S-TIER")) statusText = `ENTRY ĐẠT · ${scanItem.decision_action}`;
+    else if (action.includes("ĐỦ CHUẨN A")) statusText = "ENTRY ĐẠT · HẠNG A";
+    else if (action.includes("CHỜ ENTRY") || action.includes("CHỜ XÁC NHẬN ENTRY")) statusText = "CHỜ XÁC NHẬN ENTRY";
+    else if (action.includes("KHÔNG ĐẶT")) statusText = "ĐANG BỊ LỌC · CHƯA ĐỦ ĐIỀU KIỆN";
+    else if (score >= 70) statusText = "ĐỦ 70Đ · CHỜ ENTRY";
+    else if (score >= 50) statusText = "ĐANG CHỜ THÊM XÁC NHẬN";
+    else statusText = "CHƯA CÓ SETUP ĐẠT NGƯỠNG";
+  }
+  if (scoreStatus) {
+    scoreStatus.textContent = statusText;
+    scoreStatus.classList.toggle("is-ready", hasScan && score >= 70 && !action.includes("KHÔNG ĐẶT"));
+  }
+  if (scoreReason) {
+    const reason = scanItem?.short_reason_vi || scanItem?.missing_reasons?.[0]
+      || (hasScan ? "Đang chờ nến đóng và xác nhận giá vào." : "Điểm setup sẽ hiện khi Sniper quét cặp đang chọn.");
+    scoreReason.textContent = reason;
+  }
+
+  const tfBias = scanItem?.tf_bias || {};
+  [["m1", "1m"], ["m3", "3m"], ["m5", "5m"]].forEach(([id, key]) => {
+    const elTrend = $(`sniper-trend-${id}`);
+    if (!elTrend) return;
+    const bias = String(tfBias[key] || "").toUpperCase();
+    let label = "Chưa quét";
+    let cls = "is-flat";
+    if (bias.includes("TĂNG") || bias.includes("UP")) { label = "↗ Tăng"; cls = "is-up"; }
+    else if (bias.includes("GIẢM") || bias.includes("DOWN")) { label = "↘ Giảm"; cls = "is-down"; }
+    else if (bias) { label = "↔ Ngang"; cls = "is-flat"; }
+    elTrend.textContent = label;
+    elTrend.className = cls;
+  });
+
+  const macro = macroResp?.macro_feeds || {};
+  const fngValue = Number(macro.fear_greed_value);
+  const valueEl = $("sniper-fng-value");
+  const fillEl = $("sniper-fng-fill");
+  const dateEl = $("sniper-fng-date");
+  if (Number.isFinite(fngValue) && macro.fear_greed_value != null) {
+    const labels = {
+      "Extreme Fear": "Sợ hãi cực độ",
+      Fear: "Sợ hãi",
+      Neutral: "Trung lập",
+      Greed: "Hưng phấn",
+      "Extreme Greed": "Hưng phấn cực độ",
+    };
+    const rawLabel = String(macro.fear_greed_label || "");
+    const fngUpdated = new Date(macro.fear_greed_timestamp || "");
+    const isFngStale = !Number.isNaN(fngUpdated.getTime()) && (Date.now() - fngUpdated.getTime()) > 48 * 3600 * 1000;
+    if (valueEl) valueEl.textContent = `${Math.round(fngValue)}/100 · ${labels[rawLabel] || rawLabel || "Tâm lý BTC"}${isFngStale ? " · DỮ LIỆU CŨ" : ""}`;
+    if (fillEl) {
+      fillEl.style.left = `${Math.max(3, Math.min(97, fngValue))}%`;
+      fillEl.style.opacity = "1";
+    }
+    if (dateEl) {
+      const date = Number.isNaN(fngUpdated.getTime())
+        ? "Ngày cập nhật chưa rõ"
+        : new Intl.DateTimeFormat("vi-VN", { timeZone: "Asia/Ho_Chi_Minh", day: "2-digit", month: "2-digit", year: "numeric" }).format(fngUpdated);
+      dateEl.textContent = `Dữ liệu ngày ${date}`;
+    }
+  } else {
+    if (valueEl) valueEl.textContent = "Chưa có dữ liệu";
+    if (fillEl) fillEl.style.opacity = "0";
+    if (dateEl) dateEl.textContent = "Đang chờ nguồn dữ liệu";
+  }
 }
 
 function renderLearningTelemetry(lrn) {
@@ -5997,9 +6088,11 @@ function renderSniperDeck() {
   // Top approaching pairs (50–69 pts or QUAN SÁT, max 3) — omit noisy 0-score abstentions!
   const approaching = scanLog
     .filter(
-      (item) =>
-        (Number(item.best_score || 0) >= 50 || item.decision_action === "QUAN SÁT") &&
+      (item) => {
+        const score = Number(item.best_score || 0);
+        return ((score >= 50 && score < 70) || item.decision_action === "QUAN SÁT") &&
         !signals.some((s) => s.symbol === item.symbol)
+      }
     )
     .sort((a, b) => Number(b.best_score || 0) - Number(a.best_score || 0))
     .slice(0, 3);
@@ -6016,7 +6109,7 @@ function renderSniperDeck() {
       const left = el("div");
       const score = Number(item.best_score || 0);
       const symLine = el("div", "lr-sym mono", `⚡ ${item.symbol}`);
-      symLine.appendChild(el("span", "lux-pill pill-warn", `${score.toFixed(0)}/80đ`));
+      symLine.appendChild(el("span", "lux-pill pill-warn", `${score.toFixed(0)}/100đ`));
       left.appendChild(symLine);
       left.appendChild(
         el(
@@ -6052,8 +6145,9 @@ function renderSniperDeck() {
   }
 
   // Single compact live-inspecting card for the pair currently being scanned
-  const curSym = state.inspector.currentSymbol || $("sniper-chart-symbol")?.value || "BTC/USDT";
+  const curSym = state.selectedScanSymbol || state.inspector.currentSymbol || $("sniper-chart-symbol")?.value || "BTC/USDT";
   const curItem = scanLog.find((x) => x.symbol === curSym);
+  renderSniperSignalContext(curItem || null, curSym, state.macro);
   const activeCard = el("div", `ladder-row${!selected ? " selected" : ""}`);
   const aLeft = el("div");
   const aSym = el("div", "lr-sym mono", `🔍 ĐANG SOI: ${curSym}`);
@@ -6229,7 +6323,7 @@ function renderSniperDeck() {
         el(
           "div",
           "insp-sub mono",
-          isAPlus ? "⚠️ LƯU Ý NHỎ KHI VÀO LỆNH:" : "⚠️ ĐIỂM CÒN THIẾU (VÌ SAO CHƯA ĐẠT 80đ / BỊ CẢNH BÁO):"
+          isAPlus ? "⚠️ LƯU Ý NHỎ KHI VÀO LỆNH:" : "⚠️ ĐIỂM CÒN THIẾU / CỬA KIỂM TRA:"
         )
       );
       sel.failed_gates.forEach((g) => detailHost.appendChild(el("div", "lr-meta mono warn", `• ${g}`)));
@@ -6255,9 +6349,9 @@ function renderSniperDeck() {
     const score = Number(selScan.best_score || 0);
     $("sn-detail-title").textContent = `${selScan.symbol} · ${act}`;
     $("sn-detail-sub").textContent = score > 0
-      ? `Bài gần nhất: ${selScan.best_setup || "—"} (${selScan.best_tf || "5m"}) · ${score.toFixed(0)}/80đ`
+      ? `Bài gần nhất: ${selScan.best_setup || "—"} (${selScan.best_tf || "5m"}) · ${score.toFixed(0)}/100đ`
       : `Giá $${fmtPx(selScan.price)} · Soi đủ 16 bài Quant V4.0 M1/M3/M5`;
-    $("sn-detail-lev").textContent = act === "QUAN SÁT" ? "RÌNH VÀO" : "ĐỨNG NGOÀI";
+    $("sn-detail-lev").textContent = act.includes("CHỜ") ? "CHỜ ENTRY" : act.includes("ĐỦ CHUẨN A") ? "ENTRY ĐẠT" : act === "QUAN SÁT" ? "RÌNH VÀO" : "ĐỨNG NGOÀI";
 
     // If Sổ Kèo already has >=70pt signals while user is inspecting a live scan pair, keep 1-click access to the latest signal chart!
     if (signals.length) {
@@ -6357,7 +6451,7 @@ function updateKineticOverlay() {
       {
         agent_name: "SCAN",
         vote: curScore >= 50 && (curSetup.includes("SFP") || curSetup.includes("FLUSH")) ? "YES" : "CAUTION",
-        reason: `${curSym}: Bài #1 SFP Quét Râu & #2 Micro Flush (${curScore.toFixed(0)}/80đ).`,
+        reason: `${curSym}: Bài #1 SFP Quét Râu & #2 Micro Flush (${curScore.toFixed(0)}/100đ).`,
       },
       {
         agent_name: "MACRO",

@@ -4,6 +4,7 @@ Runs exclusively on its own background schedule (5-10m) so it adds 0ms latency t
 1. Hyperliquid `predictedFundings` (cross-venue next-cycle funding forecast: HL / Binance / Bybit).
 2. Deribit Public `DVOL` (BTC 30-day implied volatility index).
 3. Coinbase Spot Premium (`BTC-USD` vs `BTC/USDT` in bps — institutional US spot flow proxy).
+4. Alternative.me daily Bitcoin Fear & Greed Index (display context only, cached for 6 hours).
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ logger = logging.getLogger("binhphap.exchanges.macro_feeds")
 HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
 DERIBIT_DVOL_URL = "https://www.deribit.com/api/v2/public/get_volatility_index_data"
 COINBASE_BTC_TICKER_URL = "https://api.exchange.coinbase.com/products/BTC-USD/ticker"
+ALTERNATIVE_ME_FEAR_GREED_URL = "https://api.alternative.me/fng/"
 
 EXCHANGE_TO_HL_VENUE: Dict[str, str] = {
     "hyperliquid": "HlPerp",
@@ -37,6 +39,9 @@ class MacroFeedsSnapshot(BaseModel):
     deribit_dvol: Optional[float] = None
     coinbase_btc_price: Optional[float] = None
     coinbase_premium_bps: Optional[float] = None
+    fear_greed_value: Optional[int] = Field(default=None, ge=0, le=100)
+    fear_greed_label: Optional[str] = None
+    fear_greed_timestamp: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     sources_ok: List[str] = Field(default_factory=list)
 
@@ -101,6 +106,25 @@ def compute_coinbase_premium_bps(coinbase_price: Optional[float], reference_usdt
     return round(bps, 2)
 
 
+def parse_fear_greed_index(payload: Any) -> Optional[Dict[str, Any]]:
+    """Parse Alternative.me's latest daily BTC Fear & Greed reading."""
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return None
+    row = rows[0]
+    try:
+        value = int(row.get("value"))
+        timestamp = datetime.fromtimestamp(int(row.get("timestamp")), tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    if not 0 <= value <= 100:
+        return None
+    label = str(row.get("value_classification") or "").strip()
+    if not label:
+        return None
+    return {"value": value, "label": label, "timestamp": timestamp}
+
+
 class FreeMacroFeedsClient:
     """Out-of-band fail-open macro feeds poller with strict 3s timeout and stale-TTL expiry."""
 
@@ -116,12 +140,22 @@ class FreeMacroFeedsClient:
         self._snapshot = MacroFeedsSnapshot()
         self._last_fetch_mono: float = 0.0
         self._last_ok_mono: float = 0.0
+        self._fear_greed_cache_ttl = 6 * 3600.0
+        self._fear_greed_retry_seconds = 300.0
+        self._fear_greed_last_attempt_mono: float = 0.0
+        self._fear_greed_last_fetch_ok = False
 
     @property
     def snapshot(self) -> MacroFeedsSnapshot:
         """Return cached snapshot or cleanly expire stale values past max_stale_seconds."""
         if self._last_ok_mono > 0.0 and (time.monotonic() - self._last_ok_mono) > self._max_stale:
-            return MacroFeedsSnapshot()
+            # Keep the daily sentiment reading visible with its original timestamp;
+            # intraday feeds expire normally and the UI can mark the daily value stale.
+            return MacroFeedsSnapshot(
+                fear_greed_value=self._snapshot.fear_greed_value,
+                fear_greed_label=self._snapshot.fear_greed_label,
+                fear_greed_timestamp=self._snapshot.fear_greed_timestamp,
+            )
         return self._snapshot
 
     def get_predicted_funding(self, symbol: str, exchange: str) -> Optional[float]:
@@ -143,7 +177,7 @@ class FreeMacroFeedsClient:
         reference_btc_usdt_price: float = 0.0,
         force: bool = False,
     ) -> MacroFeedsSnapshot:
-        """Concurrently fetch all 3 free feeds under a strict 3s timeout; never raises."""
+        """Concurrently fetch live feeds and refresh the cached daily sentiment; never raises."""
         now_mono = time.monotonic()
         if not force and self._last_fetch_mono > 0.0 and (now_mono - self._last_fetch_mono) < self._cache_ttl:
             if reference_btc_usdt_price > 0.0 and self._snapshot.coinbase_btc_price:
@@ -153,16 +187,31 @@ class FreeMacroFeedsClient:
             return self.snapshot
 
         self._last_fetch_mono = now_mono
+        fear_greed_due = (
+            self._fear_greed_last_attempt_mono <= 0.0
+            or now_mono - self._fear_greed_last_attempt_mono >= (
+                self._fear_greed_cache_ttl if self._fear_greed_last_fetch_ok else self._fear_greed_retry_seconds
+            )
+        )
+        if fear_greed_due:
+            self._fear_greed_last_attempt_mono = now_mono
         timeout = httpx.Timeout(self._timeout)
         sources_ok: List[str] = []
 
         async with httpx.AsyncClient(timeout=timeout) as client:
-            hl_res, dvol_res, cb_res = await asyncio.gather(
+            requests = [
                 self._fetch_hl_predicted(client),
                 self._fetch_deribit_dvol(client),
                 self._fetch_coinbase_btc(client),
-                return_exceptions=False,
-            )
+            ]
+            if fear_greed_due:
+                requests.append(self._fetch_fear_greed(client))
+            results = await asyncio.gather(*requests, return_exceptions=False)
+
+        hl_res, dvol_res, cb_res = results[:3]
+        fear_greed_res = results[3] if fear_greed_due else None
+        if fear_greed_due:
+            self._fear_greed_last_fetch_ok = fear_greed_res is not None
 
         prev = self.snapshot
         predicted = hl_res if hl_res else prev.predicted_funding_by_symbol
@@ -179,6 +228,12 @@ class FreeMacroFeedsClient:
 
         premium_bps = compute_coinbase_premium_bps(cb_px, reference_btc_usdt_price)
 
+        fng_value = fear_greed_res["value"] if fear_greed_res else prev.fear_greed_value
+        fng_label = fear_greed_res["label"] if fear_greed_res else prev.fear_greed_label
+        fng_timestamp = fear_greed_res["timestamp"] if fear_greed_res else prev.fear_greed_timestamp
+        if fear_greed_res:
+            sources_ok.append("alternative_me_fear_greed")
+
         if sources_ok:
             self._last_ok_mono = now_mono
             self._snapshot = MacroFeedsSnapshot(
@@ -186,6 +241,9 @@ class FreeMacroFeedsClient:
                 deribit_dvol=dvol,
                 coinbase_btc_price=cb_px,
                 coinbase_premium_bps=premium_bps,
+                fear_greed_value=fng_value,
+                fear_greed_label=fng_label,
+                fear_greed_timestamp=fng_timestamp,
                 updated_at=datetime.now(timezone.utc),
                 sources_ok=sources_ok,
             )
@@ -228,4 +286,13 @@ class FreeMacroFeedsClient:
             return px if px > 0.0 else None
         except Exception as exc:
             logger.debug("Coinbase BTC spot ticker fail-open: %s", exc)
+            return None
+
+    async def _fetch_fear_greed(self, client: httpx.AsyncClient) -> Optional[Dict[str, Any]]:
+        try:
+            resp = await client.get(ALTERNATIVE_ME_FEAR_GREED_URL, params={"limit": 1})
+            resp.raise_for_status()
+            return parse_fear_greed_index(resp.json())
+        except Exception as exc:
+            logger.debug("Alternative.me Fear & Greed fail-open: %s", exc)
             return None

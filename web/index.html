@@ -521,7 +521,7 @@
           <span id="sn-detail-lev" class="lux-pill mono">BẨY AN TOÀN</span>
         </div>
         <div id="sniper-detail-body" class="col-scroll padded">
-          <div class="empty-msg">Chỉ kèo đạt ≥80/100 điểm qua 6 cửa ải + AI Bull vs Bear mới được bắn Telegram.</div>
+          <div class="empty-msg">Kèo từ 70 điểm có thể vào phiếu sau kiểm tra entry; AI Bull vs Bear và CrossPaper vẫn yêu cầu A+ từ 80 điểm.</div>
         </div>
       </article>
 
@@ -554,6 +554,47 @@
           <div id="sniper-abstention-banner" class="sniper-iso-banner mono">
             🤖 TỰ ĐỘNG 24/7: Bắn Telegram kèo sạch ≥70đ (Hạng A / A+) · Không chắc tự đứng ngoài.
           </div>
+
+          <section class="sniper-signal-context mono" aria-label="Điểm tín hiệu và tâm lý thị trường">
+            <div class="sniper-context-head">
+              <strong id="sniper-context-symbol">TÍN HIỆU GIAO DỊCH · ĐANG CHỜ QUÉT</strong>
+              <span class="sniper-context-threshold">NGƯỠNG A · 70Đ</span>
+            </div>
+            <div class="sniper-context-main">
+              <div class="sniper-score-wrap">
+                <svg class="sniper-score-gauge" viewBox="0 0 180 108" role="img" aria-label="Điểm hội tụ từ 0 đến 100">
+                  <path class="sniper-score-track" d="M 14 94 A 76 76 0 0 1 166 94" />
+                  <path id="sniper-score-arc" class="sniper-score-arc" d="M 14 94 A 76 76 0 0 1 166 94" />
+                  <text id="sniper-score-value" class="sniper-score-value" x="90" y="78">—</text>
+                  <text class="sniper-score-unit" x="122" y="78">/100</text>
+                </svg>
+                <strong id="sniper-score-status" class="sniper-score-status">Đang đợi vòng quét</strong>
+                <span id="sniper-score-reason" class="sniper-score-reason">Điểm setup sẽ hiện khi Sniper quét cặp đang chọn.</span>
+              </div>
+              <div class="sniper-context-side">
+                <div class="sniper-context-section-title">Xu hướng đa khung</div>
+                <div class="sniper-timeframe-grid">
+                  <div><span>M1</span><strong id="sniper-trend-m1">—</strong></div>
+                  <div><span>M3</span><strong id="sniper-trend-m3">—</strong></div>
+                  <div><span>M5</span><strong id="sniper-trend-m5">—</strong></div>
+                </div>
+                <div class="sniper-fng-card">
+                  <div class="sniper-fng-head">
+                    <strong>Fear &amp; Greed · BTC</strong>
+                    <span id="sniper-fng-value">Đang tải</span>
+                  </div>
+                  <div class="sniper-fng-track" aria-label="Chỉ số từ sợ hãi đến hưng phấn">
+                    <span id="sniper-fng-fill"></span>
+                  </div>
+                  <div class="sniper-fng-foot">
+                    <span id="sniper-fng-date">Chưa có dữ liệu</span>
+                    <a href="https://alternative.me/crypto/fear-and-greed-index/" target="_blank" rel="noopener noreferrer">Nguồn: Alternative.me</a>
+                  </div>
+                  <small>Chỉ báo tâm lý BTC cập nhật theo ngày · Chỉ bối cảnh, không tự mở/chặn lệnh.</small>
+                </div>
+              </div>
+            </div>
+          </section>
 
           <div class="kv-grid mono">
             <div><span>Lần quét cuối</span><strong id="sniper-last-scan">—</strong></div>

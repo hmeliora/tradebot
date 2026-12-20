@@ -415,7 +415,7 @@ class AIAdvisor:
                 stance = "CANH MUA" if bias_top == "LONG" else ("CANH BÁN" if bias_top == "SHORT" else "ĐỨNG NGOÀI")
                 summary = (
                     f"Thị trường có {len([c for c in candidates if float(c.get('best_score', 0)) >= 50])} cặp tiệm cận chuẩn A+ "
-                    f"(dẫn đầu {candidates[0].get('symbol', '')} {top_score:.0f}/80đ). Chờ đủ 6 cửa ải đóng nến."
+                    f"(dẫn đầu {candidates[0].get('symbol', '')} {top_score:.0f}/100đ). Chờ đủ 6 cửa ải đóng nến."
                 )
             else:
                 stance = "ĐỨNG NGOÀI"
@@ -449,7 +449,7 @@ class AIAdvisor:
             "stance": stance,
             "summary_vi": summary,
             "watch_symbols": watch_symbols,
-            "risk_note_vi": news_reason if not news_allow else "Không đuổi giá khi nến chưa đóng; chỉ vào khi đạt ≥80đ.",
+            "risk_note_vi": news_reason if not news_allow else "Không đuổi giá khi nến chưa đóng; phiếu tay từ 70đ cần xác nhận entry, AI/CrossPaper yêu cầu 80đ.",
         }
 
     async def run_tactical_market_pulse(self, snapshot: Dict[str, object]) -> Dict[str, object]:
@@ -467,7 +467,7 @@ class AIAdvisor:
                 tfb = c.get("tf_bias") if isinstance(c.get("tf_bias"), dict) else {}
                 cand_lines.append(
                     f"- {c.get('symbol')}: gia=${float(c.get('price', 0) or 0):g}, "
-                    f"score={float(c.get('best_score', 0) or 0):.0f}/80, "
+                    f"score={float(c.get('best_score', 0) or 0):.0f}/100, "
                     f"setup={c.get('best_setup') or 'none'}, "
                     f"OBI={float(c.get('obi', 0) or 0):+.2f}, "
                     f"M15={tfb.get('15m', '-')}/M5={tfb.get('5m', '-')}/M1={tfb.get('1m', '-')}"

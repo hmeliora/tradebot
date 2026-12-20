@@ -324,7 +324,7 @@ class TradingPlatform:
         permanent_ledger = self.repo.list_permanent_outcomes(limit=5000)
         self.sniper_tracker.restore_from_journal(permanent_ledger or self.latest_sniper_signals)
         self.recent_sniper_scan_log: List[Dict[str, object]] = []
-        self.last_sniper_abstention_vi: str = "Sẵn sàng quét chuẩn A+ (≥80đ) — Không chắc không đánh."
+        self.last_sniper_abstention_vi: str = "Sẵn sàng quét kèo A từ 70đ · A+ từ 80đ — Không chắc không đánh."
         self.last_sniper_scan: Optional[datetime] = None
 
         # #024 Autonomous News/Macro/Polymarket Shield & #025 Sub-Second Public WebSocket Stream
@@ -1531,14 +1531,17 @@ class TradingPlatform:
                         decision_action = "CHỜ XÁC NHẬN ENTRY"
                     elif best_score >= 80.0:
                         decision_action = "CHỜ XÁC NHẬN ENTRY"
+                    elif best_score >= 70.0:
+                        decision_action = "CHỜ XÁC NHẬN ENTRY"
+                        missing_reasons.append("Đạt ngưỡng A 70đ · Chờ kiểm tra giá vào và sổ lệnh")
                     elif best_score >= 62.0:
                         decision_action = "QUAN SÁT"
                         missing_reasons.append(
-                            f"Điểm hội tụ mới đạt {best_score:.0f}/80đ — chờ thêm xác nhận OBI / thanh lý / sóng BTC"
+                            f"Điểm hội tụ mới đạt {best_score:.0f}/100đ — chờ thêm xác nhận OBI / thanh lý / sóng BTC"
                         )
                     else:
                         decision_action = "KHÔNG ĐẶT"
-                        missing_reasons.append(f"Điểm hội tụ quá thấp ({best_score:.0f}/80đ) -> Không đạt chuẩn A+")
+                        missing_reasons.append(f"Điểm hội tụ dưới ngưỡng 70 ({best_score:.0f}/100đ)")
                 else:
                     decision_action = "KHÔNG ĐẶT"
                     if not news_dec.allow_trade:
@@ -1670,10 +1673,18 @@ class TradingPlatform:
                 row["short_reason_vi"] = f"Đạt chuẩn A+ ({sig_ok.confluence_score:.0f}đ) · {sig_ok.ai_note_vi or (sig_ok.passed_gates[0] if sig_ok.passed_gates else 'Hội tụ 6 cửa')}"
             elif rsym in rejected_by_sym:
                 sig_rej = rejected_by_sym[rsym]
-                row["decision_action"] = "QUAN SÁT" if (sig_rej.grade == "A" and sig_rej.ai_verdict != "REJECT") else "KHÔNG ĐẶT"
+                rej_score = float(sig_rej.confluence_score or 0.0)
+                row["decision_action"] = (
+                    "CHỜ XÁC NHẬN ENTRY"
+                    if sig_rej.grade == "A" and sig_rej.ai_verdict != "REJECT" and rej_score >= 70.0
+                    else ("QUAN SÁT" if (sig_rej.grade == "A" and sig_rej.ai_verdict != "REJECT") else "KHÔNG ĐẶT")
+                )
                 row["best_score"] = round(sig_rej.confluence_score, 1)
                 row["why_reasons"] = list(sig_rej.passed_gates[:5])
-                row["missing_reasons"] = list(sig_rej.failed_gates[:5]) or [f"Điểm {sig_rej.confluence_score:.0f}/80đ chưa đủ A+"]
+                row["missing_reasons"] = list(sig_rej.failed_gates[:5]) or [
+                    f"Đạt ngưỡng A {rej_score:.0f}/100đ · chờ kiểm tra entry" if rej_score >= 70.0
+                    else f"Điểm {rej_score:.0f}/100đ chưa đủ ngưỡng 70"
+                ]
                 row["ai_verdict"] = sig_rej.ai_verdict
                 row["ai_note_vi"] = sig_rej.ai_note_vi
                 row["news_summary_vi"] = sig_rej.news_status_vi
@@ -1813,7 +1824,7 @@ class TradingPlatform:
             sig_dict["telegram_sent"] = sent_tg
             for row in self.recent_sniper_scan_log:
                 if row.get("symbol") == sig.symbol:
-                    row["decision_action"] = "💎 S-TIER" if sig.grade == "S" else ("CHỐT A+" if is_ap else "QUAN SÁT")
+                    row["decision_action"] = "💎 S-TIER" if sig.grade == "S" else ("CHỐT A+" if is_ap else "ĐỦ CHUẨN A")
                     row["short_reason_vi"] = entry_check.get("reason", "Đã xác nhận entry")
                     await self.broadcast_ws(dict(row))
             serialized.append(sig_dict)
@@ -2237,7 +2248,7 @@ class TradingPlatform:
         tfb = matched.get("tf_bias") or {}
         lines = [
             f"🧠 GIẢI TRÌNH AI — {target_sym}",
-            f"• Kết luận: {matched.get('decision_action', 'KHÔNG ĐẶT')} (Điểm {float(matched.get('best_score') or 0):.0f}/80đ)",
+            f"• Kết luận: {matched.get('decision_action', 'KHÔNG ĐẶT')} (Điểm {float(matched.get('best_score') or 0):.0f}/100đ)",
             f"• Giá: ${float(matched.get('price', 0)):g} | OBI: {float(matched.get('obi') or 0):+.2f} | Cháy 60s: ${float(matched.get('liq_60s_usd') or 0):,.0f}",
             f"• Sóng: M15 {tfb.get('15m', '-')} · M5 {tfb.get('5m', '-')} · M3 {tfb.get('3m', '-')} · M1 {tfb.get('1m', '-')}",
             f"• Tin tức: {matched.get('news_summary_vi', 'Sạch')}",

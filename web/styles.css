@@ -1067,6 +1067,136 @@ body {
   font-weight: 700;
   line-height: 1.35;
 }
+.sniper-signal-context {
+  padding: 8px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sniper-context-head,
+.sniper-fng-head,
+.sniper-fng-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+}
+.sniper-context-head strong,
+.sniper-context-section-title,
+.sniper-fng-head strong {
+  color: var(--text);
+  font-size: 9.5px;
+  letter-spacing: 0.025em;
+}
+.sniper-context-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sniper-context-threshold {
+  color: var(--accent);
+  font-size: 8px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+.sniper-context-main {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.9fr) minmax(135px, 1.1fr);
+  align-items: center;
+  gap: 7px;
+}
+.sniper-score-wrap {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 1px;
+}
+.sniper-score-gauge { width: 100%; max-width: 165px; height: auto; overflow: visible; }
+.sniper-score-track,
+.sniper-score-arc {
+  fill: none;
+  stroke-width: 10;
+  stroke-linecap: round;
+}
+.sniper-score-track { stroke: var(--border-strong); opacity: 0.7; }
+.sniper-score-arc {
+  stroke: var(--warn);
+  stroke-dasharray: 0 239;
+  transition: stroke-dasharray 0.25s ease, stroke 0.25s ease;
+}
+.sniper-score-arc.is-ready { stroke: var(--pos); }
+.sniper-score-arc.is-empty { stroke: var(--border-strong); }
+.sniper-score-value {
+  fill: var(--text);
+  font-size: 30px;
+  font-weight: 800;
+  text-anchor: middle;
+}
+.sniper-score-unit { fill: var(--text-muted); font-size: 11px; }
+.sniper-score-status { color: var(--warn); font-size: 9.5px; }
+.sniper-score-status.is-ready { color: var(--pos); }
+.sniper-score-reason {
+  max-width: 180px;
+  color: var(--text-muted);
+  font-size: 8.5px;
+  line-height: 1.3;
+}
+.sniper-context-side { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.sniper-context-section-title { color: var(--text-muted); }
+.sniper-timeframe-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.sniper-timeframe-grid > div {
+  min-width: 0;
+  padding: 4px 3px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.sniper-timeframe-grid span { color: var(--text-muted); font-size: 8px; }
+.sniper-timeframe-grid strong { font-size: 8.5px; white-space: nowrap; }
+.sniper-timeframe-grid strong.is-up { color: var(--pos); }
+.sniper-timeframe-grid strong.is-down { color: var(--neg); }
+.sniper-timeframe-grid strong.is-flat { color: var(--warn); }
+.sniper-fng-card {
+  padding: 6px 7px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sniper-fng-head { font-size: 9px; }
+.sniper-fng-head span { color: var(--text); font-size: 9px; font-weight: 700; text-align: right; }
+.sniper-fng-track {
+  position: relative;
+  height: 5px;
+  border-radius: 9px;
+  background: linear-gradient(90deg, #ed5865 0%, #efaa45 50%, #32c99a 100%);
+}
+.sniper-fng-track span {
+  position: absolute;
+  top: -3px;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--surface);
+  border-radius: 50%;
+  background: var(--text);
+  box-shadow: 0 0 0 1px var(--border-strong);
+  transform: translateX(-50%);
+  transition: left 0.2s ease;
+}
+.sniper-fng-foot { color: var(--text-muted); font-size: 8.5px; }
+.sniper-fng-foot a { color: var(--accent); font-size: 8.5px; font-weight: 700; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
+.sniper-fng-card small { color: var(--text-muted); font-size: 7.5px; line-height: 1.25; }
+@media (max-width: 420px) {
+  .sniper-context-main { grid-template-columns: 1fr; }
+  .sniper-score-gauge { max-width: 190px; }
+}
 .sniper-symbols-wrap {
   display: flex;
   flex-direction: column;
