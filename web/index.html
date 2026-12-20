@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
     rel="stylesheet" />
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-  <link rel="stylesheet" href="/static/styles.css?v=74" />
+  <link rel="stylesheet" href="/static/styles.css?v=75" />
   <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
     defer onerror="var s=document.createElement('script');s.src='https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js';document.head.appendChild(s);"></script>
 </head>
@@ -330,6 +330,7 @@
     <!-- =================================================================== -->
     <!-- INDEPENDENT PANEL: 10-NODE QUANTUM BINARY NEURAL MESH               -->
     <!-- =================================================================== -->
+    <div class="neural-context-layout">
     <section class="card ai-mesh-card" id="panel-mesh" aria-label="Mạng lượng tử Quant 10 Node">
       <div class="holo-sheen" aria-hidden="true"></div>
       <div class="mesh-head">
@@ -386,6 +387,48 @@
         </aside>
       </div>
     </section>
+
+    <section class="card sniper-signal-context mono" aria-label="Điểm tín hiệu và tâm lý thị trường">
+      <div class="sniper-context-head">
+        <strong id="sniper-context-symbol">TÍN HIỆU GIAO DỊCH · ĐANG CHỜ QUÉT</strong>
+        <span class="sniper-context-threshold">NGƯỠNG A · 70Đ</span>
+      </div>
+      <div class="sniper-context-main">
+        <div class="sniper-score-wrap">
+          <svg class="sniper-score-gauge" viewBox="0 0 180 108" role="img" aria-label="Điểm hội tụ từ 0 đến 100">
+            <path class="sniper-score-track" d="M 14 94 A 76 76 0 0 1 166 94" />
+            <path id="sniper-score-arc" class="sniper-score-arc" d="M 14 94 A 76 76 0 0 1 166 94" />
+            <text id="sniper-score-value" class="sniper-score-value" x="90" y="78">—</text>
+            <text class="sniper-score-unit" x="122" y="78">/100</text>
+          </svg>
+          <strong id="sniper-score-status" class="sniper-score-status">Đang đợi vòng quét</strong>
+          <span id="sniper-score-reason" class="sniper-score-reason">Điểm setup sẽ hiện khi Sniper quét cặp đang chọn.</span>
+        </div>
+        <div class="sniper-context-side">
+          <div class="sniper-context-section-title">Xu hướng đa khung</div>
+          <div class="sniper-timeframe-grid">
+            <div><span>M1</span><strong id="sniper-trend-m1">—</strong></div>
+            <div><span>M3</span><strong id="sniper-trend-m3">—</strong></div>
+            <div><span>M5</span><strong id="sniper-trend-m5">—</strong></div>
+          </div>
+          <div class="sniper-fng-card">
+            <div class="sniper-fng-head">
+              <strong>Fear &amp; Greed · BTC</strong>
+              <span id="sniper-fng-value">Đang tải</span>
+            </div>
+            <div class="sniper-fng-track" aria-label="Chỉ số từ sợ hãi đến hưng phấn">
+              <span id="sniper-fng-fill"></span>
+            </div>
+            <div class="sniper-fng-foot">
+              <span id="sniper-fng-date">Chưa có dữ liệu</span>
+              <a href="https://alternative.me/crypto/fear-and-greed-index/" target="_blank" rel="noopener noreferrer">Nguồn: Alternative.me</a>
+            </div>
+            <small>Chỉ báo tâm lý BTC cập nhật theo ngày · Chỉ bối cảnh, không tự mở/chặn lệnh.</small>
+          </div>
+        </div>
+      </div>
+    </section>
+    </div>
 
     <!-- =================================================================== -->
     <!-- BOTTOM DECK A: ARBITRAGE (01 & 02)                                  -->
@@ -542,46 +585,6 @@
           <span id="sniper-quota-pill" class="lux-pill mono">100% ≥70đ · TELE</span>
         </div>
         <div class="exec-body">
-          <section class="sniper-signal-context mono" aria-label="Điểm tín hiệu và tâm lý thị trường">
-            <div class="sniper-context-head">
-              <strong id="sniper-context-symbol">TÍN HIỆU GIAO DỊCH · ĐANG CHỜ QUÉT</strong>
-              <span class="sniper-context-threshold">NGƯỠNG A · 70Đ</span>
-            </div>
-            <div class="sniper-context-main">
-              <div class="sniper-score-wrap">
-                <svg class="sniper-score-gauge" viewBox="0 0 180 108" role="img" aria-label="Điểm hội tụ từ 0 đến 100">
-                  <path class="sniper-score-track" d="M 14 94 A 76 76 0 0 1 166 94" />
-                  <path id="sniper-score-arc" class="sniper-score-arc" d="M 14 94 A 76 76 0 0 1 166 94" />
-                  <text id="sniper-score-value" class="sniper-score-value" x="90" y="78">—</text>
-                  <text class="sniper-score-unit" x="122" y="78">/100</text>
-                </svg>
-                <strong id="sniper-score-status" class="sniper-score-status">Đang đợi vòng quét</strong>
-                <span id="sniper-score-reason" class="sniper-score-reason">Điểm setup sẽ hiện khi Sniper quét cặp đang chọn.</span>
-              </div>
-              <div class="sniper-context-side">
-                <div class="sniper-context-section-title">Xu hướng đa khung</div>
-                <div class="sniper-timeframe-grid">
-                  <div><span>M1</span><strong id="sniper-trend-m1">—</strong></div>
-                  <div><span>M3</span><strong id="sniper-trend-m3">—</strong></div>
-                  <div><span>M5</span><strong id="sniper-trend-m5">—</strong></div>
-                </div>
-                <div class="sniper-fng-card">
-                  <div class="sniper-fng-head">
-                    <strong>Fear &amp; Greed · BTC</strong>
-                    <span id="sniper-fng-value">Đang tải</span>
-                  </div>
-                  <div class="sniper-fng-track" aria-label="Chỉ số từ sợ hãi đến hưng phấn">
-                    <span id="sniper-fng-fill"></span>
-                  </div>
-                  <div class="sniper-fng-foot">
-                    <span id="sniper-fng-date">Chưa có dữ liệu</span>
-                    <a href="https://alternative.me/crypto/fear-and-greed-index/" target="_blank" rel="noopener noreferrer">Nguồn: Alternative.me</a>
-                  </div>
-                  <small>Chỉ báo tâm lý BTC cập nhật theo ngày · Chỉ bối cảnh, không tự mở/chặn lệnh.</small>
-                </div>
-              </div>
-            </div>
-          </section>
           <section class="sniper-iso-banner mono">
             <strong>VÍ GIẢ LẬP · MEXC CROSS 50×</strong>
             <div>100 USDT ban đầu · 1 vị thế 1.000 USDT · Ký quỹ 20</div>
@@ -937,7 +940,7 @@
     </div>
   </section>
 
-  <script type="module" src="/static/app.js?v=87"></script>
+  <script type="module" src="/static/app.js?v=88"></script>
 </body>
 
 </html>

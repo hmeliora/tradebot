@@ -734,6 +734,12 @@ body {
   padding: 10px 14px 12px;
   border-color: var(--accent-border);
 }
+.neural-context-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(340px, 0.95fr);
+  align-items: start;
+  gap: 10px;
+}
 .mesh-head {
   position: relative;
   z-index: 2;
@@ -1730,6 +1736,7 @@ body.standalone-signal-mode .sniper-chart-modal {
 @media (max-width: 1180px) {
   .nav-row { flex-wrap: wrap; }
   .cockpit-hero { grid-template-columns: 1fr; }
+  .neural-context-layout { grid-template-columns: 1fr; }
   .sniper-neural-status-head { align-items: flex-start; flex-direction: column; gap: 2px; }
   .sniper-neural-status-head span { text-align: left; }
   .mesh-body { grid-template-columns: 1fr; }
