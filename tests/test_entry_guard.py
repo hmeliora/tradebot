@@ -83,19 +83,28 @@ async def test_platform_entry_rechecks_market_and_fails_closed():
     candle = Candle(timestamp=NOW - timedelta(minutes=1), open=100, high=100.1, low=99.9, close=100, volume=100)
     async def fresh_book(*args, **kwargs):
         return book(timestamp=datetime.now(timezone.utc))
-    adapter = SimpleNamespace(fetch_orderbook=AsyncMock(side_effect=fresh_book))
+    adapter = SimpleNamespace(
+        fetch_orderbook=AsyncMock(side_effect=fresh_book),
+        fetch_contract_risk_parameters=AsyncMock(return_value={
+            "max_leverage": 50.0, "maintenance_margin_rate": 0.005,
+        }),
+    )
     platform.hub = SimpleNamespace(_adapters={"mexc": adapter}, fetch_ohlcv=AsyncMock(return_value=([candle],False)))
     platform.config = SimpleNamespace(exchanges=SimpleNamespace(exchanges={"mexc": SimpleNamespace(futures_taker_fee=0.0002)}))
-    assert (await platform._validate_sniper_entry(sig()))["allowed"]
+    cross_sig = sig(
+        stop_loss=97.0, tp1=101.0, margin_mode="CROSS",
+        suggested_leverage=50.0, account_equity_usd=10000.0,
+    )
+    assert (await platform._validate_sniper_entry(cross_sig))["allowed"]
     adapter.fetch_orderbook.side_effect = TimeoutError()
-    assert not (await platform._validate_sniper_entry(sig()))["allowed"]
+    assert not (await platform._validate_sniper_entry(cross_sig))["allowed"]
 
     adapter.fetch_orderbook.side_effect = fresh_book
     broken = candle.model_copy(update={"timestamp": NOW - timedelta(seconds=5), "low": 99.4})
     platform.hub.fetch_ohlcv.return_value = ([broken], False)
-    assert not (await platform._validate_sniper_entry(sig()))["allowed"]
+    assert not (await platform._validate_sniper_entry(cross_sig))["allowed"]
     platform.risk.state.kill_switch_active = True
-    assert not (await platform._validate_sniper_entry(sig()))["allowed"]
+    assert not (await platform._validate_sniper_entry(cross_sig))["allowed"]
 
 
 @pytest.mark.asyncio
@@ -123,10 +132,10 @@ async def test_retry_path_cannot_bypass_entry_gate(tmp_path, monkeypatch):
         platform.repo.close()
 
 @pytest.mark.parametrize("minimum", [50, 75, 100])
-def test_high_leverage_fails_buffer(minimum):
+def test_minimum_leverage_blocks_signal_below_required(minimum):
     result = check_entry(sig(), book(), 0.0002, NOW, min_leverage=minimum)
-    assert not result["allowed"] and not result["leverage_50x_buffer_ok"]
-    assert "5× SL" in result["reason"]
+    assert not result["allowed"]
+    assert "thấp hơn mức yêu cầu" in result["reason"]
 
 
 def test_unverified_timestamp_and_expensive_fees():
@@ -222,7 +231,7 @@ async def test_cross_approved_only_and_real_depth(cross_wallet):
             "maintenance_margin_rate": .005, "risk_increment_mmr": .005,
             "risk_base_volume": 1_000_000, "risk_increment_volume": 1_000_000,
             "contract_size": 1, "risk_limit_type": ["BY_VALUE"],
-            "source": "test",
+            "max_leverage": 50.0, "source": "test",
         }),
     )
     platform.hub = SimpleNamespace(_adapters={"mexc": adapter}, fetch_ohlcv=AsyncMock(return_value=([candle], False)))

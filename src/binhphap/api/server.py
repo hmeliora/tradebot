@@ -303,7 +303,7 @@ class TradingPlatform:
         self.latest_btc_context: BTCMacroContext = BTCMacroContext()
         self.macro_feeds = FreeMacroFeedsClient(timeout_seconds=3.0, cache_ttl_seconds=300.0)
 
-        # V3.3 Isolated Manual M1/M3/M5 Scalp Sniper V2 -> Telegram (0% coupling to Auto-Bot)
+        # Manual M1/M3/M5 Scalp Sniper V2 -> Telegram (separate from Auto-Bot)
         self.sniper_enabled: bool = config.env.sniper_alerts_enabled
         self.sniper_cooldown = AlertCooldownGuard(
             default_cooldown_seconds=config.env.sniper_symbol_cooldown_seconds,
@@ -421,16 +421,31 @@ class TradingPlatform:
             env = getattr(self.config, "env", None)
             override = getattr(env, "sniper_mexc_manual_fee_bps", None)
             fee = override / 10000 if signal.exchange == "mexc" and override is not None else cfg.futures_taker_fee
+            risk_reader = getattr(adapter, "fetch_contract_risk_parameters", None)
+            risk_parameters = await asyncio.wait_for(risk_reader(signal.symbol), timeout=2.0) if risk_reader else None
+            if not risk_parameters:
+                return {**blocked, "reason": "Không xác minh được MMR và bậc rủi ro hợp đồng cho Cross 50×"}
+            maintenance_margin_rate = float(risk_parameters.get("maintenance_margin_rate") or 0.0)
+            if not 0.0 <= maintenance_margin_rate < 1.0:
+                return {**blocked, "reason": "MMR hợp đồng không hợp lệ cho kiểm tra Cross margin"}
             if paper:
                 # Retain the original setup's structural invalidation and sizing safety checks.
                 # Only the simulated execution uses the larger depth and different target.
                 mid = (signal.entry_low + signal.entry_high) / 2
+                estimated_balance = self.cross.state["balance"]
+                if estimated_balance < MARGIN + NOTIONAL * fee:
+                    estimated_balance += 100.0
                 candidate = signal.model_copy(update={
                     "suggested_notional_usd": NOTIONAL,
                     "tp1": mid * (1.01 if signal.side == "LONG" else .99),
+                    "account_equity_usd": estimated_balance,
                 })
-                return {**check_entry(candidate, book, fee), "fee": fee}
-            return check_entry(signal, book, fee, min_leverage=getattr(env, "sniper_min_leverage", 1))
+                return {**check_entry(candidate, book, fee, maintenance_margin_rate=maintenance_margin_rate), "fee": fee}
+            return check_entry(
+                signal, book, fee,
+                min_leverage=getattr(env, "sniper_min_leverage", 50),
+                maintenance_margin_rate=maintenance_margin_rate,
+            )
         except Exception as exc:
             logger.debug("Entry check unavailable for %s: %s", signal.symbol, type(exc).__name__)
             return {**blocked, "reason": "Không xác minh được sổ lệnh mới; chờ lần quét sau"}
@@ -1312,7 +1327,7 @@ class TradingPlatform:
         dispatch_telegram: bool = True,
         paper_only: bool = False,
     ) -> List[Dict[str, object]]:
-        """Isolated read-only M1/M3/M5 Manual Scalp Sniper V2 (A+ Only >= 80đ, lock-guarded & concurrent-bounded)."""
+        """Read-only M1/M3/M5 Manual Scalp Sniper (separate from Auto-Bot; A+ gated)."""
         if self._sniper_scan_lock is None:
             self._sniper_scan_lock = asyncio.Lock()
         if self._sniper_scan_lock.locked():
@@ -1934,7 +1949,7 @@ class TradingPlatform:
             await asyncio.sleep(2)
 
     async def _manual_sniper_loop(self) -> None:
-        """Isolated minute-boundary (+2s) scanner for Manual M1/M3/M5 Sniper -> Telegram."""
+        """Minute-boundary (+2s) scanner for the manual M1/M3/M5 Sniper -> Telegram."""
         while True:
             try:
                 now_ts = datetime.now(timezone.utc).timestamp()
@@ -3553,7 +3568,7 @@ def create_app(
                 level="INFO",
                 component="manual_sniper",
                 event_type="SNIPER_TOGGLED",
-                message=f"Isolated Manual M1-M5 Sniper set to {'ON' if platform.sniper_enabled else 'OFF'} (Auto-Bot untouched).",
+                message=f"Manual M1-M5 Sniper set to {'ON' if platform.sniper_enabled else 'OFF'} (Auto-Bot untouched).",
             )
         )
         return {

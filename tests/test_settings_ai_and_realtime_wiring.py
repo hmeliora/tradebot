@@ -459,7 +459,7 @@ def test_fast_scalp_v26_setup7_btc_leader_alt_laggard_and_setup8_cvd_absorption(
     assert s7.tp1_close_pct == 100
     assert abs(s7.rr_tp1 - 1 / 3) < 0.01 and s7.tp2_reference_only
     assert s7.expected_tp1_roe_pct > 0.0
-    assert (0.85 / s7.suggested_leverage) >= 5.0 * (s7.sl_distance_pct / 100.0)
+    assert s7.margin_mode == "CROSS" and s7.suggested_leverage == 50.0
     msg7 = format_sniper_telegram_message(s7)
     assert "chốt 100%, đóng hết vị thế" in msg7 and "chỉ tham khảo" in msg7
     assert "ROE" in msg7 and "CVD 60s" in msg7
@@ -487,7 +487,7 @@ def test_fast_scalp_v26_setup7_btc_leader_alt_laggard_and_setup8_cvd_absorption(
     assert s8.side == "LONG"
     assert s8.cvd_60s_usd == 92000.0
     assert s8.tp1_close_pct == 100
-    assert (0.85 / s8.suggested_leverage) >= 5.0 * (s8.sl_distance_pct / 100.0)
+    assert s8.margin_mode == "CROSS" and s8.suggested_leverage == 50.0
 
 
 def test_chart_indicators_pdh_pdl_and_oi_delta_sniper_filters(tmp_path: Path) -> None:
@@ -616,7 +616,7 @@ def test_setup9_vwap_structure_breakout_short_and_sideway_block() -> None:
     assert s9.side == "SHORT"
     assert s9.sl_distance_pct >= 0.55
     assert s9.tp1_close_pct == 100
-    assert (0.85 / s9.suggested_leverage) >= 5.0 * (s9.sl_distance_pct / 100.0)
+    assert s9.margin_mode == "CROSS" and s9.suggested_leverage == 50.0
     assert "Phá Cấu Trúc VWAP + EMA21" in format_sniper_telegram_message(s9)
 
     # Flat sideway chop (low volume, tiny range) MUST produce zero VWAP_STRUCTURE_BREAKOUT signals
@@ -686,7 +686,7 @@ def test_quant_setups_10_to_13_detection_and_safety_invariants() -> None:
         if s.setup_name == "BREAK_AND_RETEST_FLIP" or "BREAK_AND_RETEST_FLIP" in (s.confluent_setups or [])
     ]
     assert len(s10_list) >= 1 and s10_list[0].side == "LONG"
-    assert (0.85 / s10_list[0].suggested_leverage) >= 5.0 * (s10_list[0].sl_distance_pct / 100.0)
+    assert s10_list[0].margin_mode == "CROSS" and s10_list[0].suggested_leverage == 50.0
     tg10 = format_sniper_telegram_message(s10_list[0])
     assert ("Đổi Vai S/R" in tg10) or ("FVG" in tg10)
 
@@ -727,7 +727,7 @@ def test_quant_setups_10_to_13_detection_and_safety_invariants() -> None:
     )
     s11_list = [s for s in sigs_fvg if s.setup_name == "FVG_VWAP_MITIGATION"]
     assert len(s11_list) >= 1 and s11_list[0].side == "LONG"
-    assert (0.85 / s11_list[0].suggested_leverage) >= 5.0 * (s11_list[0].sl_distance_pct / 100.0)
+    assert s11_list[0].margin_mode == "CROSS" and s11_list[0].suggested_leverage == 50.0
     assert "FVG" in format_sniper_telegram_message(s11_list[0])
 
     # 3. Setup #12 VALUE_AREA_FAILED_AUCTION (SHORT on M5: 2h Value Area ~100, poke above VAH then snap back inside -> POC)
@@ -764,7 +764,7 @@ def test_quant_setups_10_to_13_detection_and_safety_invariants() -> None:
     )
     s12_list = [s for s in sigs_va if s.setup_name == "VALUE_AREA_FAILED_AUCTION"]
     assert len(s12_list) >= 1 and s12_list[0].side == "SHORT"
-    assert (0.85 / s12_list[0].suggested_leverage) >= 5.0 * (s12_list[0].sl_distance_pct / 100.0)
+    assert s12_list[0].margin_mode == "CROSS" and s12_list[0].suggested_leverage == 50.0
     assert "VAH/VAL" in format_sniper_telegram_message(s12_list[0])
 
     # 4. Setup #13 OI_TRAPPED_SQUEEZE_CASCADE (LONG on M3: sweeps 10-bar low -> green reclaim + ΔOI -0.85% + CVD +$55K)
@@ -797,7 +797,7 @@ def test_quant_setups_10_to_13_detection_and_safety_invariants() -> None:
     )
     s13_list = [s for s in sigs_oi if s.setup_name == "OI_TRAPPED_SQUEEZE_CASCADE"]
     assert len(s13_list) >= 1 and s13_list[0].side == "LONG"
-    assert (0.85 / s13_list[0].suggested_leverage) >= 5.0 * (s13_list[0].sl_distance_pct / 100.0)
+    assert s13_list[0].margin_mode == "CROSS" and s13_list[0].suggested_leverage == 50.0
     assert "ΔOI" in format_sniper_telegram_message(s13_list[0])
 
 

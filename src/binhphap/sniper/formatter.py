@@ -53,6 +53,7 @@ def format_sniper_telegram_message(signal: SniperSignal) -> str:
     tp2_action = "chỉ tham khảo, không giữ lệnh" if full_exit else f"chốt {tp2_pct}%"
     roe1 = float(getattr(signal, "expected_tp1_roe_pct", 0.0) or round(signal.tp1_distance_pct * signal.suggested_leverage, 1))
     roe2 = float(getattr(signal, "expected_tp2_roe_pct", 0.0) or round(signal.tp2_distance_pct * signal.suggested_leverage, 1))
+    sl_roe = float(getattr(signal, "expected_sl_roe_pct", 0.0) or round(signal.sl_distance_pct * signal.suggested_leverage, 1))
     schools_cnt = int(getattr(signal, "confluent_schools_count", 1) or 1)
     confluent_list = list(getattr(signal, "confluent_setups", []) or [])
     regime_lbl = str(getattr(signal, "regime_label", "NEUTRAL") or "NEUTRAL").upper()
@@ -69,7 +70,7 @@ def format_sniper_telegram_message(signal: SniperSignal) -> str:
 
     lines = [
         f"⚡ [MANUAL SCALP SNIPER · KHÔNG AUTO-BOT]{grade_tag}",
-        f"{side_tag} {signal.symbol} | Khung {signal.timeframe.upper()} | Bẩy {signal.suggested_leverage:.0f}x Isolated",
+        f"{side_tag} {signal.symbol} | Khung {signal.timeframe.upper()} | Bẩy {signal.suggested_leverage:.0f}x {signal.margin_mode.title()}",
         f"Bài đánh: {setup_label} (Điểm cấu trúc {signal.confidence_score * 100:.0f}/100, không phải xác suất thắng)",
     ]
     if schools_cnt >= 2 and len(confluent_list) >= 2:
@@ -79,18 +80,16 @@ def format_sniper_telegram_message(signal: SniperSignal) -> str:
         "",
         f"🎯 Vùng Limit: {_fmt_px(signal.entry_low)} – {_fmt_px(signal.entry_high)}",
         f"🚫 Không đuổi quá: {_fmt_px(signal.max_chase_price)} | ⏳ Hết hạn: {signal.ttl_seconds}s",
-        f"🛡 Hard SL: {_fmt_px(signal.stop_loss)} ({sl_sign}{signal.sl_distance_pct:.2f}%)",
+        f"🛡 Hard SL: {_fmt_px(signal.stop_loss)} ({sl_sign}{signal.sl_distance_pct:.2f}% · ~-{sl_roe:.0f}% ROE)",
         f"💰 TP1 ({tp1_action}): {_fmt_px(signal.tp1)} ({tp_sign}{signal.tp1_distance_pct:.2f}% · ~+{roe1:.1f}% ROE · {signal.rr_tp1:.2f}R)",
         f"🚀 TP2 ({tp2_action}): {_fmt_px(signal.tp2)} ({tp_sign}{signal.tp2_distance_pct:.2f}%)",
         f"⏱ Time-Exit: Quá {signal.time_exit_minutes} phút đi ngang -> đóng thoát vốn",
         "",
-        f"⚖️ Quản trị vốn (Phí theo cấu hình · Isolated · Đệm ước tính ≥ 5× SL):",
+        f"⚖️ Quản trị vốn (Phí theo cấu hình · {signal.margin_mode.title()} · Equity sau SL phải còn trên maintenance):",
         f"  • Rủi ro {signal.risk_pct:.2f}% vốn -> Size ~${signal.suggested_notional_usd:,.0f} (Margin ~${signal.suggested_margin_usd:,.0f})",
     ])
     if signal.cost_bps is not None:
         lines.append(f"  • Chi phí hai chiều ước tính {signal.cost_bps:.2f} bps")
-    if signal.sl_distance_pct * 5 > 1.7:
-        lines.append("  • 50× trở lên không đạt vùng đệm 5× SL theo mô hình")
     if signal.mexc_ref_price is not None:
         lines.append(f"  • Giá tham chiếu MEXC: {_fmt_px(signal.mexc_ref_price)}")
 

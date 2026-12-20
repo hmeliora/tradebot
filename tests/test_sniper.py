@@ -121,8 +121,8 @@ def test_sniper_sfp_sweep_detection_safe_leverage_and_formatter() -> None:
     assert sig.timeframe in ("3m", "5m")
     assert sig.stop_loss < sig.entry_low <= sig.entry_high <= sig.max_chase_price
     assert sig.tp1 > sig.entry_high and sig.tp2 > sig.tp1
-    # Liquidation safety invariant: conservative isolated liq (~85%/lev) >= 5x SL distance
-    assert (0.85 / sig.suggested_leverage) >= 5.0 * (sig.sl_distance_pct / 100.0)
+    # Current fast-scalp invariant: fixed Cross 50x with account-risk-based sizing.
+    assert sig.margin_mode == "CROSS" and sig.suggested_leverage == 50.0
 
     msg = format_sniper_telegram_message(sig)
     assert "[MANUAL SCALP SNIPER · KHÔNG AUTO-BOT]" in msg
@@ -149,8 +149,8 @@ def test_sniper_micro_flush_reclaim_long() -> None:
     assert sig.side == "LONG"
     assert sig.timeframe == "1m"
     assert sig.ttl_seconds == 90
-    assert 3.0 <= sig.suggested_leverage <= 20.0
-    assert (0.85 / sig.suggested_leverage) >= 5.0 * (sig.sl_distance_pct / 100.0)
+    assert sig.margin_mode == "CROSS"
+    assert sig.suggested_leverage == 50.0
 
 
 def test_sniper_wave_dedup_and_btc_dump_guard() -> None:

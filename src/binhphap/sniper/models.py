@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 
 # Versioned entry/exit and candle-grading semantics. Older rows remain 'legacy'.
-SNIPER_STRATEGY_VERSION = "sniper-tp05-sl15-entry-v4"
+SNIPER_STRATEGY_VERSION = "sniper-roe50-sl150-cross50-entry-v5"
 
 
 def utc_now() -> datetime:
@@ -44,6 +44,7 @@ class SniperSignal(BaseModel):
     # 'OI_TRAPPED_SQUEEZE_CASCADE'
     setup_name: str
     side: str  # 'LONG' | 'SHORT'
+    margin_mode: str = "ISOLATED"  # 'CROSS' for current fast-scalp alerts
 
     entry_low: float
     entry_high: float
@@ -56,8 +57,9 @@ class SniperSignal(BaseModel):
     cost_bps: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     ttl_seconds: int = Field(default=120, ge=30, le=600)
     time_exit_minutes: int = Field(default=12, ge=3, le=60)
-    suggested_leverage: float = Field(default=10.0, ge=1.0, le=20.0)
+    suggested_leverage: float = Field(default=10.0, ge=1.0, le=50.0)
     risk_pct: float = Field(default=0.35, gt=0.0, le=1.0)
+    account_equity_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     confidence_score: float = Field(default=0.65, ge=0.0, le=1.0)
     created_at: datetime = Field(default_factory=utc_now)
 
@@ -92,6 +94,7 @@ class SniperSignal(BaseModel):
     tp2_reference_only: bool = False
     expected_tp1_roe_pct: float = 0.0
     expected_tp2_roe_pct: float = 0.0
+    expected_sl_roe_pct: float = 0.0
     cvd_60s_usd: float = 0.0
     cvd_trade_count: int = 0
     cvd_buy_ratio_60s: float = 0.5

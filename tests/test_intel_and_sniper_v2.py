@@ -257,7 +257,9 @@ def test_sniper_v2_funding_countdown_rebound_setup4() -> None:
     fund_sigs = [s for s in sigs if s.setup_name == "FUNDING_COUNTDOWN_REBOUND"]
     assert len(fund_sigs) == 1
     assert fund_sigs[0].side == "LONG"
-    assert (0.85 / fund_sigs[0].suggested_leverage) >= 5.0 * (fund_sigs[0].sl_distance_pct / 100.0)
+    assert fund_sigs[0].margin_mode == "CROSS"
+    assert fund_sigs[0].suggested_leverage == 50.0
+    assert fund_sigs[0].account_equity_usd - fund_sigs[0].suggested_notional_usd * fund_sigs[0].sl_distance_pct / 100.0 > fund_sigs[0].suggested_notional_usd * 0.005
 
     # Same candle shape far from settlement (11:03 UTC) must NOT fire FUNDING_COUNTDOWN_REBOUND
     shifted = [
@@ -748,7 +750,8 @@ def test_sniper_v2_volatility_squeeze_breakout_setup5() -> None:
     assert len(sq) == 1
     assert sq[0].side == "LONG"
     assert sq[0].timeframe == "5m"
-    assert (0.85 / sq[0].suggested_leverage) >= 5.0 * (sq[0].sl_distance_pct / 100.0)
+    assert sq[0].margin_mode == "CROSS"
+    assert sq[0].suggested_leverage == 50.0
     msg = format_sniper_telegram_message(sq[0])
     assert "Nén Lò Xo Bung Sóng (Squeeze M5)" in msg
 
@@ -795,7 +798,8 @@ def test_sniper_v2_session_orb_breakout_setup6() -> None:
     assert orb[0].side == "LONG"
     assert orb[0].timeframe == "5m"
     assert any("NY_ORB" in r for r in orb[0].reasons)
-    assert (0.85 / orb[0].suggested_leverage) >= 5.0 * (orb[0].sl_distance_pct / 100.0)
+    assert orb[0].margin_mode == "CROSS"
+    assert orb[0].suggested_leverage == 50.0
 
     # Shifted +4 hours (17:55 UTC, outside London & NY ORB windows) -> must NOT fire ORB
     shifted = [
@@ -2146,8 +2150,8 @@ def test_sniper_all_70_plus_signals_sent_to_telegram_without_caps_and_no_duplica
         plat.repo.close()
 
 
-def test_sniper_fixed_tp05_sl15_full_exit_keeps_liq_safety() -> None:
-    """Verify fixed 0.5% TP1 / 1.5% SL, full TP1 exit and isolated liquidation safety."""
+def test_sniper_fixed_roe50_sl150_full_exit_uses_cross_50x() -> None:
+    """Verify TP +50% ROE / SL -150% ROE, full TP1 exit and cross equity cushion."""
     from binhphap.sniper.detector import _build_signal, grade_sniper_signal
 
     ts = datetime(2026, 12, 20, 3, 0, tzinfo=timezone.utc)
@@ -2171,16 +2175,20 @@ def test_sniper_fixed_tp05_sl15_full_exit_keeps_liq_safety() -> None:
         obi=0.25,
         mexc_ref_price=100.0,
         account_equity_usd=1000.0,
-        reasons=["test fixed TP 0.5% / SL 1.5%"],
+        reasons=["test fixed TP +50% ROE / SL -150% ROE at 50x"],
     )
     assert sig_alt is not None
-    assert abs(sig_alt.sl_distance_pct - 1.50) < 0.01
-    assert abs(sig_alt.tp1_distance_pct - 0.50) < 0.01
+    assert abs(sig_alt.sl_distance_pct - 3.00) < 0.01
+    assert abs(sig_alt.tp1_distance_pct - 1.00) < 0.01
     assert abs(sig_alt.rr_tp1 - 1 / 3) <= 0.01
     assert sig_alt.tp1_close_pct == 100
     assert sig_alt.tp2_reference_only is True
     assert sig_alt.tp2 == 101.0
-    assert (0.85 / sig_alt.suggested_leverage) >= 5.0 * (sig_alt.sl_distance_pct / 100.0)
+    assert sig_alt.margin_mode == "CROSS"
+    assert sig_alt.suggested_leverage == 50.0
+    assert sig_alt.expected_tp1_roe_pct == 50.0
+    assert sig_alt.expected_sl_roe_pct == 150.0
+    assert sig_alt.account_equity_usd - sig_alt.suggested_notional_usd * sig_alt.sl_distance_pct / 100.0 > sig_alt.suggested_notional_usd * 0.005
 
     graded = grade_sniper_signal(
         sig_alt,

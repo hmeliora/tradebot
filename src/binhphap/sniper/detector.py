@@ -8,7 +8,7 @@ Implements 4 high-precision setups + 6-Gate Autonomous A+ Confluence Grader:
 4. FUNDING_COUNTDOWN_REBOUND (T-3m..T+12m around 00:00/08:00/16:00 UTC extreme funding)
 
 Defenses built in:
-- Strict Liquidation Safety (Isolated Liq Distance >= 5x SL)
+- Strict Margin Safety (Cross account equity remains above maintenance at hard SL)
 - Trend Day Disconnect Guard (blocks counter-trend reversals on one-way trend days)
 - Spot-Perp Basis & Real-Time Liquidation Burst Confluence
 - News & Macro Calendar Blackout Shield integration
@@ -365,24 +365,28 @@ def _compute_safe_leverage_and_sizing(
     stop_loss: float,
     account_equity_usd: float,
     risk_pct: float = 0.35,
+    margin_mode: str = "ISOLATED",
 ) -> Optional[Tuple[float, float, float, float]]:
     """Return (sl_dist_pct, suggested_leverage, notional_usd, margin_usd) or None if SL invalid.
 
-    Enforces Liq Distance >= 5x SL Distance (using 0.08 / sl_dist_fraction capped in [3x, 20x],
-    which provides ~10x SL safety cushion against flash wicks).
+    In CROSS mode, fixes leverage at 50x and sizes notional from the account risk budget.
+    In ISOLATED mode, retains the prior liquidation-distance guard.
     """
     if entry_mid <= 0.0 or stop_loss <= 0.0:
         return None
     sl_frac = abs(entry_mid - stop_loss) / entry_mid
-    # Reject ultra-tight noise SL (<0.12%) or overly wide SL (>4.50%, max safe for 3x Isolated liq >= 5x SL)
+    # Reject ultra-tight noise SL (<0.12%) or overly wide SL (>4.50% for legacy Isolated signals).
     if sl_frac < 0.0012 or sl_frac > 0.0450:
         return None
 
-    raw_lev = math.floor(0.08 / sl_frac)
-    safe_lev = float(max(3, min(20, raw_lev)))
-    # Double-check invariant: conservative isolated liq distance (~0.85 / lev) >= 5 * sl_frac
-    while safe_lev > 3.0 and (0.85 / safe_lev) < (5.0 * sl_frac):
-        safe_lev -= 1.0
+    if str(margin_mode).upper() == "CROSS":
+        safe_lev = 50.0
+    else:
+        raw_lev = math.floor(0.08 / sl_frac)
+        safe_lev = float(max(3, min(20, raw_lev)))
+        # Conservative isolated liq distance (~0.85 / lev) >= 5 * stop distance.
+        while safe_lev > 3.0 and (0.85 / safe_lev) < (5.0 * sl_frac):
+            safe_lev -= 1.0
 
     risk_usd = max(0.05, account_equity_usd * (risk_pct / 100.0))
     notional = min(risk_usd / sl_frac, account_equity_usd * 5.0)
@@ -412,7 +416,7 @@ def grade_sniper_signal(
     - News & Macro Blackout Shield (allow_trade == False)
     - Self-Learning Hit-Rate Tracker setup suspension
     - Trend Day Disconnect (counter-trend reversal into a one-way M15 impulse)
-    - Math safety violation (R:R TP2 < 1.5 or isolated liq cushion < 5x SL)
+    - Math safety violation (minimum executable reward or margin mode cushion failure)
     """
     side = signal.side.upper()
     passed: List[str] = []
@@ -632,19 +636,31 @@ def grade_sniper_signal(
             passed.append(f"Funding cực đoan ủng hộ ({funding_rate_8h * 100:+.3f}%/8h)")
     score += basis_pts
 
-    # --- Pillar 5: Strict Math & Liquidation Safety (0..12) ---
-    liq_safe = (
-        signal.suggested_leverage > 0.0
-        and signal.sl_distance_pct > 0.0
-        and (0.85 / signal.suggested_leverage) >= 5.0 * (signal.sl_distance_pct / 100.0)
-    )
+    # --- Pillar 5: Strict Math & Margin Safety (0..12) ---
+    if signal.margin_mode.upper() == "CROSS":
+        stop_loss_usd = signal.suggested_notional_usd * signal.sl_distance_pct / 100.0
+        maintenance_at_sl_usd = signal.suggested_notional_usd * 0.005
+        equity_after_sl_usd = signal.account_equity_usd - stop_loss_usd
+        liq_safe = (
+            signal.suggested_leverage == 50.0
+            and signal.account_equity_usd > 0.0
+            and signal.sl_distance_pct > 0.0
+            and signal.suggested_notional_usd > 0.0
+            and equity_after_sl_usd > maintenance_at_sl_usd
+        )
+    else:
+        liq_safe = (
+            signal.suggested_leverage > 0.0
+            and signal.sl_distance_pct > 0.0
+            and (0.85 / signal.suggested_leverage) >= 5.0 * (signal.sl_distance_pct / 100.0)
+        )
     full_tp1_exit = signal.tp1_close_pct == 100
     rr_valid = (signal.rr_tp1 >= 0.32) if full_tp1_exit else (
         signal.rr_tp2 >= (0.45 if signal.fast_scalp_profile else 1.5)
     )
     if not rr_valid or not liq_safe:
         hard_veto = True
-        failed.append(f"Không đạt chuẩn toán an toàn (R:R 1:{signal.rr_tp2:.2f}, LiqSafe={liq_safe})")
+        failed.append(f"Không đạt chuẩn toán an toàn (R:R 1:{signal.rr_tp2:.2f}, MarginSafe={liq_safe})")
     else:
         if full_tp1_exit:
             # Reference-only TP2 must never inflate executable reward scoring.
@@ -657,7 +673,7 @@ def grade_sniper_signal(
             rr_pts += 4.0 if signal.rr_tp1 >= 1.0 else 2.0
         score += rr_pts
         if full_tp1_exit:
-            passed.append(f"Chốt 100% TP1 {signal.rr_tp1:.2f}R · TP2 tham khảo · Thanh lý xa >=5x SL")
+            passed.append(f"Chốt 100% TP1 {signal.rr_tp1:.2f}R · TP2 tham khảo · Cross margin còn trên maintenance tại SL")
         else:
             passed.append(f"Chốt nhanh TP1 1:{signal.rr_tp1:.2f} / TP2 1:{signal.rr_tp2:.2f} · Thanh lý xa >=5x SL")
 
@@ -763,17 +779,18 @@ def _build_signal(
     entry_mid = (entry_low + entry_high) / 2.0
     sign = 1.0 if side.upper() == "LONG" else -1.0
 
-    # Price percentages from the quoted entry midpoint, before leverage.
-    # Fully exit at TP1; TP2 retains the setup's structural target as context only.
+    # Use the prior strategy's margin mode for legacy/structure signals.
+    margin_mode = "CROSS" if fast_scalp_profile else "ISOLATED"
     eff_sl = stop_loss
     if fast_scalp_profile and entry_mid > 0.0:
-        eff_sl = entry_mid * (1.0 - sign * 0.015)
+        eff_sl = entry_mid * (1.0 - sign * 0.03)
 
     sizing = _compute_safe_leverage_and_sizing(
         entry_mid=entry_mid,
         stop_loss=eff_sl,
         account_equity_usd=account_equity_usd,
         risk_pct=risk_pct,
+        margin_mode=margin_mode,
     )
     if sizing is None:
         return None
@@ -792,7 +809,7 @@ def _build_signal(
     tf_minutes = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60}.get(tf_lower, 5)
     if fast_scalp_profile:
         tp1_close_pct = 100
-        eff_tp1 = entry_mid * (1.0 + sign * 0.005)
+        eff_tp1 = entry_mid * (1.0 + sign * 0.01)
         # A target behind TP1 has no further-upside meaning; display TP1 instead.
         eff_tp2 = max(tp2, eff_tp1) if sign > 0 else min(tp2, eff_tp1)
         if tf_minutes <= 1:
@@ -828,6 +845,7 @@ def _build_signal(
         timeframe=timeframe,
         setup_name=setup_name,
         side=side,
+        margin_mode=margin_mode,
         entry_low=round(min(entry_low, entry_high), 8),
         entry_high=round(max(entry_low, entry_high), 8),
         max_chase_price=round(max_chase_price, 8),
@@ -839,6 +857,7 @@ def _build_signal(
         time_exit_minutes=eff_time_exit,
         suggested_leverage=safe_lev,
         risk_pct=risk_pct,
+        account_equity_usd=round(max(0.0, account_equity_usd), 2),
         confidence_score=round(max(0.0, min(1.0, confidence_score)), 4),
         created_at=signal_close_ts,
         sl_distance_pct=sl_dist_pct,
@@ -853,11 +872,12 @@ def _build_signal(
         btc_shock_state=btc_shock,
         obi=round(obi, 4),
         session_label=_session_label(ts),
-        reasons=list(reasons) + (["TP1 cách tâm entry 0,5%: chốt 100% · SL cách tâm entry 1,5% · TP2 chỉ tham khảo"] if fast_scalp_profile else []),
+        reasons=list(reasons) + (["Cross 50×: TP1 +50% ROE (giá ±1%) chốt 100% · Hard SL −150% ROE (giá ∓3%) · TP2 chỉ tham khảo"] if fast_scalp_profile else []),
         tp1_close_pct=tp1_close_pct,
         tp2_reference_only=fast_scalp_profile,
         expected_tp1_roe_pct=round(tp1_dist_pct * safe_lev, 1),
         expected_tp2_roe_pct=round(tp2_dist_pct * safe_lev, 1),
+        expected_sl_roe_pct=round(sl_dist_pct * safe_lev, 1),
         fast_scalp_profile=fast_scalp_profile,
     )
 

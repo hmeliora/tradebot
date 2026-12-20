@@ -38,14 +38,15 @@ def candle(ts, low=99.9, high=100.1, close=100, opened=100):
     return Candle(timestamp=ts, open=opened, high=high, low=low, close=close, volume=100)
 
 
-@pytest.mark.parametrize("side,sl,tp", [("LONG", 98.5, 100.5), ("SHORT", 101.5, 99.5)])
-def test_price_percentages_full_exit_and_reference_only_message(side, sl, tp):
+@pytest.mark.parametrize("side,sl,tp", [("LONG", 97.0, 101.0), ("SHORT", 103.0, 99.0)])
+def test_roe_targets_full_exit_and_reference_only_message(side, sl, tp):
     sig = signal(side)
     assert sig.stop_loss == pytest.approx(sl)
     assert sig.tp1 == pytest.approx(tp)
-    assert sig.sl_distance_pct == 1.5 and sig.tp1_distance_pct == 0.5
+    assert sig.sl_distance_pct == 3.0 and sig.tp1_distance_pct == 1.0
     assert sig.tp1_close_pct == 100 and sig.tp2_reference_only
-    assert sig.suggested_notional_usd * 0.015 == pytest.approx(35, abs=0.001)
+    assert sig.suggested_leverage == 50.0 and sig.margin_mode == "CROSS"
+    assert sig.expected_tp1_roe_pct == 50.0 and sig.expected_sl_roe_pct == 150.0
     msg = format_sniper_telegram_message(sig)
     assert "chốt 100%, đóng hết" in msg and "chỉ tham khảo" in msg
     assert "Kéo SL hòa vốn" not in msg and "chốt 0%" not in msg
@@ -59,12 +60,12 @@ def test_tp1_closes_all_even_if_tp2_or_later_stop_is_touched(side, beyond_tp2):
     tracker.record_signal(sig)
     ts = sig.created_at
     if side == "LONG":
-        first = candle(ts, low=99.9, high=104 if beyond_tp2 else 100.6, close=100.5)
+        first = candle(ts, low=99.9, high=104 if beyond_tp2 else 101.2, close=101.1)
     else:
-        first = candle(ts, low=96 if beyond_tp2 else 99.4, high=100.1, close=99.5)
+        first = candle(ts, low=96 if beyond_tp2 else 98.8, high=100.1, close=98.9)
     result = tracker.evaluate_with_candles(sig.symbol, [first])
     assert len(result) == 1 and result[0].status == "HIT_TP1"
-    assert result[0].realized_r == pytest.approx((0.5 - 0.02) / 1.5, abs=0.0005)
+    assert result[0].realized_r == pytest.approx(1 / 3 - 0.02 / 3, abs=0.0005)
     assert tracker.evaluate_with_candles(sig.symbol, [first, candle(ts + timedelta(minutes=1), low=90, high=110)]) == []
     assert tracker.get_outcome(sig.signal_id).status == "HIT_TP1"
 
@@ -73,7 +74,7 @@ def test_same_bar_stop_wins_over_tp_and_expired_entry_cannot_be_a_win():
     sig = signal()
     tracker = SniperHitRateTracker()
     tracker.record_signal(sig)
-    both = candle(sig.created_at, low=98, high=104)
+    both = candle(sig.created_at, low=96, high=104)
     assert tracker.evaluate_with_candles(sig.symbol, [both])[0].status == "HIT_SL"
 
     tracker = SniperHitRateTracker()
@@ -126,7 +127,7 @@ def test_version_and_ttl_survive_restart_without_merging_old_strategy(tmp_path):
         restored = tracker.get_outcome(sig.signal_id)
         assert (restored.ttl_seconds, restored.tp1_close_pct, restored.exchange) == (90, 100, "mexc")
         assert restored.strategy_version == SNIPER_STRATEGY_VERSION
-        result = tracker.evaluate_with_candles(sig.symbol, [candle(sig.created_at, high=100.6)])
+        result = tracker.evaluate_with_candles(sig.symbol, [candle(sig.created_at, high=101.1)])
         new_result = next(r for r in result if r.signal_id == sig.signal_id)
         repo.save_permanent_outcome(new_result.model_dump(mode="json"))
         report = repo.build_permanent_winrate_report()
@@ -142,7 +143,7 @@ def test_new_profile_health_does_not_learn_from_legacy_losses():
     for i in range(3):
         old = signal().model_copy(update={"signal_id": str(i), "strategy_version": "legacy"})
         tracker.record_signal(old)
-        tracker.evaluate_with_candles(old.symbol, [candle(old.created_at, low=98, high=101)])
+        tracker.evaluate_with_candles(old.symbol, [candle(old.created_at, low=96, high=104)])
     assert not tracker.is_setup_healthy(old.setup_name, "legacy")[0]
     assert tracker.is_setup_healthy(old.setup_name, SNIPER_STRATEGY_VERSION)[0]
 

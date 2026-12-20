@@ -60,7 +60,7 @@ const STRATEGIES = {
     deck: "sniper",
     title: "⚡ Sniper M1–M5 (Thủ công)",
     kineticEyebrow: "⚛ HYPERCORE 3D · SNIPER MATRIX",
-    kineticSub: "Phí theo cấu hình · BINARY GATE 0/1 · LIQ ≥ 5× SL",
+    kineticSub: "Phí theo cấu hình · BINARY GATE 0/1 · CROSS 50×",
     listTitle: "Sổ Kèo ≥70đ & A+",
     timeframe: "5m",
   },
@@ -144,7 +144,7 @@ const AGENT_VI_SNIPER = {
   FUND: { short: "VOL COIL", role: "Trục nén biến động Squeeze · ORB · BTC (#5–#7)" },
   BOOK: { short: "DELTA FLOW", role: "Trục dòng tiền khớp thật CVD & OBI" },
   SKEPTIC: { short: "SENTINEL", role: "Trục phòng thủ Tin Mỹ CPI/FOMC & Trend Day" },
-  SIZER: { short: "MARGIN GUARD", role: "Trục khóa bẩy Isolated & Liq ≥ 5× SL" },
+  SIZER: { short: "MARGIN GUARD", role: "Trục sizing Cross 50× theo mức lỗ tại Hard SL" },
   EXECUTOR: { short: "EXEC CORE", role: "Trục phán quyết A+ & báo tín hiệu" },
 };
 
@@ -2800,9 +2800,9 @@ class AgentNeuralMeshEngine {
         },
         {
           id: "SIZER", label: "KELLY SIZER", code: "λ", nx: 0.565, ny: 0.26, stage: 3,
-          vote: "YES", score: 0.94, weight: 1.0, role: "Động cơ Kelly 0.35% · Khóa đòn bẩy Liq ≥ 5× SL",
-          shortTask: "LIQ ≥5× [1]",
-          reason: "Tính toán rủi ro 0.35% vốn/lệnh, khóa đòn bẩy Isolated bảo đảm giá thanh lý cách xa ≥ 5× Hard SL.",
+          vote: "YES", score: 0.94, weight: 1.0, role: "Động cơ rủi ro 0.35% · Cross 50×",
+          shortTask: "CROSS [1]",
+          reason: "Tính size theo rủi ro vốn và kiểm tra equity ước tính còn trên maintenance khi chạm Hard SL.",
         },
         {
           id: "BINARY", label: "BINARY GATE", code: "01", nx: 0.565, ny: 0.72, stage: 3,
@@ -3876,14 +3876,14 @@ function renderDedicatedSignalSidebar(sig) {
   addPriceRow(
     "",
     "🚫 Cấm Đuổi Quá (Max Chase)",
-    `${fmtPx(sig.max_chase_price)} · Đòn bẩy ${sig.suggested_leverage || 10}× Isolated`,
+    `${fmtPx(sig.max_chase_price)} · Đòn bẩy ${sig.suggested_leverage || 10}× ${sig.margin_mode || "Isolated"}`,
     fmtPx(sig.max_chase_price),
     "Max Chase"
   );
   addPriceRow(
     "row-sl",
     "🛑 Cắt Lỗ Cứng (Hard SL)",
-    `${fmtPx(sig.stop_loss)} (-${slDist.toFixed(2)}% · Liq cách ≥ 5× SL)`,
+    `${fmtPx(sig.stop_loss)} (-${slDist.toFixed(2)}% · ~-${Number(sig.expected_sl_roe_pct || slDist * Number(sig.suggested_leverage || 50)).toFixed(0)}% ROE)`,
     fmtPx(sig.stop_loss),
     "Hard SL"
   );
@@ -4009,7 +4009,7 @@ async function openDedicatedSignalChart(sig, standalone = false) {
     scPill.textContent = `${isSTier ? "S-TIER" : isAPlus ? "A+" : isRejected ? "AI CHẶN" : "≥70đ"} · ${score}/100đ`;
     scPill.className = `lux-pill mono ${isRejected ? "pill-veto" : (isSTier || isAPlus) ? "pill-pass" : "pill-warn"}`;
   }
-  if ($("scm-lev-pill")) $("scm-lev-pill").textContent = `${sig.suggested_leverage || 10}× ISO`;
+  if ($("scm-lev-pill")) $("scm-lev-pill").textContent = `${sig.suggested_leverage || 10}× ${sig.margin_mode || "Isolated"}`;
   const outPill = $("scm-outcome-pill");
   if (outPill) {
     const out = viSniperOutcome(sig.outcome_status, sig.realized_r);
@@ -4639,7 +4639,7 @@ function renderWinrateReport(data) {
   if ($("rep-updated-at")) {
     const active = (data.by_version || []).find((v) => v.strategy_version === data.active_strategy_version);
     const activeN = Number(active?.evaluated || 0);
-    $("rep-updated-at").textContent = `${daysLbl} · Tổng hợp mọi cấu hình · TP 0,5% / SL 1,5%: ${activeN} kèo đã chấm, ${Number(active?.avg_r || 0).toFixed(3)}R/kèo · Cập nhật ${fmtVnClock(data.generated_at)} VN`;
+    $("rep-updated-at").textContent = `${daysLbl} · TP +50% ROE / SL −150% ROE @ Cross 50×: ${activeN} kèo đã chấm, ${Number(active?.avg_r || 0).toFixed(3)}R/kèo · Cập nhật ${fmtVnClock(data.generated_at)} VN`;
   }
 
   // 1. 6 Hero KPI Cards
@@ -6122,7 +6122,7 @@ function renderSniperDeck() {
       `${setupInfo.name} (${String(sel.timeframe || "5m").toUpperCase()}) · ${score}/100đ` +
       `${sel.regime_label ? ` · ${sel.regime_label}` : ""}` +
       `${createdClock ? ` · Lúc ${createdClock}` : ""}${outcome ? ` · ${outcome.text}` : ""}`;
-    $("sn-detail-lev").textContent = `${sel.suggested_leverage}× ISO`;
+    $("sn-detail-lev").textContent = `${sel.suggested_leverage}× ${sel.margin_mode || "Isolated"}`;
 
     // Crisp 1-click Chart Detail button (instant in-page overlay, 0% popup blocker issue on Windows/Mac) + Popout button
     const barRow = el("div", "inline-group");
@@ -6170,8 +6170,8 @@ function renderSniperDeck() {
 
     [
       ["🎯 Vào Giá Nào (Entry Limit)", `${fmtPx(sel.entry_low)} – ${fmtPx(sel.entry_high)} (tâm ${fmtPx(entryMid)})`],
-      ["🚫 Cấm Đuổi Quá (Max Chase)", `${fmtPx(sel.max_chase_price)} · Đòn bẩy ${sel.suggested_leverage}× Isolated${sel.entry_check?.leverage_50x_buffer_ok === false ? " · 50× trở lên không đủ đệm 5× SL" : ""}`],
-      ["🛑 Cắt Lỗ Cứng (Hard SL)", `${fmtPx(sel.stop_loss)} (-${slDist.toFixed(2)}% · Liq cách ≥ 5× SL)`],
+      ["🚫 Cấm Đuổi Quá (Max Chase)", `${fmtPx(sel.max_chase_price)} · Đòn bẩy ${sel.suggested_leverage}× ${sel.margin_mode || "Isolated"}${sel.entry_check?.cross_equity_cushion_ok === false ? " · Không đủ equity đệm tới SL" : ""}`],
+      ["🛑 Cắt Lỗ Cứng (Hard SL)", `${fmtPx(sel.stop_loss)} (-${slDist.toFixed(2)}% · ~-${Number(sel.expected_sl_roe_pct || slDist * Number(sel.suggested_leverage || 50)).toFixed(0)}% ROE)`],
       [
         `✅ Chốt Lời 1 (TP1 · ${tp1Pct}%)`,
         `${fmtPx(sel.tp1)}${tp1Dist > 0 ? ` (+${tp1Dist.toFixed(2)}%)` : ""}${roe1 > 0 ? ` · +${roe1.toFixed(0)}% ROE` : ""}${tp1Pct === 100 ? " · Đóng hết vị thế" : " → Dời SL hòa vốn"}`,
@@ -6347,7 +6347,7 @@ function updateKineticOverlay() {
     const curObi = Number(curItem?.obi || 0);
     const shieldAllow = state.intel?.market_shield?.allow_trade !== false;
 
-    big.textContent = sel ? `${sel.suggested_leverage}× ISO` : (enabled ? "SNIPER ON" : "SNIPER OFF");
+    big.textContent = sel ? `${sel.suggested_leverage}× ${sel.margin_mode || "Isolated"}` : (enabled ? "SNIPER ON" : "SNIPER OFF");
     cap.textContent = sel
       ? `${sel.symbol} · ${viSide(sel.side)} · ${sel.timeframe}`
       : `${curSym} · ${(state.inspector.currentTf || "5m").toUpperCase()} · 16 BÀI QUANT V4.0`;
@@ -6377,7 +6377,7 @@ function updateKineticOverlay() {
       {
         agent_name: "SIZER",
         vote: "YES",
-        reason: "Rủi ro 0.35%, đòn bẩy Isolated với Liq ≥ 5× khoảng Hard SL.",
+        reason: "Cross 50×, sizing theo rủi ro 0.35% vốn và kiểm tra equity còn trên maintenance tại Hard SL.",
       },
       {
         agent_name: "EXECUTOR",
