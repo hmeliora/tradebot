@@ -188,6 +188,13 @@ def _parse_iso_or_rfc_datetime(raw: Any) -> datetime:
     text = str(raw or "").strip()
     if not text:
         return datetime.now(timezone.utc)
+    # Exchange support APIs commonly serialize millisecond timestamps as strings.
+    # Parse these before ISO/RFC handling so stale notices keep their real age.
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        val = float(text)
+        if val > 1e12:
+            val /= 1000.0
+        return datetime.fromtimestamp(val, tz=timezone.utc)
     # Try ISO 8601 first (handles FairEconomy '2026-12-19T08:30:00-05:00' and Z suffix)
     try:
         iso_norm = text.replace("Z", "+00:00")
