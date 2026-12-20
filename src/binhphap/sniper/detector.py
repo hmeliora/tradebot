@@ -28,11 +28,13 @@ import numpy as np
 import pandas as pd
 
 from binhphap.core.domain import BTCMacroContext, Candle
+from binhphap.exchanges.historical_store import closed_candles
 from binhphap.intel.feeds import AICaller
 from binhphap.intel.models import NewsShieldDecision
 from binhphap.intel.shield import NewsMacroShield, run_ai_devils_advocate
-from binhphap.sniper.models import APlusWaveResult, SniperSignal
+from binhphap.sniper.models import APlusWaveResult, SniperSignal, SNIPER_STRATEGY_VERSION
 from binhphap.sniper.tracker import SniperHitRateTracker
+from binhphap.sniper.entry_guard import executable_reward
 
 
 def _candles_to_df(candles: List[Candle]) -> pd.DataFrame:
@@ -75,10 +77,22 @@ def _resample_ohlcv(df_m1: pd.DataFrame, minutes: int, closed_only: bool = False
     if not closed_only or agg.empty:
         return agg.reset_index(), True
 
-    last_bucket_complete = int(counts.iloc[-1]) >= minutes
-    if not last_bucket_complete:
-        agg = agg.iloc[:-1]
+    last_bucket_complete = int(counts.iloc[-1]) == minutes
+    # Also discard leading/inner partial buckets caused by a short feed or gaps.
+    agg = agg.loc[counts == minutes]
     return agg.reset_index(), last_bucket_complete
+
+
+def _align_cross_asset(alt: pd.DataFrame, btc: pd.DataFrame):
+    if alt.empty or btc.empty or alt.timestamp.iloc[-1] != btc.timestamp.iloc[-1]:
+        return alt.iloc[:0], btc.iloc[:0]
+    common = pd.DatetimeIndex(alt.timestamp).intersection(pd.DatetimeIndex(btc.timestamp)).sort_values()
+    if len(common) > 1:
+        gaps = np.flatnonzero(np.diff(common.asi8) != 60_000_000_000)
+        if len(gaps):
+            common = common[gaps[-1] + 1:]
+    return (alt.set_index("timestamp").loc[common].reset_index(),
+            btc.set_index("timestamp").loc[common].reset_index())
 
 
 def _ema(series: pd.Series, period: int) -> pd.Series:
@@ -216,7 +230,7 @@ def fuse_multi_school_signals(
             by_side.setdefault(s.side.upper(), []).append(s)
 
         for side_key, side_sigs in by_side.items():
-            side_sigs.sort(key=lambda s: (s.confluence_score, s.confidence_score, s.rr_tp2), reverse=True)
+            side_sigs.sort(key=lambda s: (s.confluence_score, s.confidence_score, executable_reward(s)), reverse=True)
             primary = side_sigs[0]
             unique_setups: List[str] = []
             seen_s: Set[str] = set()
@@ -286,7 +300,7 @@ def fuse_multi_school_signals(
         fused.extend(rejected)
 
     fused.sort(
-        key=lambda s: (1 if s.grade == "S" else 0, s.confluent_schools_count, s.confluence_score, s.confidence_score, s.rr_tp2),
+        key=lambda s: (1 if s.grade == "S" else 0, s.confluent_schools_count, s.confluence_score, s.confidence_score, executable_reward(s)),
         reverse=True,
     )
     return fused
@@ -360,8 +374,8 @@ def _compute_safe_leverage_and_sizing(
     if entry_mid <= 0.0 or stop_loss <= 0.0:
         return None
     sl_frac = abs(entry_mid - stop_loss) / entry_mid
-    # Reject ultra-tight noise SL (<0.12%) or overly wide non-scalp SL (>1.60%)
-    if sl_frac < 0.0012 or sl_frac > 0.0160:
+    # Reject ultra-tight noise SL (<0.12%) or overly wide SL (>4.50%, max safe for 3x Isolated liq >= 5x SL)
+    if sl_frac < 0.0012 or sl_frac > 0.0450:
         return None
 
     raw_lev = math.floor(0.08 / sl_frac)
@@ -408,7 +422,7 @@ def grade_sniper_signal(
     # --- Pillar 1: Setup Structure & Base Confidence (0..28) ---
     base_norm = max(0.0, min(1.0, (signal.confidence_score - 0.60) / 0.30))
     score = 17.0 + base_norm * 11.0
-    passed.append(f"Cấu trúc {signal.setup_name} ({signal.confidence_score * 100:.0f}%)")
+    passed.append(f"Cấu trúc {signal.setup_name} ({signal.confidence_score * 100:.0f}/100 điểm)")
 
     # --- Pillar 2: Orderflow OBI & Real-Time Liquidation Burst (0..20) ---
     aligned_obi = signal.obi if side == "LONG" else -signal.obi
@@ -436,7 +450,7 @@ def grade_sniper_signal(
     # Real aggTrade CVD orderflow confirmation (anti-spoofing boost / divergence check)
     cvd_60s = float((cvd_snapshot or {}).get("cvd_60s_usd", signal.cvd_60s_usd) or 0.0)
     cvd_buy = float((cvd_snapshot or {}).get("buy_ratio_60s", signal.cvd_buy_ratio_60s) or 0.5)
-    cvd_cnt = int((cvd_snapshot or {}).get("trade_count_60s", 0) or 0)
+    cvd_cnt = int((cvd_snapshot or {}).get("trade_count_60s", signal.cvd_trade_count) or 0)
     if cvd_cnt >= 3:
         cvd_aligned = (side == "LONG" and (cvd_60s >= 20_000.0 or cvd_buy >= 0.58)) or (
             side == "SHORT" and (cvd_60s <= -20_000.0 or cvd_buy <= 0.42)
@@ -624,14 +638,28 @@ def grade_sniper_signal(
         and signal.sl_distance_pct > 0.0
         and (0.85 / signal.suggested_leverage) >= 5.0 * (signal.sl_distance_pct / 100.0)
     )
-    if signal.rr_tp2 < 1.5 or not liq_safe:
+    full_tp1_exit = signal.tp1_close_pct == 100
+    rr_valid = (signal.rr_tp1 >= 0.32) if full_tp1_exit else (
+        signal.rr_tp2 >= (0.45 if signal.fast_scalp_profile else 1.5)
+    )
+    if not rr_valid or not liq_safe:
         hard_veto = True
         failed.append(f"Không đạt chuẩn toán an toàn (R:R 1:{signal.rr_tp2:.2f}, LiqSafe={liq_safe})")
     else:
-        rr_pts = 8.0 if (signal.rr_tp2 >= 1.55 and signal.fast_scalp_profile) or signal.rr_tp2 >= 1.75 else 5.0
-        rr_pts += 4.0 if (signal.rr_tp1 >= 0.90 and signal.fast_scalp_profile) or signal.rr_tp1 >= 1.0 else 2.0
+        if full_tp1_exit:
+            # Reference-only TP2 must never inflate executable reward scoring.
+            rr_pts = 5.0
+        elif signal.fast_scalp_profile:
+            rr_pts = 8.0 if signal.rr_tp2 >= 0.50 else 5.0
+            rr_pts += 4.0 if signal.rr_tp1 >= 0.19 else 2.0
+        else:
+            rr_pts = 8.0 if signal.rr_tp2 >= 1.75 else 5.0
+            rr_pts += 4.0 if signal.rr_tp1 >= 1.0 else 2.0
         score += rr_pts
-        passed.append(f"Chốt nhanh TP1 1:{signal.rr_tp1:.2f} / TP2 1:{signal.rr_tp2:.2f} · Thanh lý xa >=5x SL")
+        if full_tp1_exit:
+            passed.append(f"Chốt 100% TP1 {signal.rr_tp1:.2f}R · TP2 tham khảo · Thanh lý xa >=5x SL")
+        else:
+            passed.append(f"Chốt nhanh TP1 1:{signal.rr_tp1:.2f} / TP2 1:{signal.rr_tp2:.2f} · Thanh lý xa >=5x SL")
 
     # --- Pillar 6: Autonomous News Shield & Self-Learning Setup Health (0..10) ---
     news_status_vi = signal.news_status_vi
@@ -650,7 +678,7 @@ def grade_sniper_signal(
         score += 4.0
 
     if hit_rate_tracker is not None:
-        healthy, health_msg = hit_rate_tracker.is_setup_healthy(signal.setup_name)
+        healthy, health_msg = hit_rate_tracker.is_setup_healthy(signal.setup_name, signal.strategy_version)
         if not healthy:
             hard_veto = True
             failed.append(health_msg)
@@ -659,7 +687,7 @@ def grade_sniper_signal(
             passed.append(f"Lịch sử bài đánh: {health_msg}")
             bonus_fn = getattr(hit_rate_tracker, "get_setup_score_bonus", None)
             if callable(bonus_fn):
-                hot_bonus, hot_msg = bonus_fn(signal.setup_name)
+                hot_bonus, hot_msg = bonus_fn(signal.setup_name, signal.strategy_version)
                 if hot_bonus > 0.0:
                     score += float(hot_bonus)
                     passed.append(hot_msg)
@@ -698,6 +726,7 @@ def grade_sniper_signal(
             "liquidation_burst_usd": liquidation_burst_usd,
             "cvd_60s_usd": round(cvd_60s, 2),
             "cvd_buy_ratio_60s": round(cvd_buy, 4),
+            "cvd_trade_count": cvd_cnt,
             "oi_delta_5m_pct": round(eff_oi, 3) if eff_oi is not None else None,
             "pdh_price": round(eff_pdh, 8) if eff_pdh is not None else None,
             "pdl_price": round(eff_pdl, 8) if eff_pdl is not None else None,
@@ -734,14 +763,11 @@ def _build_signal(
     entry_mid = (entry_low + entry_high) / 2.0
     sign = 1.0 if side.upper() == "LONG" else -1.0
 
-    # Anti-Stop-Hunt SL Floor: prevent ultra-tight 0.25%-0.35% SL on volatile altcoins getting wicked out immediately!
+    # Price percentages from the quoted entry midpoint, before leverage.
+    # Fully exit at TP1; TP2 retains the setup's structural target as context only.
     eff_sl = stop_loss
     if fast_scalp_profile and entry_mid > 0.0:
-        is_major = symbol.upper().startswith(("BTC/", "ETH/"))
-        min_sl_frac = 0.0038 if is_major else 0.0055
-        raw_sl_frac = abs(entry_mid - stop_loss) / entry_mid
-        if 0.0 < raw_sl_frac < min_sl_frac:
-            eff_sl = entry_mid - sign * (entry_mid * min_sl_frac)
+        eff_sl = entry_mid * (1.0 - sign * 0.015)
 
     sizing = _compute_safe_leverage_and_sizing(
         entry_mid=entry_mid,
@@ -757,7 +783,6 @@ def _build_signal(
     if sl_dist_abs <= 1e-12:
         return None
 
-    # V2.6/V2.7 Fast-Scalp MEXC 0%: breathing-room SL (anti-wick) + compact quick TP1 (70% @ 0.90R -> BE) & TP2 (30% @ 1.55R)
     tp1_close_pct = 50
     eff_tp1 = tp1
     eff_tp2 = tp2
@@ -766,20 +791,16 @@ def _build_signal(
     tf_lower = str(timeframe or "5m").lower().strip()
     tf_minutes = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60}.get(tf_lower, 5)
     if fast_scalp_profile:
-        tp1_close_pct = 70
-        raw_rr1 = abs(tp1 - entry_mid) / sl_dist_abs
-        raw_rr2 = abs(tp2 - entry_mid) / sl_dist_abs
-        if raw_rr1 < 0.90 or raw_rr1 > 1.05:
-            eff_tp1 = entry_mid + sign * (0.90 * sl_dist_abs)
-        if raw_rr2 < 1.55 or raw_rr2 > 1.75:
-            eff_tp2 = entry_mid + sign * (1.55 * sl_dist_abs)
-        # Scale Time-Exit realistically to the signal timeframe (~4-5 bars) so M3/M5 signals aren't prematurely TIME_EXITed
+        tp1_close_pct = 100
+        eff_tp1 = entry_mid * (1.0 + sign * 0.005)
+        # A target behind TP1 has no further-upside meaning; display TP1 instead.
+        eff_tp2 = max(tp2, eff_tp1) if sign > 0 else min(tp2, eff_tp1)
         if tf_minutes <= 1:
-            eff_time_exit = max(10, min(time_exit_minutes, 12))
+            eff_time_exit = max(14, min(max(time_exit_minutes, 14), 16))
         elif tf_minutes <= 3:
-            eff_time_exit = max(15, min(time_exit_minutes, 18))
+            eff_time_exit = max(20, min(max(time_exit_minutes, 20), 24))
         else:
-            eff_time_exit = max(20, min(max(time_exit_minutes, 20), 25))
+            eff_time_exit = max(25, min(max(time_exit_minutes, 25), 32))
         eff_ttl = min(ttl_seconds, 90)
 
     tp1_dist_pct = round((abs(eff_tp1 - entry_mid) / entry_mid) * 100.0, 3)
@@ -787,8 +808,12 @@ def _build_signal(
     rr1 = round(abs(eff_tp1 - entry_mid) / sl_dist_abs, 2)
     rr2 = round(abs(eff_tp2 - entry_mid) / sl_dist_abs, 2)
 
-    if rr1 < 0.88 or rr2 < 1.5:
-        return None
+    if fast_scalp_profile:
+        if rr1 < 0.32:
+            return None
+    else:
+        if rr1 < 0.88 or rr2 < 1.5:
+            return None
 
     btc_z = btc_context.btc_15m_zscore if btc_context is not None else 0.0
     btc_shock = btc_context.shock_state if btc_context is not None else "calm"
@@ -798,6 +823,7 @@ def _build_signal(
     signal_close_ts = ts_utc + timedelta(minutes=tf_minutes)
 
     return SniperSignal(
+        strategy_version=SNIPER_STRATEGY_VERSION if fast_scalp_profile else "sniper-structure-causal-v2",
         symbol=symbol,
         timeframe=timeframe,
         setup_name=setup_name,
@@ -806,6 +832,7 @@ def _build_signal(
         entry_high=round(max(entry_low, entry_high), 8),
         max_chase_price=round(max_chase_price, 8),
         stop_loss=round(eff_sl, 8),
+        invalidation_price=stop_loss,
         tp1=round(eff_tp1, 8),
         tp2=round(eff_tp2, 8),
         ttl_seconds=eff_ttl,
@@ -826,8 +853,9 @@ def _build_signal(
         btc_shock_state=btc_shock,
         obi=round(obi, 4),
         session_label=_session_label(ts),
-        reasons=reasons,
+        reasons=list(reasons) + (["TP1 cách tâm entry 0,5%: chốt 100% · SL cách tâm entry 1,5% · TP2 chỉ tham khảo"] if fast_scalp_profile else []),
         tp1_close_pct=tp1_close_pct,
+        tp2_reference_only=fast_scalp_profile,
         expected_tp1_roe_pct=round(tp1_dist_pct * safe_lev, 1),
         expected_tp2_roe_pct=round(tp2_dist_pct * safe_lev, 1),
         fast_scalp_profile=fast_scalp_profile,
@@ -1226,18 +1254,27 @@ def _detect_funding_countdown_rebound(
     mexc_ref_price: Optional[float],
     account_equity_usd: float,
     funding_rate_8h: Optional[float],
+    next_funding_time: Optional[datetime] = None,
+    funding_interval_hours: Optional[int] = None,
 ) -> Optional[SniperSignal]:
-    """Setup 4: Post/Pre-Settlement Funding Rebound around 00:00/08:00/16:00 UTC (07h/15h/23h VN).
-
-    Triggers ONLY when |funding_rate_8h| >= 0.035%/8h and timestamp is within [T-3m, T+12m].
-    """
+    """Funding rebound inside [T-3m, T+12m], using the venue's actual settlement schedule."""
     if funding_rate_8h is None or abs(funding_rate_8h) < 0.00035 or len(df_m3) < 20:
+        return None
+    if next_funding_time is None or not funding_interval_hours or funding_interval_hours <= 0:
         return None
 
     bar = df_m3.iloc[-1]
     prev = df_m3.iloc[-2]
     ts = bar["timestamp"].to_pydatetime()
-    mins_rel = _minutes_from_8h_settlement(ts)
+    next_settlement = next_funding_time
+    if next_settlement.tzinfo is None:
+        next_settlement = next_settlement.replace(tzinfo=timezone.utc)
+    decision_time = ts + timedelta(minutes=3)
+    previous_settlement = next_settlement - timedelta(hours=funding_interval_hours)
+    mins_rel = min(
+        ((decision_time - t).total_seconds() / 60.0 for t in (previous_settlement, next_settlement)),
+        key=abs,
+    )
     if not (-3.0 <= mins_rel <= 12.0):
         return None
 
@@ -1649,6 +1686,7 @@ def _detect_btc_leader_alt_laggard(
     """Setup #7 (Fast-Scalp 2-10m): BTC closes a clean high-volume M1 impulse while high-beta Alt lags behind."""
     if symbol.upper().startswith("BTC/") or df_btc_m1 is None:
         return None
+    df_alt_m1, df_btc_m1 = _align_cross_asset(df_alt_m1, df_btc_m1)
     if len(df_alt_m1) < 20 or len(df_btc_m1) < 20:
         return None
 
@@ -1752,7 +1790,7 @@ def _detect_btc_leader_alt_laggard(
         fast_scalp_profile=fast_scalp_profile,
         reasons=[
             f"BTC bứt phá {btc_ret * 100:+.2f}% (Vol {btc_vol_ratio:.1f}x) trong khi {symbol} mới chạy {alt_ret * 100:+.2f}% (trễ nhịp)",
-            f"Đánh đuổi thuận sóng BTC · Chốt nhanh TP1 70% @ 1.0R → Kéo SL hòa vốn",
+            f"Đánh đuổi thuận sóng BTC",
         ],
     )
 
@@ -1830,7 +1868,7 @@ def _detect_cvd_absorption_reversal(
             fast_scalp_profile=fast_scalp_profile,
             reasons=[
                 f"Quét đáy {swing_low:g} rút râu {lower_wick_ratio * 100:.0f}% nhưng CVD khớp thật DƯƠNG +${cvd_60s / 1000.0:.0f}K (Mua {buy_ratio * 100:.0f}%)",
-                "Cá mập hấp thụ sạch lực xả (chống bẫy kê tường ảo) · Chốt nhanh TP1 70% @ 1.0R",
+                "Cá mập hấp thụ sạch lực xả (chống bẫy kê tường ảo)",
             ],
         )
 
@@ -1866,7 +1904,7 @@ def _detect_cvd_absorption_reversal(
             fast_scalp_profile=fast_scalp_profile,
             reasons=[
                 f"Quét đỉnh {swing_high:g} rút râu {upper_wick_ratio * 100:.0f}% nhưng CVD khớp thật ÂM -${abs(cvd_60s) / 1000.0:.0f}K (Bán {(1.0 - buy_ratio) * 100:.0f}%)",
-                "Cá mập xả hấp thụ sạch lực kéo FOMO · Chốt nhanh TP1 70% @ 1.0R",
+                "Cá mập xả hấp thụ sạch lực kéo FOMO",
             ],
         )
 
@@ -1976,7 +2014,7 @@ def _detect_vwap_structure_breakout(
             fast_scalp_profile=fast_scalp_profile,
             reasons=[
                 f"Nến {timeframe.upper()} thân đặc {body_ratio * 100:.0f}% phá gãy VWAP ({cur_vwap:g}) + EMA21 + đáy 10 nến ({prior_low:g})",
-                f"ADX {cur_adx:.0f} · Volume {vol_ratio:.1f}x MA20 · Chốt nhanh TP1 70% @ 0.90R",
+                f"ADX {cur_adx:.0f} · Volume {vol_ratio:.1f}x MA20",
             ],
         )
 
@@ -2021,7 +2059,7 @@ def _detect_vwap_structure_breakout(
             fast_scalp_profile=fast_scalp_profile,
             reasons=[
                 f"Nến {timeframe.upper()} thân đặc {body_ratio * 100:.0f}% phá vượt VWAP ({cur_vwap:g}) + EMA21 + đỉnh 10 nến ({prior_high:g})",
-                f"ADX {cur_adx:.0f} · Volume {vol_ratio:.1f}x MA20 · Chốt nhanh TP1 70% @ 0.90R",
+                f"ADX {cur_adx:.0f} · Volume {vol_ratio:.1f}x MA20",
             ],
         )
 
@@ -2591,7 +2629,7 @@ def _detect_oi_trapped_squeeze_cascade(
                 fast_scalp_profile=fast_scalp_profile,
                 reasons=[
                     f"{tag}: Quét đáy {prior_low:g} đóng xanh · ΔOI 5m {oi_delta_5m_pct:+.2f}% · CVD +${cvd_usd / 1000.0:.0f}K (Mua {buy_ratio * 100:.0f}%)",
-                    f"Vol {vol_ratio:.1f}x MA · Ép cắt lỗ nhanh TP1 70% @ 0.90R",
+                    f"Vol {vol_ratio:.1f}x MA",
                 ],
             )
 
@@ -2633,7 +2671,7 @@ def _detect_oi_trapped_squeeze_cascade(
                 fast_scalp_profile=fast_scalp_profile,
                 reasons=[
                     f"{tag}: Quét đỉnh {prior_high:g} đóng đỏ · ΔOI 5m {oi_delta_5m_pct:+.2f}% · CVD -${abs(cvd_usd) / 1000.0:.0f}K (Bán {(1.0 - buy_ratio) * 100:.0f}%)",
-                    f"Vol {vol_ratio:.1f}x MA · Ép cắt lỗ nhanh TP1 70% @ 0.90R",
+                    f"Vol {vol_ratio:.1f}x MA",
                 ],
             )
 
@@ -2792,6 +2830,10 @@ def _detect_stat_btc_zscore_snapback(
     if symbol.upper().startswith("BTC/") or df_btc_m1 is None or len(df_m1) < 60 or len(df_btc_m1) < 60 or len(df_tf) < 16:
         return None
     if news_decision is not None and not news_decision.allow_trade:
+        return None
+
+    df_m1, df_btc_m1 = _align_cross_asset(df_m1, df_btc_m1)
+    if len(df_m1) < 60:
         return None
 
     # Compute 5-minute relative return series (Alt - BTC) over last 60 M1 bars
@@ -3063,19 +3105,23 @@ def detect_sniper_setups(
     pdl_price: Optional[float] = None,
     orderbook_walls: Optional[Dict[str, Any]] = None,
     fast_scalp_profile: bool = True,
+    next_funding_time: Optional[datetime] = None,
+    funding_interval_hours: Optional[int] = None,
+    liquidation_by_side: Optional[Dict[str, float]] = None,
 ) -> List[SniperSignal]:
     """Detect all 16 orthogonal M1/M3/M5 Quant setups, route by M15 Regime, grade & fuse S-TIER signals.
 
     100% backward-compatible with Contract #015 when optional V2/V4 parameters are omitted.
     """
-    df_m1 = _candles_to_df(candles_m1)
+    as_of = datetime.now(timezone.utc)
+    df_m1 = _candles_to_df(closed_candles(candles_m1, "1m", as_of))
     if len(df_m1) < 30:
         return []
 
     df_m3, m3_just_closed = _resample_ohlcv(df_m1, 3, closed_only=True)
     df_m5, m5_just_closed = _resample_ohlcv(df_m1, 5, closed_only=True)
-    df_m15, _ = _resample_ohlcv(df_m1, 15, closed_only=False)
-    df_btc_m1 = _candles_to_df(btc_candles_m1) if btc_candles_m1 else None
+    df_m15, _ = _resample_ohlcv(df_m1, 15, closed_only=True)
+    df_btc_m1 = _candles_to_df(closed_candles(btc_candles_m1, "1m", as_of)) if btc_candles_m1 else None
     trend_day_dir = _detect_trend_day_direction(df_m15)
     regime_label = _classify_m15_regime(df_m15)
 
@@ -3089,7 +3135,9 @@ def detect_sniper_setups(
             raw_found.append(sig_sfp_m3)
 
         sig_fund = _detect_funding_countdown_rebound(
-            symbol, df_m3, btc_context, obi, mexc_ref_price, account_equity_usd, funding_rate_8h=funding_rate_8h
+            symbol, df_m3, btc_context, obi, mexc_ref_price, account_equity_usd,
+            funding_rate_8h=funding_rate_8h, next_funding_time=next_funding_time,
+            funding_interval_hours=funding_interval_hours,
         )
         if sig_fund is not None:
             raw_found.append(sig_fund)
@@ -3256,7 +3304,7 @@ def detect_sniper_setups(
             trend_day_dir=trend_day_dir,
             spot_perp_basis_bps=spot_perp_basis_bps,
             funding_rate_8h=funding_rate_8h,
-            liquidation_burst_usd=liquidation_burst_usd,
+            liquidation_burst_usd=(liquidation_by_side or {}).get(sig.side, liquidation_burst_usd),
             cvd_snapshot=cvd_snapshot,
             oi_delta_5m_pct=oi_delta_5m_pct,
             pdh_price=pdh_price,
@@ -3287,12 +3335,12 @@ def select_top_sniper_wave(
     best_by_symbol: Dict[str, SniperSignal] = {}
     for sig in signals:
         prev = best_by_symbol.get(sig.symbol)
-        if prev is None or (sig.confidence_score, sig.rr_tp2) > (prev.confidence_score, prev.rr_tp2):
+        if prev is None or (sig.confidence_score, executable_reward(sig)) > (prev.confidence_score, executable_reward(prev)):
             best_by_symbol[sig.symbol] = sig
 
     ranked = sorted(
         best_by_symbol.values(),
-        key=lambda s: (s.confidence_score, s.rr_tp2),
+        key=lambda s: (s.confidence_score, executable_reward(s)),
         reverse=True,
     )
     return ranked[:max_signals]
@@ -3311,7 +3359,7 @@ def select_a_plus_sniper_wave(
 
     - Rejects any signal below `min_confluence_score` or failing NewsShield / HitRateTracker.
     - Deduplicates by symbol and caps at `max_signals`.
-    - Records both approved and shadow-rejected candidates into `hit_rate_tracker` for learning.
+    - Tracking starts only after the publication entry guard accepts a ticket.
     """
     approved_pool: List[SniperSignal] = []
     rejected_pool: List[SniperSignal] = []
@@ -3343,14 +3391,6 @@ def select_a_plus_sniper_wave(
     fused_all = fuse_multi_school_signals(graded_all, min_a_plus_score=min_confluence_score)
 
     for checked in fused_all:
-        # Only track actionable >=70pt non-REJECTED signals so weak/AI-vetoed setups never pollute hit-rate stats!
-        if (
-            hit_rate_tracker is not None
-            and checked.confluence_score >= 70.0
-            and str(checked.grade or "").upper() != "REJECTED"
-        ):
-            hit_rate_tracker.record_signal(checked)
-
         if checked.grade in ("S", "A+") and checked.confluence_score >= min_confluence_score:
             approved_pool.append(checked)
         else:
@@ -3360,10 +3400,10 @@ def select_a_plus_sniper_wave(
     best_by_symbol: Dict[str, SniperSignal] = {}
     for sig in approved_pool:
         prev = best_by_symbol.get(sig.symbol)
-        if prev is None or (1 if sig.grade == "S" else 0, sig.confluence_score, sig.rr_tp2) > (
+        if prev is None or (1 if sig.grade == "S" else 0, sig.confluence_score, executable_reward(sig)) > (
             1 if prev.grade == "S" else 0,
             prev.confluence_score,
-            prev.rr_tp2,
+            executable_reward(prev),
         ):
             if prev is not None:
                 rejected_pool.append(prev)
@@ -3373,7 +3413,7 @@ def select_a_plus_sniper_wave(
 
     ranked = sorted(
         best_by_symbol.values(),
-        key=lambda s: (1 if s.grade == "S" else 0, s.confluent_schools_count, s.confluence_score, s.confidence_score, s.rr_tp2),
+        key=lambda s: (1 if s.grade == "S" else 0, s.confluent_schools_count, s.confluence_score, s.confidence_score, executable_reward(s)),
         reverse=True,
     )
     approved = ranked[: max(0, max_signals)]
@@ -3437,7 +3477,7 @@ async def evaluate_a_plus_sniper_wave(
             timeframe=sig.timeframe,
             confluence_score=sig.confluence_score,
             sl_distance_pct=sig.sl_distance_pct,
-            rr_tp2=sig.rr_tp2,
+            rr_tp2=executable_reward(sig),
             btc_zscore=sig.btc_15m_zscore,
             obi=sig.obi,
             news_summary_vi=sig.news_status_vi,
@@ -3496,7 +3536,7 @@ async def evaluate_a_plus_sniper_wave(
             )
         )
 
-    final_approved.sort(key=lambda s: (s.confluence_score, s.rr_tp2), reverse=True)
+    final_approved.sort(key=lambda s: (s.confluence_score, executable_reward(s)), reverse=True)
     kept = final_approved[: max(0, max_signals)]
     if len(final_approved) > len(kept):
         final_rejected.extend(final_approved[len(kept) :])

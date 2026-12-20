@@ -19,6 +19,7 @@ from binhphap.core.domain import (
     EquityPoint,
 )
 from binhphap.core.enums import MarketRegime, OrderType, PositionSide, StrategyKind
+from binhphap.exchanges.historical_store import timeframe_to_ms
 from binhphap.strategies.base import (
     BaseDirectionalStrategy,
     adx,
@@ -81,7 +82,7 @@ class _FastCausalEvaluator:
             self._kind = "trend"
             self._cfg = cfg
             self._min_ltf = max(cfg.ltf_donchian_period, cfg.volume_ma_period, 25) + 5
-            self._min_htf = cfg.htf_ema_slow + 5
+            self._min_htf = max(cfg.htf_ema_slow, cfg.htf_ema_macro) + 5
             self._htf_fast = ema(htf_close_s, cfg.htf_ema_fast).to_numpy(dtype=float)
             self._htf_slow = ema(htf_close_s, cfg.htf_ema_slow).to_numpy(dtype=float)
             self._htf_macro = ema(htf_close_s, cfg.htf_ema_macro).to_numpy(dtype=float)
@@ -111,7 +112,7 @@ class _FastCausalEvaluator:
             self._kind = "scalp"
             self._cfg = cfg
             self._min_ltf = max(cfg.ema_pullback_period, cfg.rsi_period, 25) + 5
-            self._min_htf = cfg.htf_ema_slow + 5
+            self._min_htf = max(cfg.htf_ema_slow, cfg.htf_ema_macro) + 5
             self._htf_fast = ema(htf_close_s, cfg.htf_ema_fast).to_numpy(dtype=float)
             self._htf_slow = ema(htf_close_s, cfg.htf_ema_slow).to_numpy(dtype=float)
             self._htf_macro = ema(htf_close_s, cfg.htf_ema_macro).to_numpy(dtype=float)
@@ -129,7 +130,7 @@ class _FastCausalEvaluator:
             self._kind = "range"
             self._cfg = cfg
             self._min_ltf = max(cfg.bb_period, cfg.rsi_period, 25) + 5
-            self._min_htf = 60
+            self._min_htf = max(60, cfg.htf_ema_macro + 5)
             self._htf_macro = ema(htf_close_s, cfg.htf_ema_macro).to_numpy(dtype=float)
             upper, _, lower = bollinger_bands(ltf_close_s, cfg.bb_period, cfg.bb_std)
             self._bb_upper = upper.to_numpy(dtype=float)
@@ -546,7 +547,12 @@ class BacktestEngine:
                 if not df_htf.empty
                 else np.array([], dtype=np.int64)
             )
-            htf_indices = np.searchsorted(htf_epoch_ns, ltf_epoch_ns, side="right")
+            # Both feeds use candle OPEN timestamps. An H1 close is available only
+            # when it is <= the current LTF decision (bar-close) timestamp.
+            htf_timeframe = getattr(getattr(strategy, "_cfg", None), "htf_timeframe", "1h")
+            htf_close_ns = htf_epoch_ns + timeframe_to_ms(htf_timeframe) * 1_000_000
+            ltf_close_ns = ltf_epoch_ns + timeframe_to_ms(strategy.timeframe) * 1_000_000
+            htf_indices = np.searchsorted(htf_close_ns, ltf_close_ns, side="right")
 
             fast_eval = _FastCausalEvaluator(
                 strategy=strategy,
@@ -668,21 +674,25 @@ class BacktestEngine:
                                     stop_loss = trail
                                     trail_armed = True
 
-                # Record equity point & drawdown
-                if equity > peak_equity:
-                    peak_equity = equity
-                dd_pct = ((peak_equity - equity) / peak_equity) * 100.0 if peak_equity > 0.0 else 0.0
+                # Mark open exposure to the bar close, including paid entry fees.
+                marked_equity = equity
+                if open_sig is not None:
+                    sign = 1.0 if open_sig.side == PositionSide.LONG else -1.0
+                    marked_equity += sign * (bar_close - entry_price) * qty - entry_fee_usd
+                if marked_equity > peak_equity:
+                    peak_equity = marked_equity
+                dd_pct = ((peak_equity - marked_equity) / peak_equity) * 100.0 if peak_equity > 0.0 else 0.0
                 if dd_pct > max_drawdown_pct:
                     max_drawdown_pct = dd_pct
                 equity_curve.append(
                     EquityPoint(
                         timestamp=int(ltf_epoch_s[i]),
-                        equity=round(equity, 2),
+                        equity=round(marked_equity, 2),
                     )
                 )
 
                 # 2. Evaluate new signal strictly using causal history (with SL cooldown protection)
-                if open_sig is not None or i < cooldown_until or equity <= capital * 0.2:
+                if open_sig is not None or i < cooldown_until or equity <= capital * 0.2 or i == n_ltf - 2:
                     continue
 
                 htf_idx = int(htf_indices[i])

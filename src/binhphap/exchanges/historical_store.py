@@ -7,7 +7,7 @@ import csv
 import logging
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -30,6 +30,24 @@ TIMEFRAME_MS: Dict[str, int] = {
 
 def timeframe_to_ms(timeframe: str) -> int:
     return TIMEFRAME_MS.get(timeframe.lower().strip(), 900_000)
+
+
+def closed_candles(
+    candles: List[Candle], timeframe: str, as_of: Optional[datetime] = None
+) -> List[Candle]:
+    """Keep only bars whose close time is known; exchange timestamps are OPEN times."""
+    cutoff = as_of or datetime.now(timezone.utc)
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=timezone.utc)
+    duration = timedelta(milliseconds=timeframe_to_ms(timeframe))
+    by_open = {}
+    for candle in candles:
+        opened = candle.timestamp
+        if opened.tzinfo is None:
+            opened = opened.replace(tzinfo=timezone.utc)
+        if opened + duration <= cutoff:
+            by_open[opened] = candle
+    return [by_open[ts] for ts in sorted(by_open)]
 
 
 class HistoricalCandleStore:

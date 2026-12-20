@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
@@ -45,6 +46,7 @@ class CCXTExchangeAdapter(ExchangeAdapter):
         # Cache funding history (changes only every 1h-8h) to cut REST traffic by ~33%
         self._funding_hist_cache: Dict[str, Tuple[float, List[float]]] = {}
         self._funding_hist_ttl_seconds: float = 1800.0
+        self._contract_risk_refresh_at: float = 0.0
 
     @property
     def has_credentials(self) -> bool:
@@ -102,6 +104,12 @@ class CCXTExchangeAdapter(ExchangeAdapter):
                 bid=bid,
                 ask=ask,
                 volume_24h_usd=max(0.0, quote_vol),
+                mark_price=(float((raw.get("info") or {}).get("fairPrice"))
+                            if market_type == MarketType.FUTURES
+                            and (raw.get("info") or {}).get("fairPrice") not in (None, "", 0, "0") else None),
+                mark_timestamp=(datetime.fromtimestamp(float((raw.get("info") or {}).get("timestamp") or raw.get("timestamp")) / 1000, timezone.utc)
+                                if market_type == MarketType.FUTURES
+                                and ((raw.get("info") or {}).get("timestamp") or raw.get("timestamp")) else None),
             )
         except Exception as exc:
             logger.debug("fetch_ticker failed [%s %s %s]: %s", self._name, market_type.value, symbol, exc)
@@ -126,6 +134,37 @@ class CCXTExchangeAdapter(ExchangeAdapter):
             return cs if cs > 0.0 else 1.0
         except (TypeError, ValueError):
             return 1.0
+
+    async def fetch_contract_risk_parameters(self, symbol: str) -> Optional[Dict[str, object]]:
+        """Read current MEXC public futures contract maintenance tier inputs."""
+        if self._name.lower() != "mexc" or not self._fee_config.supports_futures:
+            return None
+        client = self._get_client(MarketType.FUTURES)
+        ccxt_symbol = self._format_symbol(symbol, MarketType.FUTURES)
+        now = time.monotonic()
+        try:
+            has_markets = bool(getattr(client, "markets", None))
+            if not has_markets or now - self._contract_risk_refresh_at >= 300.0:
+                await client.load_markets(reload=has_markets)
+                self._contract_risk_refresh_at = time.monotonic()
+            market = client.market(ccxt_symbol)
+            info = market.get("info") or {}
+            vals = {
+                "maintenance_margin_rate": float(info["maintenanceMarginRate"]),
+                "risk_base_volume": float(info.get("riskBaseVol") or 0.0),
+                "risk_increment_volume": float(info.get("riskIncrVol") or 0.0),
+                "risk_increment_mmr": float(info.get("riskIncrMmr") or 0.0),
+                "contract_size": float(market.get("contractSize") or info["contractSize"]),
+            }
+            if (not all(math.isfinite(value) and value >= 0 for value in vals.values())
+                    or vals["maintenance_margin_rate"] >= 1 or vals["contract_size"] <= 0):
+                return None
+            vals["risk_limit_type"] = info.get("riskLimitType") or ["BY_VOLUME"]
+            vals["source"] = "mexc_contract_detail"
+            return vals
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            logger.debug("MEXC contract risk parameters unavailable [%s]: %s", symbol, type(exc).__name__)
+            return None
 
     async def fetch_orderbook(
         self, symbol: str, market_type: MarketType, depth: int = 20
@@ -160,7 +199,10 @@ class CCXTExchangeAdapter(ExchangeAdapter):
             ]
             if not bids or not asks:
                 return None
+            stamp = raw.get("timestamp")
             return OrderBookSnapshot(
+                timestamp_verified=bool(stamp),
+                timestamp=datetime.fromtimestamp(float(stamp) / 1000, timezone.utc) if stamp else datetime.now(timezone.utc),
                 exchange=self._name,
                 symbol=symbol,
                 market_type=market_type,

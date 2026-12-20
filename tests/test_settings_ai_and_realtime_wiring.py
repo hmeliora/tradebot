@@ -456,12 +456,12 @@ def test_fast_scalp_v26_setup7_btc_leader_alt_laggard_and_setup8_cvd_absorption(
     assert len(lag) == 1
     s7 = lag[0]
     assert s7.side == "LONG"
-    assert s7.tp1_close_pct == 70
-    assert s7.rr_tp1 <= 1.15 and s7.rr_tp2 <= 2.0
+    assert s7.tp1_close_pct == 100
+    assert abs(s7.rr_tp1 - 1 / 3) < 0.01 and s7.tp2_reference_only
     assert s7.expected_tp1_roe_pct > 0.0
     assert (0.85 / s7.suggested_leverage) >= 5.0 * (s7.sl_distance_pct / 100.0)
     msg7 = format_sniper_telegram_message(s7)
-    assert "chốt 70% → Kéo SL hòa vốn" in msg7
+    assert "chốt 100%, đóng hết vị thế" in msg7 and "chỉ tham khảo" in msg7
     assert "ROE" in msg7 and "CVD 60s" in msg7
 
     # Setup #8: CVD Absorption Reversal (sweeps 12m swing low with 55% lower wick while aggTrade CVD is strongly positive)
@@ -486,7 +486,7 @@ def test_fast_scalp_v26_setup7_btc_leader_alt_laggard_and_setup8_cvd_absorption(
     s8 = abs_sigs[0]
     assert s8.side == "LONG"
     assert s8.cvd_60s_usd == 92000.0
-    assert s8.tp1_close_pct == 70
+    assert s8.tp1_close_pct == 100
     assert (0.85 / s8.suggested_leverage) >= 5.0 * (s8.sl_distance_pct / 100.0)
 
 
@@ -615,7 +615,7 @@ def test_setup9_vwap_structure_breakout_short_and_sideway_block() -> None:
     s9 = brk[0]
     assert s9.side == "SHORT"
     assert s9.sl_distance_pct >= 0.55
-    assert s9.tp1_close_pct == 70
+    assert s9.tp1_close_pct == 100
     assert (0.85 / s9.suggested_leverage) >= 5.0 * (s9.sl_distance_pct / 100.0)
     assert "Phá Cấu Trúc VWAP + EMA21" in format_sniper_telegram_message(s9)
 

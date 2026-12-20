@@ -251,6 +251,8 @@ def test_sniper_v2_funding_countdown_rebound_setup4() -> None:
         btc_context=BTCMacroContext(shock_state="calm", btc_1h_trend_bias="bullish"),
         obi=0.22,
         funding_rate_8h=0.0006,  # +0.06%/8h extreme positive funding
+        next_funding_time=datetime(2026, 3, 5, 16, tzinfo=timezone.utc),
+        funding_interval_hours=8,
     )
     fund_sigs = [s for s in sigs if s.setup_name == "FUNDING_COUNTDOWN_REBOUND"]
     assert len(fund_sigs) == 1
@@ -275,8 +277,24 @@ def test_sniper_v2_funding_countdown_rebound_setup4() -> None:
         btc_context=BTCMacroContext(shock_state="calm"),
         obi=0.22,
         funding_rate_8h=0.0006,
+        next_funding_time=datetime(2026, 3, 5, 16, tzinfo=timezone.utc),
+        funding_interval_hours=8,
     )
     assert not any(s.setup_name == "FUNDING_COUNTDOWN_REBOUND" for s in sigs_off_window)
+
+    # The same 11:06 decision IS in a real hourly funding window ending at 11:00.
+    hourly = detect_sniper_setups(
+        symbol="DOGE/USDT", candles_m1=shifted,
+        btc_context=BTCMacroContext(shock_state="calm", btc_1h_trend_bias="bullish"),
+        obi=0.22, funding_rate_8h=0.0006,
+        next_funding_time=datetime(2026, 3, 5, 12, tzinfo=timezone.utc),
+        funding_interval_hours=1,
+    )
+    assert any(s.setup_name == "FUNDING_COUNTDOWN_REBOUND" for s in hourly)
+    unknown_schedule = detect_sniper_setups(
+        symbol="DOGE/USDT", candles_m1=candles, obi=0.22, funding_rate_8h=0.0006,
+    )
+    assert not any(s.setup_name == "FUNDING_COUNTDOWN_REBOUND" for s in unknown_schedule)
 
 
 def test_sniper_hit_rate_tracker_conservative_sl_before_tp_and_auto_suspension() -> None:
@@ -1439,8 +1457,9 @@ def test_permanent_winrate_ledger_immortal_across_5day_db_cleanup_and_report_api
     assert len(report["by_setup"]) >= 16
 
     by_setup_map = {x["setup_name"]: x for x in report["by_setup"]}
-    assert by_setup_map["FVG_VWAP_MITIGATION"]["evolution_status"] == "HOT"
-    assert by_setup_map["SESSION_ORB_BREAKOUT"]["evolution_status"] == "SUSPENDED"
+    # Legacy wins/losses remain in history but cannot promote/suspend the new profile.
+    assert by_setup_map["FVG_VWAP_MITIGATION"]["evolution_status"] == "COLLECTING"
+    assert by_setup_map["SESSION_ORB_BREAKOUT"]["evolution_status"] == "COLLECTING"
     assert by_setup_map["SFP_LIQUIDITY_SWEEP"]["evaluated"] == 1
     assert len(report["equity_curve"]) == 19
     assert len(report["by_hour_vn"]) >= 1
@@ -2088,6 +2107,10 @@ def test_sniper_all_70_plus_signals_sent_to_telegram_without_caps_and_no_duplica
         plat.config.env.sniper_symbols = ""
         plat.hot_money.get_active_universe = lambda base: []  # type: ignore[method-assign]
         plat.hub.fetch_ohlcv = _no_fetch_ohlcv  # type: ignore[method-assign]
+        # This test isolates delivery/dedup; market validation has its own integration tests.
+        async def _valid_entry(signal):
+            return {"allowed": True, "status": "READY", "reason": "test quote"}
+        plat._validate_sniper_entry = _valid_entry
         snp_pkg.evaluate_a_plus_sniper_wave = _fake_eval  # type: ignore[assignment]
         try:
             # Wave 1: 7 delivered immediately (all 8 tried, AVAX simulated 1 transient blip -> stays telegram_sent=False)
@@ -2119,5 +2142,114 @@ def test_sniper_all_70_plus_signals_sent_to_telegram_without_caps_and_no_duplica
             assert all(c["telegram_sent"] is True for c in cards_after_3.values())
         finally:
             snp_pkg.evaluate_a_plus_sniper_wave = orig_eval  # type: ignore[assignment]
+    finally:
+        plat.repo.close()
+
+
+def test_sniper_fixed_tp05_sl15_full_exit_keeps_liq_safety() -> None:
+    """Verify fixed 0.5% TP1 / 1.5% SL, full TP1 exit and isolated liquidation safety."""
+    from binhphap.sniper.detector import _build_signal, grade_sniper_signal
+
+    ts = datetime(2026, 12, 20, 3, 0, tzinfo=timezone.utc)
+    # Original setup SL/TP are overridden only for the active fixed-percent scalp profile.
+    sig_alt = _build_signal(
+        symbol="SOL/USDT",
+        timeframe="5m",
+        setup_name="SFP_LIQUIDITY_SWEEP",
+        side="LONG",
+        entry_low=100.0,
+        entry_high=100.0,
+        max_chase_price=100.2,
+        stop_loss=99.4,
+        tp1=100.6,
+        tp2=101.0,
+        ttl_seconds=90,
+        time_exit_minutes=20,
+        confidence_score=0.82,
+        ts=ts,
+        btc_context=BTCMacroContext(shock_state="calm", btc_1h_trend_bias="bullish"),
+        obi=0.25,
+        mexc_ref_price=100.0,
+        account_equity_usd=1000.0,
+        reasons=["test fixed TP 0.5% / SL 1.5%"],
+    )
+    assert sig_alt is not None
+    assert abs(sig_alt.sl_distance_pct - 1.50) < 0.01
+    assert abs(sig_alt.tp1_distance_pct - 0.50) < 0.01
+    assert abs(sig_alt.rr_tp1 - 1 / 3) <= 0.01
+    assert sig_alt.tp1_close_pct == 100
+    assert sig_alt.tp2_reference_only is True
+    assert sig_alt.tp2 == 101.0
+    assert (0.85 / sig_alt.suggested_leverage) >= 5.0 * (sig_alt.sl_distance_pct / 100.0)
+
+    graded = grade_sniper_signal(
+        sig_alt,
+        btc_context=BTCMacroContext(shock_state="calm", btc_1h_trend_bias="bullish"),
+    )
+    assert graded.grade != "REJECTED"
+
+
+def test_reset_sniper_report_api_wipes_ledger_signals_and_tracker(tmp_path) -> None:
+    """Verify POST /api/sniper/report/reset cleanly wipes ledger, signal journal, and in-memory tracker with zero resurrection."""
+    from fastapi.testclient import TestClient
+
+    from binhphap.api.server import create_app
+    from binhphap.config.settings import AppConfig, EnvSettings
+
+    db_path = tmp_path / "reset_report.db"
+    token = "secret-reset-test-token"
+    env = EnvSettings(
+        APP_ENV="dev",
+        EXECUTION_MODE="signal",
+        DATABASE_PATH=str(db_path),
+        DASHBOARD_API_TOKEN=token,
+        ALLOW_SYNTHETIC_FALLBACK=False,
+        LIVE_TRADING_ENABLED=False,
+        SNIPER_ALERTS_ENABLED=False,
+        TELEGRAM_ENABLED=False,
+        AI_ENABLED=False,
+    )
+    app = create_app(AppConfig.load(env=env), enable_background_tasks=False)
+    plat = app.state.platform
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        plat.repo.save_sniper_signal(
+            {
+                "signal_id": "reset_sig_1",
+                "symbol": "SOL/USDT",
+                "setup_name": "SFP_LIQUIDITY_SWEEP",
+                "side": "LONG",
+                "timeframe": "5m",
+                "confluence_score": 85.0,
+                "grade": "A+",
+                "entry_low": 150.0,
+                "entry_high": 150.2,
+                "stop_loss": 148.0,
+                "tp1": 151.0,
+                "tp2": 152.0,
+                "created_at": now_iso,
+            }
+        )
+        plat.sniper_tracker.restore_from_journal(plat.repo.list_permanent_outcomes(days=None))
+        assert len(plat.repo.list_permanent_outcomes(days=None)) == 1
+        assert len(plat.sniper_tracker.get_pending_outcomes()) == 1
+
+        client = TestClient(app)
+        # Unauthorized call MUST be rejected
+        assert client.post("/api/sniper/report/reset").status_code in (401, 403)
+
+        resp = client.post(
+            "/api/sniper/report/reset?clear_signals=true",
+            headers={"X-API-Token": token},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["deleted_ledger"] == 1
+        assert body["deleted_signals"] == 1
+        assert body["cleared_tracker"] == 1
+        assert body["report"]["overall"]["total_tracked"] == 0
+        assert plat.repo.list_sniper_signals(min_score=70.0, limit=50) == []
+        assert plat.sniper_tracker.get_pending_outcomes() == []
     finally:
         plat.repo.close()

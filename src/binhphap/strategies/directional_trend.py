@@ -40,7 +40,7 @@ class DirectionalTrendStrategy(BaseDirectionalStrategy):
         _ = (maker_fee_rate, taker_fee_rate)
         cfg = self._cfg
         min_ltf = max(cfg.ltf_donchian_period, cfg.volume_ma_period, 25) + 5
-        min_htf = cfg.htf_ema_slow + 5
+        min_htf = max(cfg.htf_ema_slow, cfg.htf_ema_macro) + 5
         if len(df_ltf) < min_ltf or len(df_htf) < min_htf:
             return None
 

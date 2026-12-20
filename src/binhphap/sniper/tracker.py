@@ -13,7 +13,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from binhphap.core.domain import Candle
+from binhphap.exchanges.historical_store import closed_candles
 from binhphap.sniper.models import (
+    SNIPER_STRATEGY_VERSION,
     SniperScorecard,
     SniperSetupStats,
     SniperSignal,
@@ -21,23 +23,27 @@ from binhphap.sniper.models import (
 )
 
 
-# Breakeven band around 0R so flat TIME_EXITs (+0.01R) never inflate empirical Win-Rate!
-WIN_R_THRESHOLD = 0.10
-LOSS_R_THRESHOLD = -0.10
+# Every filled & closed trade counts toward Win-Rate: profit (> 0R) = WIN, loss (< 0R) = LOSS, exact 0R = BREAKEVEN.
+WIN_R_THRESHOLD = 0.0
+LOSS_R_THRESHOLD = 0.0
 
 
 def classify_outcome_result(status: str, realized_r: Optional[float]) -> str:
-    """Classify a resolved trade into 'WIN', 'LOSS', or 'BREAKEVEN' consistently across tracker & report."""
+    """Classify every filled & closed trade strictly as 'WIN' or 'LOSS' (no fake 'draw').
+
+    - HIT_TP2 / HIT_TP1 -> 'WIN' (or 'LOSS' only if negative realized_r)
+    - HIT_SL            -> 'LOSS'
+    - TIME_EXIT         -> 'WIN' if realized_r > 0 else 'LOSS'
+    - UNFILLED/PENDING  -> 'BREAKEVEN' (sentinel: not filled / not closed yet; excluded from Win-Rate)
+    """
     st = str(status or "").upper().strip()
     rv = float(realized_r) if realized_r is not None else 0.0
     if st in ("HIT_TP2", "HIT_TP1"):
         return "WIN" if rv >= 0.0 else "LOSS"
     if st == "HIT_SL":
         return "LOSS"
-    if rv >= WIN_R_THRESHOLD:
-        return "WIN"
-    if rv <= LOSS_R_THRESHOLD:
-        return "LOSS"
+    if st == "TIME_EXIT":
+        return "WIN" if rv > 0.0 else "LOSS"
     return "BREAKEVEN"
 
 
@@ -70,6 +76,8 @@ class SniperHitRateTracker:
         entry_mid = (signal.entry_low + signal.entry_high) / 2.0
         rec = SniperTrackedOutcome(
             signal_id=signal.signal_id,
+            strategy_version=signal.strategy_version,
+            exchange=signal.exchange,
             symbol=signal.symbol,
             setup_name=signal.setup_name,
             timeframe=signal.timeframe,
@@ -85,6 +93,8 @@ class SniperHitRateTracker:
             sl_distance_pct=float(getattr(signal, "sl_distance_pct", 0.0) or 0.0),
             confluent_setups=list(getattr(signal, "confluent_setups", []) or []),
             time_exit_minutes=signal.time_exit_minutes,
+            cost_bps=signal.cost_bps,
+            ttl_seconds=signal.ttl_seconds,
             created_at=_ensure_utc(signal.created_at),
         )
         self._records[rec.signal_id] = rec
@@ -139,6 +149,8 @@ class SniperHitRateTracker:
 
             self._records[sig_id] = SniperTrackedOutcome(
                 signal_id=sig_id,
+                strategy_version=str(row.get("strategy_version") or "legacy"),
+                exchange=str(row.get("exchange") or ""),
                 symbol=sym,
                 setup_name=setup,
                 timeframe=str(row.get("timeframe") or "5m"),
@@ -154,6 +166,8 @@ class SniperHitRateTracker:
                 sl_distance_pct=float(row.get("sl_distance_pct") or 0.0),
                 confluent_setups=list(row.get("confluent_setups") or []),
                 time_exit_minutes=int(row.get("time_exit_minutes") or 12),
+                cost_bps=row.get("cost_bps"),
+                ttl_seconds=int(row.get("ttl_seconds") or 120),
                 created_at=created_dt,
                 status=status,
                 realized_r=realized_r,
@@ -206,20 +220,24 @@ class SniperHitRateTracker:
         symbol: str,
         candles_m1: List[Candle],
         assumed_round_trip_fee_pct: float = 0.02,
+        as_of: Optional[datetime] = None,
+        exchange: Optional[str] = None,
     ) -> List[SniperTrackedOutcome]:
         """Conservatively resolve PENDING records for `symbol` using real subsequent M1 bars.
 
         Rules (Zero-Optimism Bias):
-        - Entry must be touched within the signal window (otherwise UNFILLED after deadline).
+        - Entry must be touched inside its TTL, separately from the holding deadline.
         - On the same candle, Hard SL is ALWAYS checked BEFORE TP1/TP2.
-        - Once TP1 hits, 50% is locked at TP1 and remaining 50% SL moves to breakeven (entry_mid).
+        - Once TP1 hits, tp1_close_pct is locked and the remainder's SL moves to entry_mid.
         - If neither SL nor TP2 hits before time_exit_minutes, closes at candle close (TIME_EXIT).
         """
         if not candles_m1:
             return []
 
         norm_sym = symbol.upper().strip()
-        sorted_bars = sorted(candles_m1, key=lambda c: _ensure_utc(c.timestamp))
+        sorted_bars = closed_candles(candles_m1, "1m", as_of)
+        if not sorted_bars:
+            return []
         earliest_ts = _ensure_utc(sorted_bars[0].timestamp)
         latest_ts = _ensure_utc(sorted_bars[-1].timestamp)
         newly_resolved: List[SniperTrackedOutcome] = []
@@ -227,24 +245,33 @@ class SniperHitRateTracker:
         for rec in list(self._records.values()):
             if rec.status != "PENDING" or rec.symbol.upper().strip() != norm_sym:
                 continue
+            if exchange and rec.exchange and exchange != rec.exchange:
+                continue
 
             created = _ensure_utc(rec.created_at)
             deadline = created + timedelta(minutes=max(3, rec.time_exit_minutes))
+            entry_deadline = created + timedelta(seconds=rec.ttl_seconds)
             sl_dist = abs(rec.entry_mid - rec.stop_loss)
             if sl_dist <= 1e-12:
                 continue
 
             # Coverage guard: NEVER grade an old signal using a recent slice that starts AFTER its entry window!
-            max_entry_gap = timedelta(minutes=max(3, min(5, rec.time_exit_minutes // 2)))
-            if earliest_ts > created + max_entry_gap:
+            # Without the first eligible minute we cannot know whether entry/SL
+            # already happened. Leave pending for historical reconciliation.
+            first_entry_bar = created.replace(second=0, microsecond=0)
+            if first_entry_bar < created:
+                first_entry_bar += timedelta(minutes=1)
+            legacy_grading = rec.strategy_version == "legacy"
+            coverage_allowance = timedelta(minutes=1) if legacy_grading else timedelta(0)
+            if earliest_ts > first_entry_bar + coverage_allowance:
                 continue
 
-            fee_r = ((assumed_round_trip_fee_pct / 100.0) * rec.entry_mid) / sl_dist
+            fee_r = (rec.cost_bps / 10000 if rec.cost_bps is not None else assumed_round_trip_fee_pct / 100) * rec.entry_mid / sl_dist
             is_long = rec.side == "LONG"
-            tp1_w = max(0.30, min(0.90, float(getattr(rec, "tp1_close_pct", 70) or 70) / 100.0))
+            tp1_w = max(0.30, min(1.0, float(getattr(rec, "tp1_close_pct", 70) or 70) / 100.0))
             tp2_w = 1.0 - tp1_w
 
-            future_bars = [b for b in sorted_bars if _ensure_utc(b.timestamp) > created]
+            future_bars = [b for b in sorted_bars if _ensure_utc(b.timestamp) >= created]
             if not future_bars:
                 continue
 
@@ -253,22 +280,47 @@ class SniperHitRateTracker:
             resolved_status: Optional[str] = None
             realized_r: Optional[float] = None
             resolved_ts: Optional[datetime] = None
+            previous_bar_ts: Optional[datetime] = None
+            coverage_gap = False
 
             for bar in future_bars:
                 b_ts = _ensure_utc(bar.timestamp)
+                if not legacy_grading and (
+                    (previous_bar_ts is None and b_ts != first_entry_bar)
+                    or (previous_bar_ts is not None and b_ts - previous_bar_ts != timedelta(minutes=1))
+                ):
+                    coverage_gap = True
+                    break
+                previous_bar_ts = b_ts
+                bar_end = b_ts + timedelta(minutes=1)
+                if b_ts >= deadline:
+                    break
                 b_low = float(bar.low)
                 b_high = float(bar.high)
                 b_close = float(bar.close)
 
-                # Fill check: entry zone touched (allow 0.05% tolerance around entry_mid)
+                # A straddling TTL candle can prove a fill only at its open.
+                # Its full high/low may have happened after expiry.
                 if not filled:
-                    tol = rec.entry_mid * 0.0005
-                    if b_low - tol <= rec.entry_mid <= b_high + tol:
-                        filled = True
-                    elif b_ts >= deadline:
+                    if b_ts >= entry_deadline:
                         resolved_status = "UNFILLED"
                         realized_r = 0.0
-                        resolved_ts = b_ts
+                        resolved_ts = entry_deadline
+                        break
+                    touches_entry = b_low <= rec.entry_mid <= b_high
+                    known_in_time = bar_end <= entry_deadline or abs(float(bar.open) - rec.entry_mid) <= 1e-12
+                    if touches_entry and known_in_time:
+                        filled = True
+                        # The favorable extreme may precede the fill. Only the close is certain.
+                        if rec.tp1_close_pct == 100 and abs(float(bar.open) - rec.entry_mid) > 1e-12:
+                            if is_long:
+                                b_high = max(rec.entry_mid, b_close)
+                            else:
+                                b_low = min(rec.entry_mid, b_close)
+                    elif bar_end >= entry_deadline:
+                        resolved_status = "UNFILLED"
+                        realized_r = 0.0
+                        resolved_ts = entry_deadline
                         break
                     else:
                         continue
@@ -288,6 +340,11 @@ class SniperHitRateTracker:
                         break
                     if not tp1_hit and b_high >= rec.tp1:
                         tp1_hit = True
+                        if tp1_w == 1.0:
+                            resolved_status = "HIT_TP1"
+                            realized_r = round(abs(rec.tp1 - rec.entry_mid) / sl_dist - fee_r, 3)
+                            resolved_ts = b_ts + timedelta(minutes=1)
+                            break
                     if b_high >= rec.tp2:
                         tp1_r = abs(rec.tp1 - rec.entry_mid) / sl_dist
                         tp2_r = abs(rec.tp2 - rec.entry_mid) / sl_dist
@@ -309,6 +366,11 @@ class SniperHitRateTracker:
                         break
                     if not tp1_hit and b_low <= rec.tp1:
                         tp1_hit = True
+                        if tp1_w == 1.0:
+                            resolved_status = "HIT_TP1"
+                            realized_r = round(abs(rec.tp1 - rec.entry_mid) / sl_dist - fee_r, 3)
+                            resolved_ts = b_ts + timedelta(minutes=1)
+                            break
                     if b_low <= rec.tp2:
                         tp1_r = abs(rec.entry_mid - rec.tp1) / sl_dist
                         tp2_r = abs(rec.entry_mid - rec.tp2) / sl_dist
@@ -317,7 +379,7 @@ class SniperHitRateTracker:
                         resolved_ts = b_ts
                         break
 
-                if b_ts >= deadline:
+                if bar_end >= deadline:
                     if tp1_hit:
                         tp1_r = abs(rec.tp1 - rec.entry_mid) / sl_dist
                         rem_r = ((b_close - rec.entry_mid) if is_long else (rec.entry_mid - b_close)) / sl_dist
@@ -327,13 +389,13 @@ class SniperHitRateTracker:
                         raw_r = ((b_close - rec.entry_mid) if is_long else (rec.entry_mid - b_close)) / sl_dist
                         resolved_status = "TIME_EXIT"
                         realized_r = round(raw_r - fee_r, 3)
-                    resolved_ts = b_ts
+                    resolved_ts = bar_end
                     break
 
-            if resolved_status is None and latest_ts >= deadline and not filled:
+            if resolved_status is None and not coverage_gap and latest_ts + timedelta(minutes=1) >= entry_deadline and not filled:
                 resolved_status = "UNFILLED"
                 realized_r = 0.0
-                resolved_ts = latest_ts
+                resolved_ts = entry_deadline
 
             if resolved_status is not None:
                 updated = rec.model_copy(
@@ -348,11 +410,12 @@ class SniperHitRateTracker:
 
         return newly_resolved
 
-    def _evaluated_for_setup(self, setup_name: str) -> List[SniperTrackedOutcome]:
+    def _evaluated_for_setup(self, setup_name: str, strategy_version: Optional[str] = None) -> List[SniperTrackedOutcome]:
         rows = [
             r
             for r in self._records.values()
             if r.setup_name == setup_name
+            and (strategy_version is None or r.strategy_version == strategy_version)
             and str(r.grade or "").upper() != "REJECTED"
             and r.status in ("HIT_TP2", "HIT_TP1", "HIT_SL", "TIME_EXIT")
         ]
@@ -368,9 +431,12 @@ class SniperHitRateTracker:
         wr = (wins / decisive) * 100.0 if decisive > 0 else 0.0
         return wins, losses, breakevens, wr
 
-    def is_setup_healthy(self, setup_name: str) -> Tuple[bool, str]:
+    def is_setup_healthy(self, setup_name: str, strategy_version: Optional[str] = None) -> Tuple[bool, str]:
         """Return (healthy, Vietnamese explanation) for autonomous self-suspension."""
-        rows = self._evaluated_for_setup(setup_name)
+        rows = self._evaluated_for_setup(setup_name, strategy_version)
+        if strategy_version == SNIPER_STRATEGY_VERSION:
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+            rows = [r for r in rows if _ensure_utc(r.resolved_at or r.created_at) >= cutoff]
         n = len(rows)
         if n < self.min_samples_for_suspension:
             return True, f"Đang học thực chiến ({n}/{self.min_samples_for_suspension} mẫu)"
@@ -386,9 +452,9 @@ class SniperHitRateTracker:
             )
         return True, f"Khỏe mạnh: WinRate {win_rate:.1f}% · Kỳ vọng {avg_r:+.2f}R ({n} kèo)"
 
-    def get_setup_score_bonus(self, setup_name: str) -> Tuple[float, str]:
+    def get_setup_score_bonus(self, setup_name: str, strategy_version: Optional[str] = None) -> Tuple[float, str]:
         """V4.0 Self-Evolution: award +8pt HOT SETUP bonus when empirical performance excels (>=10 trades, >=65% WR, >=+0.35R)."""
-        rows = self._evaluated_for_setup(setup_name)
+        rows = self._evaluated_for_setup(setup_name, strategy_version)
         n = len(rows)
         if n < max(10, self.min_samples_for_suspension):
             return 0.0, ""
@@ -455,6 +521,12 @@ class SniperHitRateTracker:
             suspended_setups=suspended,
             by_setup=by_setup,
         )
+
+    def clear(self) -> int:
+        """Clear all in-memory tracked outcomes (used when user explicitly resets the Win-Rate report)."""
+        removed = len(self._records)
+        self._records.clear()
+        return removed
 
     def to_dict(self) -> Dict[str, Any]:
         return {

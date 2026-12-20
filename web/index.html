@@ -57,7 +57,7 @@
         </button>
         <span class="deck-divider" aria-hidden="true"></span>
         <button class="deck-btn deck-btn-sniper" data-strat="sniper" type="button"
-          title="Kênh báo kèo tay M1-M5 MEXC 0% (Cách ly 100% Auto-Bot)">
+          title="Kênh báo kèo tay M1-M5 (Cách ly 100% Auto-Bot)">
           <span class="deck-idx mono">06</span> ⚡ Sniper
         </button>
       </nav>
@@ -529,11 +529,28 @@
         <div class="col-head">
           <div>
             <h2 class="col-title">Trạng Thái Sniper Tự Động</h2>
-            <span class="col-sub mono">16 bài Quant V4.0 MEXC 0% · TP1 70% @ 0.90R</span>
+            <span class="col-sub mono">16 bài Quant · TP1 0,5% chốt 100% · SL 1,5% · TP2 tham khảo</span>
           </div>
           <span id="sniper-quota-pill" class="lux-pill mono">100% ≥70đ · TELE</span>
         </div>
         <div class="exec-body">
+          <section class="sniper-iso-banner mono">
+            <strong>VÍ GIẢ LẬP · MEXC CROSS 50×</strong>
+            <div>100 USDT ban đầu · 1 vị thế 1.000 USDT · Ký quỹ 20</div>
+            <div>TP +50% / SL −150% ROE · Giá +1% / −3% theo hướng lệnh</div>
+            <div>Tự nạp 100 USDT khi ví còn thiếu ký quỹ 20 USDT và phí cho lệnh tiếp theo</div>
+            <div id="cross-wallet">Đang tải ví…</div>
+            <div id="cross-position"></div>
+            <div id="cross-result"></div>
+            <div id="cross-total-return"></div>
+            <details><summary>Hiệu quả từng bài và giả định</summary>
+              <div id="cross-setups"></div>
+              <div>Ròng lũy kế cộng toàn bộ nhật ký cũ và mới. Lãi/lỗ gộp, phí, thanh lý và funding chi tiết được cộng từ ngày nâng cấp vì bản ghi cũ chỉ lưu lãi/lỗ ròng.</div>
+              <div>Định giá bằng VWAP sổ lệnh, lấy mẫu mỗi 2 giây. Mô phỏng 1 vị thế, MMR và risk tier lấy từ thông tin hợp đồng MEXC; thanh lý kích hoạt theo fair/mark price. Phí thanh lý chưa được tính; funding lấy theo API MEXC tại thời điểm mở và cập nhật ở kỳ settlement. Mọi lần nạp lại đều là USDT mô phỏng.</div>
+              <div>Tắt mở mới vẫn theo dõi lệnh đang giữ khi máy chủ chạy.</div>
+            </details>
+            <button type="button" class="btn-main" id="cross-switch" disabled>Bật giả lập</button>
+          </section>
           <div id="sniper-abstention-banner" class="sniper-iso-banner mono">
             🤖 TỰ ĐỘNG 24/7: Bắn Telegram kèo sạch ≥70đ (Hạng A / A+) · Không chắc tự đứng ngoài.
           </div>
@@ -798,6 +815,8 @@
         <button id="btn-rep-refresh" class="lux-btn-sm" type="button" title="Làm mới báo cáo từ sổ SQLite vĩnh viễn">↻ Tải lại</button>
         <a id="btn-rep-csv" class="lux-btn-sm link-btn" href="/api/export/sniper-report.csv?days=0"
           download="trade_pro_max_winrate_all.csv" title="Tải toàn bộ lịch sử chấm lệnh ra Excel/CSV">📥 Xuất CSV</a>
+        <button id="btn-rep-reset" class="lux-btn-sm lux-btn-kill" type="button"
+          title="Xoá toàn bộ dữ liệu báo cáo & kèo cũ để đo lại tỷ lệ thắng từ 0">🗑 Xoá Báo Cáo</button>
         <button id="btn-rep-popout" class="lux-btn-sm btn-accent" type="button"
           title="Mở thành cửa sổ độc lập (0% GPU 3D) để theo dõi song song">↗ Cửa Sổ Riêng</button>
         <button id="btn-rep-close" class="lux-btn-sm" type="button">Đóng ✕</button>
@@ -831,7 +850,7 @@
                 <th class="num">Đã Chấm</th>
                 <th class="num">TP2 / TP1</th>
                 <th class="num">SL</th>
-                <th class="num">Hết Giờ (+/0/-)</th>
+                <th class="num">Hết Giờ (W/L)</th>
                 <th>Tỷ Lệ Thắng (W/L)</th>
                 <th class="num">Avg R</th>
                 <th class="num">Tổng R</th>
@@ -874,7 +893,7 @@
     </div>
   </section>
 
-  <script type="module" src="/static/app.js?v=79"></script>
+  <script type="module" src="/static/app.js?v=85"></script>
 </body>
 
 </html>

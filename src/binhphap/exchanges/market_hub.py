@@ -13,7 +13,7 @@ from binhphap.core.domain import Candle, DynamicUniverseSnapshot, MarketVenueSna
 from binhphap.core.enums import MarketType
 from binhphap.exchanges.base import ExchangeAdapter
 from binhphap.exchanges.ccxt_adapter import CCXTExchangeAdapter
-from binhphap.exchanges.historical_store import HistoricalCandleStore
+from binhphap.exchanges.historical_store import HistoricalCandleStore, closed_candles
 from binhphap.exchanges.synthetic_provider import (
     generate_synthetic_ohlcv,
     generate_synthetic_venue_snapshots,
@@ -333,7 +333,8 @@ class MarketDataHub:
         adapter = self._adapters.get(exchange)
         if prefer_live:
             if adapter is not None:
-                candles = await adapter.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+                candles = await adapter.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit + 1)
+                candles = closed_candles(candles, timeframe)[-limit:]
                 if len(candles) >= 80:
                     return candles, False
             if self._allow_synthetic_fallback:

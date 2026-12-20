@@ -485,23 +485,24 @@ def test_permanent_report_logic_accuracy_dedup_breakeven_vn_today_and_evo_stabil
         )
 
         # Check Today (VN midnight) report:
-        # Must include ONLY 3 unique today rows (1 deduped PEPE +0.273R win, 1 LINK +0.014R breakeven, 1 HYPE -1.03R loss)
-        # Yesterday's 10 FVG rows MUST NOT leak into Today, YET FVG evolution_status MUST still stay HOT!
+        # Every filled & closed trade counts: profit (>0R) = WIN, loss (<0R) = LOSS, exact 0R = BREAKEVEN.
+        # Today has 2 profitable TIME_EXITs (PEPE +0.273R, LINK +0.014R) and 1 HIT_SL (HYPE -1.03R) -> 2W / 1L = 66.67%!
         rep_today = repo.build_permanent_winrate_report(days=1)
         ov_t = rep_today["overall"]
         assert ov_t["evaluated"] == 3
-        assert ov_t["wins"] == 1
-        assert ov_t["breakevens"] == 1
+        assert ov_t["wins"] == 2
+        assert ov_t["breakevens"] == 0
         assert ov_t["losses"] == 1
-        assert ov_t["win_rate_pct"] == 50.0  # 1W / (1W + 1L), NOT inflated by +0.014R breakeven!
+        assert ov_t["win_rate_pct"] == 66.67
         assert ov_t["tp_hit_rate_pct"] == 0.0  # 0 actual TP1/TP2 hits!
-        assert ov_t["time_exit_wins"] == 1
-        assert ov_t["time_exit_flat"] == 1
+        assert ov_t["time_exit_wins"] == 2
+        assert ov_t["time_exit_flat"] == 0
         assert ov_t["sl_hits"] == 1
 
         setup_map_t = {x["setup_name"]: x for x in rep_today["by_setup"]}
         assert setup_map_t["FVG_VWAP_MITIGATION"]["evaluated"] == 0
-        assert setup_map_t["FVG_VWAP_MITIGATION"]["evolution_status"] == "HOT"
-        assert setup_map_t["FVG_VWAP_MITIGATION"]["evo_samples"] == 10
+        # Historical legacy performance cannot upgrade the current fixed-percent profile.
+        assert setup_map_t["FVG_VWAP_MITIGATION"]["evolution_status"] == "COLLECTING"
+        assert setup_map_t["FVG_VWAP_MITIGATION"]["evo_samples"] == 0
     finally:
         repo.close()

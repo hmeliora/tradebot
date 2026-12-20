@@ -14,6 +14,10 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 
+# Versioned entry/exit and candle-grading semantics. Older rows remain 'legacy'.
+SNIPER_STRATEGY_VERSION = "sniper-tp05-sl15-entry-v4"
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -29,6 +33,8 @@ class SniperSignal(BaseModel):
     """
 
     signal_id: str = Field(default_factory=new_sniper_id)
+    strategy_version: str = "legacy"
+    exchange: str = ""
     symbol: str
     timeframe: str  # '1m' | '3m' | '5m'
     # 'SFP_LIQUIDITY_SWEEP' | 'VWAP_EMA9_PULLBACK' | 'MICRO_FLUSH_RECLAIM'
@@ -43,9 +49,11 @@ class SniperSignal(BaseModel):
     entry_high: float
     max_chase_price: float
     stop_loss: float
+    invalidation_price: Optional[float] = None
     tp1: float
     tp2: float
 
+    cost_bps: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     ttl_seconds: int = Field(default=120, ge=30, le=600)
     time_exit_minutes: int = Field(default=12, ge=3, le=60)
     suggested_leverage: float = Field(default=10.0, ge=1.0, le=20.0)
@@ -79,11 +87,13 @@ class SniperSignal(BaseModel):
     spot_perp_basis_bps: Optional[float] = None
     funding_rate_8h: Optional[float] = None
     liquidation_burst_usd: float = 0.0
-    # V2.6 Fast-Scalp Orderflow (MEXC 0% high-leverage quick TP1 70% @ 1.0R -> BE)
-    tp1_close_pct: int = Field(default=70, ge=30, le=90)
+    # Legacy signals default to partial exits; the current scalp builder explicitly closes 100%.
+    tp1_close_pct: int = Field(default=70, ge=30, le=100)
+    tp2_reference_only: bool = False
     expected_tp1_roe_pct: float = 0.0
     expected_tp2_roe_pct: float = 0.0
     cvd_60s_usd: float = 0.0
+    cvd_trade_count: int = 0
     cvd_buy_ratio_60s: float = 0.5
     fast_scalp_profile: bool = True
     # V2.7 Orthogonal Futures Filters (Open Interest Delta + Previous Day High/Low Liquidity)
@@ -100,6 +110,8 @@ class SniperTrackedOutcome(BaseModel):
     """Real candle outcome of a previously emitted or shadow-tracked Sniper signal."""
 
     signal_id: str
+    strategy_version: str = "legacy"
+    exchange: str = ""
     symbol: str
     setup_name: str
     timeframe: str
@@ -115,6 +127,8 @@ class SniperTrackedOutcome(BaseModel):
     sl_distance_pct: float = 0.0
     confluent_setups: List[str] = Field(default_factory=list)
     time_exit_minutes: int = 12
+    cost_bps: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    ttl_seconds: int = Field(default=120, ge=30, le=600)
     created_at: datetime
     status: str = "PENDING"  # 'PENDING' | 'HIT_TP2' | 'HIT_TP1' | 'HIT_SL' | 'TIME_EXIT' | 'UNFILLED'
     realized_r: Optional[float] = None

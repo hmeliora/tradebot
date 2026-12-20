@@ -178,8 +178,8 @@ def test_fast_causal_backtest_parity_and_1year_speed() -> None:
         fast = _FastCausalEvaluator(strat, df_ltf, df_htf, "bybit", "BTC/USDT", 0.0002, 0.0005)
         assert fast.is_supported
         for idx in (120, 200, 300, 410):
-            bar_ns = int(df_ltf["timestamp"].iloc[idx].value)
-            htf_idx = int((df_htf["timestamp"].astype("int64") <= bar_ns).sum())
+            bar_close = df_ltf["timestamp"].iloc[idx] + timedelta(minutes=15)
+            htf_idx = int(((df_htf["timestamp"] + timedelta(hours=1)) <= bar_close).sum())
             sig_fast = fast.evaluate_at(idx, htf_idx)
             sig_ref = strat.evaluate_latest(
                 df_ltf=df_ltf.iloc[: idx + 1],

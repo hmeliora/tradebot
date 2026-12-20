@@ -83,3 +83,15 @@ def test_dashboard_health_auth_radar_paper_and_backtest_flow(tmp_path: Path) -> 
         body = bt.json()
         assert len(body["results"]) == 3
         assert body["verdict"]
+
+
+def test_cross_paper_switch_is_private_and_persistent(tmp_path):
+    path = "/api/sniper/cross-paper"
+    with _create_test_client(tmp_path) as client:
+        state = client.get(path).json()
+        assert state["balance"] == 100 and not state["enabled"]
+        assert client.post(path, json={"enabled": True}).status_code in (401, 403)
+        response = client.post(path, headers={"X-API-Token": "secret-test-token"}, json={"enabled": True})
+        assert response.json()["enabled"]
+    with _create_test_client(tmp_path) as client:
+        assert client.get("/api/sniper/latest").json()["cross_paper"]["enabled"]

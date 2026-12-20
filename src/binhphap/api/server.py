@@ -59,7 +59,7 @@ from binhphap.core.domain import (
     MarketVenueSnapshot,
     PaperPosition,
 )
-from binhphap.core.enums import DefenseSeverity, ExecutionMode, OrderSide, PositionSide, PositionStatus, StrategyKind
+from binhphap.core.enums import DefenseSeverity, MarketType, ExecutionMode, OrderSide, PositionSide, PositionStatus, StrategyKind
 from binhphap.core.events import EventBus
 from binhphap.core.logging import configure_logging
 from binhphap.defenses.orderbook_vwap import estimate_vwap_execution
@@ -88,6 +88,9 @@ from binhphap.notifications.cooldown import AlertCooldownGuard
 from binhphap.notifications.telegram_bot import TelegramController
 from binhphap.risk.manager import RiskManager
 from binhphap.sniper import DynamicHotMoneyTracker, SniperHitRateTracker
+from binhphap.sniper.models import SniperSignal
+from binhphap.sniper.cross_paper import CrossPaper, NOTIONAL
+from binhphap.sniper.entry_guard import check_entry, executable_reward
 from binhphap.storage.sqlite_repo import SQLiteRepository
 from binhphap.strategies.arbitrage_v2 import SmartArbitrageV2Engine
 from binhphap.strategies.base import candles_to_dataframe
@@ -218,10 +221,18 @@ class TradingPlatform:
 
     def __init__(self, config: AppConfig, enable_background_tasks: bool = True) -> None:
         self.config = config
+        self.directional_htf_bars = max(
+            config.strategies.directional_trend.htf_ema_macro,
+            config.strategies.maker_scalp.htf_ema_macro,
+            config.strategies.mean_reversion.htf_ema_macro,
+        ) + 100
         self.enable_background_tasks = enable_background_tasks
         self.events = EventBus()
         self.repo = SQLiteRepository(config.resolved_db_path)
         self.repo.initialize()
+        self.cross = CrossPaper(self.repo)
+        self.cross_enabled = self.repo.load_learning_state("cross_paper_enabled") == "true"
+        self._cross_task = None
 
         self.risk = RiskManager(config.risk, self.repo)
         self.hub = MarketDataHub(config)
@@ -374,6 +385,55 @@ class TradingPlatform:
         if sym in ("SOL/USDT", "XRP/USDT", "BNB/USDT", "DOGE/USDT", "SUI/USDT", "PEPE/USDT", "AVAX/USDT"):
             return 45_000.0, 40_000.0
         return 20_000.0, 20_000.0
+
+    async def _validate_sniper_entry(self, signal: SniperSignal, *, paper=False) -> Dict[str, object]:
+        """Read only, no order submission; never falls back to another venue."""
+        blocked = {"allowed": False, "status": "BLOCKED", "checked_at": datetime.now(timezone.utc).isoformat()}
+        if self.risk.state.kill_switch_active or self.risk.state.paused or self.risk.state.daily_limit_breached:
+            return {**blocked, "reason": "Risk manager đang khóa giao dịch"}
+        news = self.intel_shield.evaluate_trade_safety(signal.symbol, signal.side)
+        if not news.allow_trade:
+            return {**blocked, "reason": news.summary_line_vi}
+        adapter = self.hub._adapters.get(signal.exchange)
+        cfg = self.config.exchanges.exchanges.get(signal.exchange)
+        if adapter is None or cfg is None:
+            return {**blocked, "reason": "Không có kết nối/biểu phí đúng sàn"}
+        try:
+            # Recheck the path since setup creation, not just the current quote.
+            bars = await asyncio.wait_for(
+                self.hub.fetch_ohlcv(signal.exchange, signal.symbol, "1m", limit=80, prefer_live=True), timeout=2.0
+            )
+            candles, synthetic = bars
+            now = datetime.now(timezone.utc)
+            created = signal.created_at if signal.created_at.tzinfo else signal.created_at.replace(tzinfo=timezone.utc)
+            if synthetic or not candles or (now - candles[-1].timestamp).total_seconds() > 120:
+                return {**blocked, "reason": "Thiếu nến mới để xác nhận cấu trúc entry"}
+            stop = signal.invalidation_price or signal.stop_loss
+            for bar in candles:
+                if bar.timestamp < created:
+                    continue
+                broken = (bar.low <= stop or bar.high >= signal.tp1) if signal.side == "LONG" else (bar.high >= stop or bar.low <= signal.tp1)
+                if broken:
+                    return {**blocked, "reason": "Setup đã phá cấu trúc hoặc đã chạy tới TP1 trước khi gửi"}
+            book = await asyncio.wait_for(
+                adapter.fetch_orderbook(signal.symbol, MarketType.FUTURES, depth=100), timeout=2.0
+            )
+            env = getattr(self.config, "env", None)
+            override = getattr(env, "sniper_mexc_manual_fee_bps", None)
+            fee = override / 10000 if signal.exchange == "mexc" and override is not None else cfg.futures_taker_fee
+            if paper:
+                # Retain the original setup's structural invalidation and sizing safety checks.
+                # Only the simulated execution uses the larger depth and different target.
+                mid = (signal.entry_low + signal.entry_high) / 2
+                candidate = signal.model_copy(update={
+                    "suggested_notional_usd": NOTIONAL,
+                    "tp1": mid * (1.01 if signal.side == "LONG" else .99),
+                })
+                return {**check_entry(candidate, book, fee), "fee": fee}
+            return check_entry(signal, book, fee, min_leverage=getattr(env, "sniper_min_leverage", 1))
+        except Exception as exc:
+            logger.debug("Entry check unavailable for %s: %s", signal.symbol, type(exc).__name__)
+            return {**blocked, "reason": "Không xác minh được sổ lệnh mới; chờ lần quét sau"}
 
     async def _fetch_fresh_l2_summary(
         self,
@@ -645,6 +705,7 @@ class TradingPlatform:
             self._fee_sync_task = asyncio.create_task(self._fee_sync_loop(), name="fee-sync-loop")
             self._macro_feeds_task = asyncio.create_task(self._macro_feeds_loop(), name="macro-feeds-loop")
             self._intel_shield_task = asyncio.create_task(self._intel_shield_loop(), name="intel-shield-loop")
+            self._cross_task = asyncio.create_task(self._cross_loop(), name="cross-paper")
             self._sniper_task = asyncio.create_task(self._manual_sniper_loop(), name="manual-sniper-loop")
             self._live_survival_task = asyncio.create_task(self._live_survival_loop(), name="live-survival-loop")
             self._db_curation_task = asyncio.create_task(self._db_curation_loop(), name="db-curation-loop")
@@ -665,6 +726,7 @@ class TradingPlatform:
             self._fee_sync_task,
             self._macro_feeds_task,
             self._intel_shield_task,
+            self._cross_task,
             self._sniper_task,
             self._live_survival_task,
             self._db_curation_task,
@@ -734,16 +796,18 @@ class TradingPlatform:
                     end_dt = min(now_utc, deadline + timedelta(minutes=2))
                     if end_dt <= created + timedelta(seconds=55):
                         return 0
-                    bars, _ = await self.fast_klines.fetch_klines_window(
+                    bars, source_exchange = await self.fast_klines.fetch_klines_window(
                         symbol=rec.symbol,
                         start_dt=created,
                         end_dt=end_dt,
                         timeframe="1m",
-                        preferred_exchange=primary_ex,
+                        preferred_exchange=rec.exchange or primary_ex,
                     )
                     if not bars:
                         return 0
-                    newly = self.sniper_tracker.evaluate_with_candles(rec.symbol, bars)
+                    if rec.exchange and source_exchange != rec.exchange:
+                        return 0
+                    newly = self.sniper_tracker.evaluate_with_candles(rec.symbol, bars, exchange=source_exchange)
                     cnt = 0
                     for res_out in newly:
                         if float(res_out.confluence_score or 0.0) >= 70.0 and str(res_out.grade or "").upper() != "REJECTED":
@@ -1072,7 +1136,7 @@ class TradingPlatform:
                 regime_cfg = self.config.strategies.regime_detector
 
                 for symbol in self.hub.get_active_directional_symbols()[:8]:
-                    c1h, s1 = await self.hub.fetch_ohlcv(primary_ex, symbol, "1h", limit=160, prefer_live=True)
+                    c1h, s1 = await self.hub.fetch_ohlcv(primary_ex, symbol, "1h", limit=self.directional_htf_bars, prefer_live=True)
                     c15m, s2 = await self.hub.fetch_ohlcv(primary_ex, symbol, "15m", limit=200, prefer_live=True)
                     c5m, s3 = await self.hub.fetch_ohlcv(primary_ex, symbol, "5m", limit=220, prefer_live=True)
                     if s1 or s2 or s3:
@@ -1246,6 +1310,7 @@ class TradingPlatform:
         self,
         prefer_live: bool = True,
         dispatch_telegram: bool = True,
+        paper_only: bool = False,
     ) -> List[Dict[str, object]]:
         """Isolated read-only M1/M3/M5 Manual Scalp Sniper V2 (A+ Only >= 80đ, lock-guarded & concurrent-bounded)."""
         if self._sniper_scan_lock is None:
@@ -1256,13 +1321,14 @@ class TradingPlatform:
         async with self._sniper_scan_lock:
             return await self._run_manual_sniper_scan_impl(
                 prefer_live=prefer_live,
-                dispatch_telegram=dispatch_telegram,
+                dispatch_telegram=dispatch_telegram, paper_only=paper_only,
             )
 
     async def _run_manual_sniper_scan_impl(
         self,
         prefer_live: bool = True,
         dispatch_telegram: bool = True,
+        paper_only: bool = False,
     ) -> List[Dict[str, object]]:
         try:
             from binhphap.sniper import (  # type: ignore[import-not-found]
@@ -1287,7 +1353,7 @@ class TradingPlatform:
         btc_is_synth = False
         try:
             btc_candles_m1, btc_is_synth = await self.hub.fetch_ohlcv(
-                primary_ex, "BTC/USDT", "1m", limit=120, prefer_live=prefer_live
+                primary_ex, "BTC/USDT", "1m", limit=600, prefer_live=prefer_live
             )
         except Exception:
             btc_candles_m1 = []
@@ -1301,13 +1367,13 @@ class TradingPlatform:
                     candles_m1, is_synth = btc_candles_m1, btc_is_synth
                 else:
                     candles_m1, is_synth = await self.hub.fetch_ohlcv(
-                        primary_ex, sym, "1m", limit=120, prefer_live=prefer_live
+                        primary_ex, sym, "1m", limit=600, prefer_live=prefer_live
                     )
-                if not candles_m1 or (prefer_live and is_synth and dispatch_telegram):
+                if not candles_m1 or (prefer_live and is_synth and (dispatch_telegram or self.cross_enabled or paper_only)):
                     return []
 
                 # Auto-grade previous Sniper signals against real subsequent M1 bars & persist PERMANENTLY to SQLite
-                newly_resolved = self.sniper_tracker.evaluate_with_candles(sym, candles_m1)
+                newly_resolved = [] if paper_only else self.sniper_tracker.evaluate_with_candles(sym, candles_m1, exchange=primary_ex)
                 for res_out in newly_resolved:
                     if float(res_out.confluence_score or 0.0) >= 70.0 and str(res_out.grade or "").upper() != "REJECTED":
                         self.repo.save_permanent_outcome(res_out.model_dump(mode="json"))
@@ -1324,6 +1390,8 @@ class TradingPlatform:
                 spot_px: Optional[float] = None
                 perp_px: Optional[float] = None
                 funding_8h: Optional[float] = None
+                next_funding_time: Optional[datetime] = None
+                funding_interval_hours: Optional[int] = None
                 obi = 0.0
                 for v in self.latest_snapshots.get(sym, []):
                     if v.exchange == "mexc" and v.ticker.last_price > 0.0:
@@ -1333,14 +1401,16 @@ class TradingPlatform:
                     if v.market_type.value == "futures" and v.ticker.last_price > 0.0:
                         if perp_px is None:
                             perp_px = v.ticker.last_price
-                        if v.funding is not None and funding_8h is None:
-                            funding_8h = v.funding.funding_rate
+                        if v.funding is not None and v.exchange == primary_ex:
+                            funding_interval_hours = v.funding.interval_hours
+                            next_funding_time = v.funding.next_funding_time
+                            funding_8h = v.funding.funding_rate * 8.0 / funding_interval_hours
                     if v.exchange == primary_ex and v.market_type.value == "futures":
                         obi = compute_orderbook_imbalance(v.orderbook)
 
                 live_t = self.realtime_stream.get_live_ticker(sym, max_age_seconds=15.0)
                 if live_t is not None:
-                    if live_t.funding_rate_8h is not None:
+                    if live_t.funding_rate_8h is not None and funding_8h is None:
                         funding_8h = live_t.funding_rate_8h
                     if perp_px is None and live_t.last_price > 0.0:
                         perp_px = live_t.last_price
@@ -1349,10 +1419,11 @@ class TradingPlatform:
                 if spot_px and perp_px and spot_px > 0.0:
                     basis_bps = round(((perp_px - spot_px) / spot_px) * 10000.0, 2)
 
-                liq_burst = max(
-                    self.realtime_stream.get_aligned_liquidation_burst_for_sniper(sym, "LONG", window_seconds=60),
-                    self.realtime_stream.get_aligned_liquidation_burst_for_sniper(sym, "SHORT", window_seconds=60),
-                )
+                liquidation_by_side = {
+                    side: self.realtime_stream.get_aligned_liquidation_burst_for_sniper(sym, side, window_seconds=60)
+                    for side in ("LONG", "SHORT")
+                }
+                liq_burst = max(liquidation_by_side.values())
                 cvd_snap = self.realtime_stream.get_cvd_snapshot(sym)
                 of_snap = self.realtime_stream.get_orderflow_snapshot(sym, limit_symbol=4, limit_global=4)
                 # Fresh contractSize-normalized deep L2 clustered walls (depth=100, ±0.65%) + Anti-Spoof pull guard for #14 WHALE_WALL_BOUNCE!
@@ -1391,7 +1462,7 @@ class TradingPlatform:
                     account_equity_usd=self.risk.state.equity_usd,
                     spot_perp_basis_bps=basis_bps,
                     funding_rate_8h=funding_8h,
-                    liquidation_burst_usd=liq_burst,
+                    liquidation_by_side=liquidation_by_side,
                     hit_rate_tracker=self.sniper_tracker,
                     btc_candles_m1=btc_candles_m1 if btc_candles_m1 else None,
                     cvd_snapshot=cvd_snap,
@@ -1400,7 +1471,13 @@ class TradingPlatform:
                     pdl_price=pdl_v,
                     orderbook_walls=ob_walls,
                     fast_scalp_profile=True,
+                    next_funding_time=next_funding_time,
+                    funding_interval_hours=funding_interval_hours,
                 )
+                found = [sig.model_copy(update={"exchange": primary_ex}) for sig in found]
+
+                if paper_only:
+                    return found
 
                 # Stream live per-symbol multi-timeframe explainable decision telemetry (in-RAM only, 0 DB bloat)
                 best_sig = found[0] if found else None
@@ -1436,9 +1513,9 @@ class TradingPlatform:
                         decision_action = "KHÔNG ĐẶT"
                         missing_reasons.insert(0, news_dec.summary_line_vi)
                     elif best_score >= 90.0 and getattr(best_sig, "grade", "") == "S":
-                        decision_action = "💎 S-TIER"
+                        decision_action = "CHỜ XÁC NHẬN ENTRY"
                     elif best_score >= 80.0:
-                        decision_action = "CHỐT A+"
+                        decision_action = "CHỜ XÁC NHẬN ENTRY"
                     elif best_score >= 62.0:
                         decision_action = "QUAN SÁT"
                         missing_reasons.append(
@@ -1492,7 +1569,7 @@ class TradingPlatform:
                 }
                 short_reason = (
                     why_reasons[0]
-                    if decision_action == "CHỐT A+" and why_reasons
+                    if decision_action == "CHỜ XÁC NHẬN ENTRY" and why_reasons
                     else (missing_reasons[0] if missing_reasons else "Chưa đạt chuẩn A+")
                 )
                 scan_item: Dict[str, object] = {
@@ -1553,6 +1630,14 @@ class TradingPlatform:
             hit_rate_tracker=self.sniper_tracker,
             ai_caller=ai_caller,
         )
+        if self.cross_enabled and prefer_live and not btc_is_synth and not self.cross.state["position"]:
+            try:
+                await self._cross_enter(wave.approved_signals)
+            except Exception:
+                logger.exception("Cross paper entry failed")
+                self.cross.reason = "Lỗi xác nhận entry giả lập"
+        if paper_only:
+            return []
         # Reconcile final post-AI-debate verdicts back into recent_sniper_scan_log for full explainability
         approved_by_sym = {s.symbol: s for s in wave.approved_signals}
         rejected_by_sym = {s.symbol: s for s in wave.rejected_signals}
@@ -1560,7 +1645,7 @@ class TradingPlatform:
             rsym = str(row.get("symbol") or "")
             if rsym in approved_by_sym:
                 sig_ok = approved_by_sym[rsym]
-                row["decision_action"] = "CHỐT A+"
+                row["decision_action"] = "CHỜ XÁC NHẬN ENTRY"
                 row["best_score"] = round(sig_ok.confluence_score, 1)
                 row["why_reasons"] = list(sig_ok.passed_gates[:6])
                 row["missing_reasons"] = list(sig_ok.failed_gates[:4])
@@ -1644,7 +1729,7 @@ class TradingPlatform:
             key=lambda s: (
                 1 if str(getattr(s, "grade", "")).upper() == "S" else 0,
                 float(getattr(s, "confluence_score", 0.0) or 0.0),
-                float(getattr(s, "rr_tp2", 0.0) or 0.0),
+                executable_reward(s),
             ),
             reverse=True,
         )
@@ -1669,9 +1754,27 @@ class TradingPlatform:
         attempted_ids_in_wave: Set[str] = set()
         for sig, is_ap in unified_candidates:
             sc_val = float(getattr(sig, "confluence_score", 0.0) or 0.0)
+            # Recheck after AI and pacing, immediately before publishing a manual ticket.
+            if sent_in_wave > 0:
+                await asyncio.sleep(0.35)
+            entry_check = await self._validate_sniper_entry(sig)
+            sig = sig.model_copy(update={"cost_bps": entry_check.get("cost_bps")})
             sig_dict = _serialize_sniper(sig, is_a_plus=is_ap, sent_tg=False)
+            sig_dict["entry_check"] = entry_check
+            if not entry_check["allowed"]:
+                sig_dict["is_a_plus"] = False
+                for row in self.recent_sniper_scan_log:
+                    if row.get("symbol") == sig.symbol:
+                        row["decision_action"] = "CHỜ ENTRY"
+                        row["short_reason_vi"] = entry_check["reason"]
+                        await self.broadcast_ws(dict(row))
+                continue
             canon_id = self.repo.save_sniper_signal(sig_dict, dedup_window_minutes=5)
             self.sniper_tracker.drop_duplicate(sig.signal_id, canon_id)
+            if canon_id and canon_id != sig.signal_id:
+                # Retry the immutable original ticket in the catch-up path below.
+                continue
+            self.sniper_tracker.record_signal(sig)
             persisted_70_new += 1
 
             effective_id = str(canon_id or sig.signal_id)
@@ -1679,8 +1782,6 @@ class TradingPlatform:
             sent_tg = already_sent
             if dispatch_telegram and self.sniper_enabled and sc_val >= min_tg_score and not already_sent:
                 attempted_ids_in_wave.add(effective_id)
-                if sent_in_wave > 0:
-                    await asyncio.sleep(0.35)
                 delivered = await self.telegram.send_message(
                     format_sniper_telegram_message(sig),
                     category="manual_sniper",
@@ -1693,7 +1794,15 @@ class TradingPlatform:
                     self.sniper_cooldown.record_sent(f"sniper:{sig.symbol}:{sig.setup_name}:{sig.side}")
             sig_dict["signal_id"] = effective_id
             sig_dict["telegram_sent"] = sent_tg
+            for row in self.recent_sniper_scan_log:
+                if row.get("symbol") == sig.symbol:
+                    row["decision_action"] = "💎 S-TIER" if sig.grade == "S" else ("CHỐT A+" if is_ap else "QUAN SÁT")
+                    row["short_reason_vi"] = entry_check.get("reason", "Đã xác nhận entry")
+                    await self.broadcast_ws(dict(row))
             serialized.append(sig_dict)
+
+        if unified_candidates and not serialized:
+            self.last_sniper_abstention_vi = "Không có tín hiệu mới qua kiểm tra entry và lọc trùng."
 
         # Fresh-unsent catch-up sweep (<= 180s old): if an earlier scan or transient Telegram hiccup
         # left a fresh >=70pt card unsent, deliver it on the next cycle without immediately hammering failed calls!
@@ -1720,11 +1829,16 @@ class TradingPlatform:
                     continue
                 if age_sec < -60.0 or age_sec > 180.0:
                     continue
-                preview_txt = str(card.get("telegram_preview") or "").strip()
-                if not preview_txt:
+                try:
+                    retry_signal = SniperSignal.model_validate(card)
+                except Exception:
                     continue
                 if sent_in_wave > 0:
                     await asyncio.sleep(0.35)
+                entry_check = await self._validate_sniper_entry(retry_signal)
+                if not entry_check["allowed"]:
+                    continue
+                preview_txt = format_sniper_telegram_message(retry_signal)
                 delivered = await self.telegram.send_message(
                     preview_txt,
                     category="manual_sniper",
@@ -1756,6 +1870,64 @@ class TradingPlatform:
         )
         return serialized
 
+    async def _cross_enter(self, signals):
+        self.cross.reason = "Chờ tín hiệu A+"
+        for signal in sorted(signals, key=lambda x: x.confluence_score, reverse=True):
+            if signal.grade not in ("A+", "S") or signal.confluence_score < 80:
+                continue
+            if signal.exchange.lower() != "mexc":
+                self.cross.reason = "Cross 50× hiện chỉ dùng hợp đồng MEXC"
+                continue
+            adapter = self.hub._adapters.get("mexc")
+            risk_reader = getattr(adapter, "fetch_contract_risk_parameters", None)
+            risk_parameters = await asyncio.wait_for(risk_reader(signal.symbol), timeout=2.0) if risk_reader else None
+            if not risk_parameters:
+                self.cross.reason = "Không có MMR/bậc rủi ro mới từ hợp đồng MEXC"
+                continue
+            funding_snapshot = await asyncio.wait_for(adapter.fetch_funding(signal.symbol), timeout=2.0)
+            if not funding_snapshot or not funding_snapshot.next_funding_time:
+                self.cross.reason = "Thiếu rate/lịch funding MEXC mới; bỏ qua entry giả lập"
+                continue
+            # Read the entry book last because the metadata calls above may take several seconds.
+            result = await self._validate_sniper_entry(signal, paper=True)
+            if not self.cross_enabled or self.cross.state["position"]:
+                return
+            if not result["allowed"]:
+                self.cross.reason = result["reason"]
+                continue
+            self.cross.enter(signal, result["entry_vwap"], result["fee"], datetime.now(timezone.utc),
+                             risk_parameters=risk_parameters, funding_snapshot=funding_snapshot)
+            return
+
+    async def _cross_loop(self):
+        while True:
+            try:
+                position = self.cross.state["position"]
+                if position:
+                    adapter = self.hub._adapters[position["exchange"]]
+                    book, ticker = await asyncio.wait_for(asyncio.gather(
+                        adapter.fetch_orderbook(position["symbol"], MarketType.FUTURES, depth=100),
+                        adapter.fetch_ticker(position["symbol"], MarketType.FUTURES),
+                    ), timeout=2.5)
+                    now = datetime.now(timezone.utc)
+                    funding = None
+                    next_funding = position.get("next_funding_time")
+                    next_funding_dt = datetime.fromisoformat(next_funding) if next_funding else None
+                    if next_funding_dt is not None and next_funding_dt.tzinfo is None:
+                        next_funding_dt = next_funding_dt.replace(tzinfo=timezone.utc)
+                    if next_funding_dt is None or next_funding_dt <= now:
+                        funding = await asyncio.wait_for(adapter.fetch_funding(position["symbol"]), timeout=2.0)
+                    self.cross.apply_due_funding(now, getattr(ticker, "mark_price", None),
+                                                 getattr(ticker, "mark_timestamp", None), funding)
+                    self.cross.update(book, now, mark_price=getattr(ticker, "mark_price", None),
+                                      mark_timestamp=getattr(ticker, "mark_timestamp", None))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.cross.reason = "Gián đoạn theo dõi giá thoát"
+                logger.warning("Cross paper monitor: %s", type(exc).__name__)
+            await asyncio.sleep(2)
+
     async def _manual_sniper_loop(self) -> None:
         """Isolated minute-boundary (+2s) scanner for Manual M1/M3/M5 Sniper -> Telegram."""
         while True:
@@ -1764,6 +1936,8 @@ class TradingPlatform:
                 wait_sec = (60.0 - (now_ts % 60.0)) + 2.0
                 await asyncio.sleep(max(2.0, min(62.0, wait_sec)))
                 if not self.sniper_enabled:
+                    if self.cross_enabled and not self.cross.state["position"]:
+                        await self.run_manual_sniper_scan_once(prefer_live=True, dispatch_telegram=False, paper_only=True)
                     continue
                 await self.run_manual_sniper_scan_once(prefer_live=True, dispatch_telegram=True)
             except asyncio.CancelledError:
@@ -2089,10 +2263,12 @@ class TradingPlatform:
         ap = tiers.get("A_PLUS") or {}
         st = tiers.get("S_TIER") or {}
         ev_n = int(ov.get("evaluated") or 0)
+        unfilled_n = int(ov.get("unfilled") or 0)
+        uf_txt = f" · Không khớp: {unfilled_n}" if unfilled_n > 0 else ""
         lines = [
             "📊 BÁO CÁO WIN-RATE VĨNH VIỄN (SNIPER SCORECARD)",
-            f"• Tổng kèo theo dõi: {ov.get('total_tracked', 0)} (Đã chấm: {ev_n} · Đang chạy: {ov.get('pending', 0)})",
-            f"• Win-Rate: {float(ov.get('win_rate_pct') or 0):.1f}% ({ov.get('wins', 0)}W/{ov.get('breakevens', 0)}Hòa/{ov.get('losses', 0)}L) · Chạm TP thật: {float(ov.get('tp_hit_rate_pct') or 0):.1f}%",
+            f"• Tổng kèo theo dõi: {ov.get('total_tracked', 0)} (Đã chấm: {ev_n} · Đang chạy: {ov.get('pending', 0)}{uf_txt})",
+            f"• Win-Rate (mọi lệnh đã khớp): {float(ov.get('win_rate_pct') or 0):.1f}% ({ov.get('wins', 0)}W / {ov.get('losses', 0)}L) · Chạm TP: {float(ov.get('tp_hit_rate_pct') or 0):.1f}%",
             f"• Tổng R: {float(ov.get('total_r') or 0):+.2f}R | PF: {float(ov.get('profit_factor') or 0):.2f}",
             f"• S-Tier: {float(st.get('win_rate_pct') or 0):.0f}% ({st.get('evaluated', 0)}) | A+: {float(ap.get('win_rate_pct') or 0):.0f}% ({ap.get('evaluated', 0)})",
         ]
@@ -2784,6 +2960,10 @@ def create_app(
             "btc_context": platform.latest_btc_context.model_dump(mode="json"),
         }
 
+    @app.get("/api/sniper/cross-paper")
+    async def cross_status():
+        return {**platform.cross.snapshot(), "enabled": platform.cross_enabled}
+
     @app.get("/api/sniper/latest")
     async def get_sniper_latest() -> Dict[str, object]:
         try:
@@ -2805,6 +2985,7 @@ def create_app(
             enriched_signals.append(item)
         return {
             "enabled": platform.sniper_enabled,
+            "cross_paper": await cross_status(),
             "sniper_module_available": mod_available,
             "isolated_from_autobot": True,
             "retention_days": sniper_days,
@@ -2860,6 +3041,43 @@ def create_app(
         """Manually trigger historical M1 TP/SL catch-up grading for all PENDING Sniper signals."""
         res = await platform.reconcile_pending_sniper_outcomes(max_signals=100, only_expired=False)
         return {"ok": True, **res}
+
+    @app.post("/api/sniper/report/reset", dependencies=[Depends(verify_api_token)])
+    async def reset_sniper_permanent_report(
+        clear_signals: bool = Query(default=True),
+    ) -> Dict[str, object]:
+        """Explicitly wipe Sniper Win-Rate report ledger & signal journal to start fresh under new SL/TP settings."""
+        deleted = platform.repo.reset_sniper_report(clear_signals_journal=bool(clear_signals))
+        cleared_mem = platform.sniper_tracker.clear()
+        if clear_signals:
+            platform.latest_sniper_signals = []
+        platform.repo.add_audit_log(
+            AuditLogEntry(
+                level="WARNING",
+                component="sniper_report",
+                event_type="REPORT_RESET",
+                message=(
+                    f"User reset Sniper Win-Rate report: deleted {deleted['deleted_ledger']} ledger row(s), "
+                    f"{deleted['deleted_signals']} signal card(s), {cleared_mem} in-memory tracker item(s)."
+                ),
+            )
+        )
+        await platform.broadcast_ws(
+            {
+                "type": "sniper_update",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "scanned_count": 0,
+                "saved_70_count": len(platform.latest_sniper_signals),
+                "abstention_summary_vi": "Đã xoá báo cáo Win-Rate cũ — bắt đầu đo lại sạch từ 0.",
+                "latest_signal": None,
+            }
+        )
+        return {
+            "ok": True,
+            **deleted,
+            "cleared_tracker": cleared_mem,
+            "report": platform.repo.build_permanent_winrate_report(days=None),
+        }
 
     @app.get("/api/export/sniper-report.csv")
     async def export_sniper_report_csv(
@@ -3313,6 +3531,13 @@ def create_app(
     async def test_ai_connection() -> Dict[str, object]:
         return await platform.ai.test_connection()
 
+    @app.post("/api/sniper/cross-paper", dependencies=[Depends(verify_api_token)])
+    async def toggle_cross_paper(req: ToggleSniperRequest):
+        platform.repo.save_learning_state("cross_paper_enabled", json.dumps(req.enabled),
+                                          datetime.now(timezone.utc).isoformat())
+        platform.cross_enabled = req.enabled
+        return {"enabled": platform.cross_enabled}
+
     @app.post("/api/sniper/toggle", dependencies=[Depends(verify_api_token)])
     async def toggle_manual_sniper(req: ToggleSniperRequest) -> Dict[str, object]:
         platform.sniper_enabled = bool(req.enabled)
@@ -3568,7 +3793,7 @@ def create_app(
         prefer_live: bool = Query(default=True),
     ) -> Dict[str, object]:
         assert_synthetic_allowed(prefer_live)
-        candles_1h, s1 = await platform.hub.fetch_ohlcv(exchange, symbol, "1h", limit=180, prefer_live=prefer_live)
+        candles_1h, s1 = await platform.hub.fetch_ohlcv(exchange, symbol, "1h", limit=platform.directional_htf_bars, prefer_live=prefer_live)
         candles_15m, s2 = await platform.hub.fetch_ohlcv(exchange, symbol, "15m", limit=260, prefer_live=prefer_live)
         candles_5m, s3 = await platform.hub.fetch_ohlcv(exchange, symbol, "5m", limit=320, prefer_live=prefer_live)
         is_synth = s1 or s2 or s3

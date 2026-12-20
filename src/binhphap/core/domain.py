@@ -38,6 +38,7 @@ class OrderBookLevel(BaseModel):
 
 
 class OrderBookSnapshot(BaseModel):
+    timestamp_verified: bool = True
     exchange: str
     symbol: str
     market_type: MarketType
@@ -78,6 +79,8 @@ class MarketTicker(BaseModel):
     bid: float = Field(ge=0.0)
     ask: float = Field(ge=0.0)
     volume_24h_usd: float = Field(ge=0.0)
+    mark_price: Optional[float] = Field(default=None, gt=0.0)
+    mark_timestamp: Optional[datetime] = None
     timestamp: datetime = Field(default_factory=utc_now)
 
 

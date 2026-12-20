@@ -39,7 +39,7 @@ class MakerScalpStrategy(BaseDirectionalStrategy):
     ) -> Optional[DirectionalSignal]:
         cfg = self._cfg
         min_ltf = max(cfg.ema_pullback_period, cfg.rsi_period, 25) + 5
-        min_htf = cfg.htf_ema_slow + 5
+        min_htf = max(cfg.htf_ema_slow, cfg.htf_ema_macro) + 5
         if len(df_ltf) < min_ltf or len(df_htf) < min_htf:
             return None
 

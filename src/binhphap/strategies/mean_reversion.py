@@ -40,7 +40,7 @@ class MeanReversionStrategy(BaseDirectionalStrategy):
         _ = (maker_fee_rate, taker_fee_rate)
         cfg = self._cfg
         min_ltf = max(cfg.bb_period, cfg.rsi_period, 25) + 5
-        if len(df_ltf) < min_ltf or len(df_htf) < 60:
+        if len(df_ltf) < min_ltf or len(df_htf) < max(60, cfg.htf_ema_macro + 5):
             return None
 
         regime_snap = detect_market_regime(df_htf, self._regime_cfg)

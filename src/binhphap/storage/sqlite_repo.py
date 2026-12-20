@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from binhphap.core.domain import AuditLogEntry, PaperPosition, PendingLimitOrder, RiskState, TradeTicket
 from binhphap.learning.models import ReflectionMemoryRecord, TradeTelemetryRecord
 from binhphap.sniper.tracker import classify_outcome_result
+from binhphap.sniper.models import SNIPER_STRATEGY_VERSION
 from binhphap.storage.repository import StorageRepository
 
 
@@ -131,6 +132,12 @@ class SQLiteRepository(StorageRepository):
                 CREATE INDEX IF NOT EXISTS idx_telemetry_ticket
                     ON trade_telemetry(ticket_id);
 
+                CREATE TABLE IF NOT EXISTS cross_paper_events (
+                    version INTEGER PRIMARY KEY,
+                    event TEXT UNIQUE NOT NULL,
+                    payload TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS learning_state (
                     state_key TEXT PRIMARY KEY,
                     updated_at TEXT NOT NULL,
@@ -221,6 +228,29 @@ class SQLiteRepository(StorageRepository):
                     ON sniper_outcomes_ledger(setup_name, status);
                 """
             )
+            # Additive migration: preserve old prices, outcomes and unknown versions.
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(sniper_outcomes_ledger)")}
+            metadata_migration = "ttl_seconds" not in columns
+            for name, declaration in (
+                ("ttl_seconds", "INTEGER NOT NULL DEFAULT 120"),
+                ("cost_bps", "REAL"),
+                ("strategy_version", "TEXT NOT NULL DEFAULT 'legacy'"),
+                ("exchange", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE sniper_outcomes_ledger ADD COLUMN {name} {declaration}")
+            if metadata_migration:
+                for row in conn.execute("SELECT signal_id, payload_json FROM sniper_signals").fetchall():
+                    try:
+                        metadata = json.loads(row["payload_json"])
+                        ttl = max(30, min(600, int(metadata.get("ttl_seconds") or 120)))
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                    conn.execute(
+                        "UPDATE sniper_outcomes_ledger SET ttl_seconds = ?, strategy_version = ?, exchange = ? WHERE signal_id = ?",
+                        (ttl, str(metadata.get("strategy_version") or "legacy"),
+                         str(metadata.get("exchange") or ""), row["signal_id"]),
+                    )
             conn.commit()
 
     def close(self) -> None:
@@ -472,6 +502,21 @@ class SQLiteRepository(StorageRepository):
                 tuple(params),
             ).fetchall()
             return [TradeTelemetryRecord.model_validate_json(r["payload_json"]) for r in rows]
+
+    def cross_latest(self):
+        with self._lock:
+            row = self._get_conn().execute(
+                "SELECT payload FROM cross_paper_events ORDER BY version DESC LIMIT 1"
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def cross_append(self, event, state):
+        with self._lock, self._get_conn() as conn:
+            result = conn.execute(
+                "INSERT OR IGNORE INTO cross_paper_events(version,event,payload) VALUES (?,?,?)",
+                (state["version"], event, json.dumps(state, allow_nan=False)),
+            )
+            return result.rowcount == 1
 
     def save_learning_state(self, state_key: str, payload_json: str, updated_at_iso: str) -> None:
         with self._lock:
@@ -941,6 +986,14 @@ class SQLiteRepository(StorageRepository):
                 existing = None
                 window_sec = float(dedup_window_minutes) * 60.0
                 for cand in recent_candidates:
+                    try:
+                        previous = json.loads(cand["payload_json"] or "{}")
+                    except (ValueError, TypeError):
+                        continue
+                    if (previous.get("strategy_version") or "legacy") != (payload.get("strategy_version") or "legacy"):
+                        continue
+                    if (previous.get("exchange") or "") != (payload.get("exchange") or ""):
+                        continue
                     cand_dt = _parse_utc_dt(cand["created_at"])
                     if cand_dt is not None and abs((created_dt - cand_dt).total_seconds()) <= window_sec:
                         existing = cand
@@ -948,6 +1001,8 @@ class SQLiteRepository(StorageRepository):
                 if existing is not None:
                     # Keep the original signal_id to avoid duplicate clutter while upgrading score/metadata
                     prev_id = str(existing["signal_id"])
+                    if payload.get("strategy_version", "legacy") != "legacy":
+                        return prev_id  # Never rewrite entry/TTL of an existing actionable ticket.
                     prev_score = float(existing["confluence_score"] or 0.0)
                     try:
                         prev_payload = json.loads(existing["payload_json"] or "{}")
@@ -1193,8 +1248,9 @@ class SQLiteRepository(StorageRepository):
                 signal_id, symbol, setup_name, timeframe, side, grade, confluence_score,
                 entry_mid, stop_loss, tp1, tp2, tp1_close_pct, suggested_leverage,
                 sl_distance_pct, time_exit_minutes, status, realized_r, estimated_roe_pct,
-                confluent_setups_json, created_at, resolved_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                confluent_setups_json, created_at, resolved_at,
+                ttl_seconds, strategy_version, exchange, cost_bps
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(signal_id) DO UPDATE SET
                 grade = excluded.grade,
                 confluence_score = MAX(sniper_outcomes_ledger.confluence_score, excluded.confluence_score),
@@ -1232,6 +1288,10 @@ class SQLiteRepository(StorageRepository):
                 confluent_json,
                 created_iso,
                 resolved_iso,
+                int(data.get("ttl_seconds") or 120),
+                str(data.get("strategy_version") or "legacy"),
+                str(data.get("exchange") or ""),
+                data.get("cost_bps"),
             ),
         )
 
@@ -1260,6 +1320,8 @@ class SQLiteRepository(StorageRepository):
                     str(d.get("setup_name") or ""),
                     str(d.get("side") or "").upper(),
                     minute_key,
+                    d.get("strategy_version") or "legacy",
+                    d.get("exchange") or "",
                 )
                 rank = (
                     1 if str(d.get("status") or "PENDING") != "PENDING" else 0,
@@ -1294,7 +1356,8 @@ class SQLiteRepository(StorageRepository):
                 sid = str(r["signal_id"])
                 dt = _parse_utc_dt(r["created_at"])
                 minute_key = dt.strftime("%Y-%m-%dT%H:%M") if dt is not None else str(r["created_at"] or "")[:16]
-                nat_key = (str(r["symbol"]).upper(), str(r["setup_name"]), str(r["side"]).upper(), minute_key)
+                metadata = json.loads(r["payload_json"] or "{}")
+                nat_key = (str(r["symbol"]).upper(), str(r["setup_name"]), str(r["side"]).upper(), minute_key, metadata.get("strategy_version") or "legacy", metadata.get("exchange") or "")
                 rank = (float(r["confluence_score"] or 0.0), sid)
                 prev = best_sig.get(nat_key)
                 if prev is None:
@@ -1328,6 +1391,22 @@ class SQLiteRepository(StorageRepository):
             conn = self._get_conn()
             self._upsert_permanent_ledger_row(conn, outcome_dict)
             conn.commit()
+
+    def reset_sniper_report(self, clear_signals_journal: bool = True) -> Dict[str, int]:
+        """Explicit user-requested reset of Sniper Win-Rate ledger (and signal journal so old PENDING rows cannot resurrect)."""
+        with self._lock:
+            conn = self._get_conn()
+            led_cur = conn.execute("DELETE FROM sniper_outcomes_ledger")
+            deleted_ledger = int(led_cur.rowcount or 0)
+            deleted_signals = 0
+            if clear_signals_journal:
+                sig_cur = conn.execute("DELETE FROM sniper_signals")
+                deleted_signals = int(sig_cur.rowcount or 0)
+            conn.commit()
+        return {
+            "deleted_ledger": max(0, deleted_ledger),
+            "deleted_signals": max(0, deleted_signals),
+        }
 
     def list_permanent_outcomes(
         self, days: Optional[int] = None, limit: int = 10000
@@ -1372,6 +1451,8 @@ class SQLiteRepository(StorageRepository):
                 str(d.get("setup_name") or ""),
                 str(d.get("side") or "").upper(),
                 minute_key,
+                d.get("strategy_version") or "legacy",
+                d.get("exchange") or "",
             )
             rank = (1 if d["status"] != "PENDING" else 0, score, str(d.get("signal_id") or ""))
             prev = dedup_map.get(nat_key)
@@ -1581,7 +1662,10 @@ class SQLiteRepository(StorageRepository):
             st = _summarize(grp)
 
             # Live Self-Evolution status strictly mirrors SniperHitRateTracker (All-Time last 40 trades)
-            evo_grp = [r for r in all_time_eval if r.get("setup_name") == sname][:40]
+            evo_grp = [
+                r for r in all_time_eval
+                if r.get("setup_name") == sname and r.get("strategy_version") == SNIPER_STRATEGY_VERSION
+            ][:40]
             evo_st = _summarize(evo_grp)
             evo_n = evo_st["evaluated"]
             evo_decisive = evo_st["wins"] + evo_st["losses"]
@@ -1668,7 +1752,16 @@ class SQLiteRepository(StorageRepository):
                 }
             )
 
+        versions = sorted({str(r.get("strategy_version") or "legacy") for r in all_rows})
+        by_version = [
+            {"strategy_version": version, **_summarize([
+                r for r in evaluated if str(r.get("strategy_version") or "legacy") == version
+            ])}
+            for version in versions
+        ]
         return {
+            "active_strategy_version": SNIPER_STRATEGY_VERSION,
+            "by_version": by_version,
             "days": int(days) if (days is not None and int(days) > 0) else 0,
             "permanent_storage": True,
             "generated_at": datetime.now(timezone.utc).isoformat(),

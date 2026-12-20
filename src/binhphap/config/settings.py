@@ -157,6 +157,8 @@ class EnvSettings(BaseSettings):
     telegram_sniper_chat_id: str = Field(default="", alias="TELEGRAM_SNIPER_CHAT_ID")
     sniper_max_alerts_per_hour: int = Field(default=120, alias="SNIPER_MAX_ALERTS_PER_HOUR")
     sniper_symbol_cooldown_seconds: int = Field(default=300, alias="SNIPER_SYMBOL_COOLDOWN_SECONDS")
+    sniper_min_leverage: int = Field(default=1, ge=1, alias="SNIPER_MIN_LEVERAGE")
+    sniper_mexc_manual_fee_bps: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False, alias="SNIPER_MEXC_MANUAL_FEE_BPS")
     sniper_telegram_min_score: float = Field(default=70.0, alias="SNIPER_TELEGRAM_MIN_SCORE")
     sniper_journal_retention_days: int = Field(default=5, ge=1, le=90, alias="SNIPER_JOURNAL_RETENTION_DAYS")
     sniper_dynamic_hot_coins_enabled: bool = Field(default=True, alias="SNIPER_DYNAMIC_HOT_COINS_ENABLED")

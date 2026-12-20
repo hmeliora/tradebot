@@ -418,7 +418,7 @@ async def run_ai_devils_advocate(
         "Trả về DUY NHẤT 1 JSON hợp lệ:\n"
         '{"verdict": "APPROVE"|"CAUTION"|"REJECT", "bull_case_vi": "...", "bear_case_vi": "...", "fatal_flaw_vi": "kết luận tối đa 18 từ"}\n'
         f"- Cặp: {symbol} | Hướng: {side} | Khung: {timeframe} | Setup: {setup_name}\n"
-        f"- Điểm hội tụ toán học: {confluence_score:.1f}/100 | SL: {sl_distance_pct:.2f}% | R:R TP2: 1:{rr_tp2:.2f}\n"
+        f"- Điểm hội tụ toán học: {confluence_score:.1f}/100 | SL: {sl_distance_pct:.2f}% | Lợi nhuận mục tiêu theo tỷ trọng chốt thực: {rr_tp2:.2f}R (không dùng TP2 tham khảo)\n"
         f"- BTC 15m Z-score: {btc_zscore:+.2f} | Sổ lệnh OBI: {obi:+.2f}\n"
         f"- Trạng thái tin tức: {news_summary_vi}\n"
         f"- Lý do vào lệnh: {'; '.join(reasons[:4])}"

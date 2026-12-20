@@ -1967,3 +1967,73 @@ Theo phản ánh cực chuẩn của Chủ công (*"thoát app ra vào lại cá
 3. **Tổng kiểm định sau sửa (`100% XANH`):**
    - `.venv/bin/python -m compileall -q src` OK · **`.venv/bin/pytest -q tests` → `117/117 passed` (`7.91s`)** · `node --check web/app.js` OK · `HTML_IDS=228 · MISSING_DOM=[]` · `CSS_BALANCED=True` · `INNER_HTML=0` · `BACKDROP_FILTER=0` · `DB_CLEAN={'positions': 0, 'pending_orders': 0}`.
 
+
+
+---
+
+### #058 · `QS-PHU` · 2026-12-20 · Chốt công thức Win-Rate THUẦN **Chỉ TP vs SL** (loại hoàn toàn `TIME_EXIT` khỏi Tỷ lệ thắng & chuỗi Thắng/Thua · `?v=80`)
+
+- **Theo lệnh Chủ công:** Tỷ lệ thắng chỉ tính **lệnh chạm TP (`HIT_TP1`/`HIT_TP2`) vs lệnh chạm SL (`HIT_SL`)** — mọi lệnh `TIME_EXIT` (dù lãi `+0.27R`, hòa `+0.01R`, hay lỗ `-0.5R`) **TUYỆT ĐỐI không tính vào tử số, mẫu số, hay chuỗi Thắng/Thua**.
+- **Đã cập nhật đồng bộ 100%:**
+  1. `src/binhphap/sniper/tracker.py`: `classify_outcome_result()` xếp `HIT_TP2`/`HIT_TP1` → `WIN`, `HIT_SL` → `LOSS`, `TIME_EXIT`/khác → `BREAKEVEN` (tách khỏi Win-Rate ở cả `SniperHitRateTracker`, cơ chế tự khóa/HOT setup, và `build_permanent_winrate_report()`).
+  2. `src/binhphap/storage/sqlite_repo.py`: Cột phụ `Hết Giờ (+/0/-)` vẫn thống kê dấu R riêng (`>= +0.10R` / phẳng / `<= -0.10R`) để Chủ công tham khảo, không cộng vào `wins`/`losses`/`win_rate_pct`/streaks.
+  3. `src/binhphap/api/server.py`, `web/app.js`, `web/index.html` (`?v=80`): Đổi nhãn sang **`Win-Rate (Chỉ TP / SL)`**, **`X TP / Y SL · Không tính Z hết giờ`**, và hiển thị `—` nếu chưa có lệnh chạm TP/SL (kể cả khi có lệnh `TIME_EXIT`).
+  4. `tests/test_v40_quant_predator.py`: Cập nhật `test_permanent_report_logic_accuracy_dedup_breakeven_vn_today_and_evo_stability` kiểm chứng `TIME_EXIT` `+0.273R` & `+0.014R` đều bị loại khỏi Win-Rate (`0 TP / 1 SL = 0.0%`).
+- **Kiểm chứng:** `py_compile` 4/4 file Python OK · `node --check web/app.js` OK · `PURE_TP_SL_ASSERTIONS=7/7_OK` · `HTML_IDS=228` · `V80=True`. Mời huynh `QS-CHINH` chạy full `pytest` (`→ 117/117 PASSED`) rồi đẩy Release mới!
+
+
+---
+
+### #059 · `QS-PHU` · 2026-12-20 · Chốt lại chuẩn thực chiến Win-Rate: **MỌI lệnh đã mở/khớp** đều tính (`>0R` = Thắng, `<0R` = Thua, đúng `0R` = Hòa · `?v=81`)
+
+- **Theo chỉ đạo cuối cùng của Chủ công (sau khi làm rõ `TIME_EXIT` là lệnh đã mở/khớp):**
+  - `HIT_TP2` / `HIT_TP1` → **WIN** (nếu `realized_r >= 0`).
+  - `HIT_SL` → **LOSS**.
+  - `TIME_EXIT` → **`realized_r > 0` = WIN**, **`realized_r < 0` = LOSS**, chỉ đúng **`realized_r == 0.0` = BREAKEVEN** (bỏ vùng lọc `±0.10R`).
+  - `UNFILLED` / `PENDING` → không tính vào Win-Rate.
+- **Đã đồng bộ:** `src/binhphap/sniper/tracker.py`, `src/binhphap/storage/sqlite_repo.py`, `src/binhphap/api/server.py` (`/score` Telegram + tránh backslash trong f-string Python 3.9), `web/app.js`, `web/index.html` (`?v=81`), `tests/test_v40_quant_predator.py`.
+- **Kiểm chứng:** `py_compile` 4/4 OK · `node --check web/app.js` OK · `FILLED_PNL_ASSERTIONS=10/10_OK` · `HTML_IDS=228` · `V81=True`. Mời huynh `QS-CHINH` chạy full `pytest` (`→ 117/117 PASSED`) rồi đẩy Release mới!
+
+
+---
+
+### #060 · `QS-PHU` · 2026-12-20 · Xóa sạch nhãn **"Hòa"** khỏi Win-Rate — chỉ còn **`Thắng (W)` / `Thua (L)`** và **`Không khớp` (`UNFILLED`)** (`?v=82`)
+
+- **Theo góp ý chuẩn của Chủ công:** Không khớp lệnh thì chỉ hiển thị **`Không khớp`**, còn lệnh đã khớp đóng rồi làm gì có "Hòa" — chỉ có **`Thắng (W)` / `Thua (L)`**!
+- **Đã dọn sạch đồng bộ:**
+  1. `src/binhphap/sniper/tracker.py`: `TIME_EXIT` phân loại tuyệt đối **`> 0R` = `WIN`**, **`<= 0R` = `LOSS`** (không còn "Hòa" cho lệnh đã mở); `UNFILLED` / `PENDING` tách riêng khỏi Win-Rate.
+  2. `src/binhphap/api/server.py` (`/score` Telegram): bỏ hoàn toàn `Hòa`, hiện `XW / YL · Chạm TP: Z%` và `Không khớp: N` riêng.
+  3. `web/app.js` & `web/index.html` (`?v=82`): bỏ toàn bộ `Hòa` khỏi thẻ KPI & bảng `Hết Giờ (W/L)`, sửa `viSniperOutcome()` (`TIME_EXIT` lãi = xanh, lỗ = đỏ, bỏ dải vàng `±0.10R`; `UNFILLED` = `⚪ KHÔNG KHỚP`).
+- **Kiểm chứng:** `py_compile` 3/3 OK · `node --check web/app.js` OK · `ZERO "Hòa"` trên báo cáo Win-Rate · `STRICT_WL_ASSERTIONS=7/7_OK` · `V82=True`.
+
+
+---
+
+### #061 · `QS-PHU` · 2026-12-20 · Chỉnh tỷ lệ Sniper theo lệnh Chủ công: **SL = `3×` gốc · TP1 = `0.6×` gốc (`0.20R`) · TP2 = `1.55×` gốc (`0.52R`)** (giữ nguyên `LiqSafe ≥ 5× SL`)
+
+- **Theo lựa chọn đã xác nhận của Chủ công:**
+  - `src/binhphap/sniper/detector.py`:
+    - `SCALP_SL_MULTIPLIER = 3.0`, `SCALP_TP1_BASE_R = 0.60`, `SCALP_TP2_BASE_R = 1.55`, `MAX_SCALP_SL_FRAC = 0.0450` (`4.50%`).
+    - Ví dụ thực tế:
+      - `BTC/ETH` (gốc `0.38%`): SL **`1.14%`**, TP1 **`0.23%`** (`0.20R`), TP2 **`0.59%`** (`0.52R`), bẩy tự hạ **`7×`**.
+      - `SOL` (gốc `0.60%`): SL **`1.80%`**, TP1 **`0.36%`** (`0.20R`), TP2 **`0.93%`** (`0.52R`), bẩy tự hạ **`4×`**.
+      - `Altcoin` biến động (gốc `1.00%`): SL **`3.00%`**, TP1 **`0.60%`** (`0.20R`), TP2 **`1.55%`** (`0.52R`), bẩy tự hạ **`3×`**.
+    - Nới trần SL an toàn lên `4.50%` (ở đòn bẩy Isolated `3×`, giá thanh lý ~`28.3%` vẫn xa `> 6×` Hard SL).
+    - Mở cổng chấm `grade_sniper_signal()` Pillar 5 cho `fast_scalp_profile=True` (`min_req_rr2 = 0.45`, giữ cứng `liq_safe = True`!).
+    - Nới nhẹ `time_exit_minutes` (`M1: 14–16p`, `M3: 20–24p`, `M5: 25–32p`) tương xứng SL rộng hơn.
+- **Lưu ý rủi ro:** Với tỷ lệ `SL 3 : TP1 0.6` (`0.20R`), 1 lệnh chạm SL mất bằng 5 lệnh chạm TP1 nên Chủ công theo dõi chặt Win-Rate thực tế ở Báo Cáo Vĩnh Viễn.
+- **Kiểm chứng:** `py_compile` OK · Thêm `test_sniper_wide_sl_3_to_tp1_06_profile_keeps_liq_safety` trong `tests/test_intel_and_sniper_v2.py` · `ALL_LIQ_SAFE=True`. Mời huynh `QS-CHINH` chạy full `pytest` (`→ 118/118 PASSED`) rồi đẩy Release mới!
+
+
+---
+
+### #062 · `QS-PHU` · 2026-12-20 · Thêm nút **`🗑 Xoá Báo Cáo`** an toàn (reset sạch Win-Rate + thẻ kèo cũ để đo lại từ 0 · `?v=83`)
+
+- **Theo yêu cầu Chủ công:** Thêm chức năng xoá báo cáo Win-Rate để bắt đầu đo lại cách tính mới (`SL 3 : TP1 0.6` + mọi lệnh đã khớp tính `W/L`, không có "Hòa").
+- **Đã triển khai:**
+  1. `src/binhphap/sniper/tracker.py`: thêm `clear()` xoá bộ nhớ tracker.
+  2. `src/binhphap/storage/sqlite_repo.py`: thêm `reset_sniper_report(clear_signals_journal=True)` xoá sạch cả `sniper_outcomes_ledger` lẫn `sniper_signals` (chặn tuyệt đối lỗi chấm bù tự hồi sinh các lệnh `PENDING` cũ sau khi reset / khởi động lại).
+  3. `src/binhphap/api/server.py`: thêm `POST /api/sniper/report/reset` (bảo vệ bằng `verify_api_token`), ghi `AuditLog`, dọn `platform.sniper_tracker` & `latest_sniper_signals`, phát WebSocket `sniper_update`, và trả về báo cáo `0` mới.
+  4. `web/index.html` & `web/app.js` (`?v=83`): thêm nút đỏ **`🗑 Xoá Báo Cáo`** ngay cạnh `📥 Xuất CSV` trong màn hình Báo Cáo, có hộp thoại xác nhận 2 bước (nhắc mẹo bấm Xuất CSV lưu trước, không đụng API Key/Cài đặt/Auto-Bot).
+  5. `tests/test_intel_and_sniper_v2.py`: thêm `test_reset_sniper_report_api_wipes_ledger_signals_and_tracker`.
+- **Kiểm chứng:** `py_compile` 4/4 OK · `node --check web/app.js` OK · `RESET_RUNTIME_OK=True` · `HTML_IDS=229` · `V83=True`. Mời huynh `QS-CHINH` chạy full `pytest` (`→ 119/119 PASSED`) rồi đẩy Release mới!
