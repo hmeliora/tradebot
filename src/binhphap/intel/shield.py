@@ -260,11 +260,11 @@ class NewsMacroShield:
                 size_cap = 0.0
                 if diff_min >= 0:
                     block_reasons.append(
-                        f"Lịch Cấm Bay Tin Mỹ: '{ev.title}' ra sau {diff_min:.0f} phút"
+                        f"Tin Mỹ '{ev.title}' sắp ra sau {diff_min:.0f} phút"
                     )
                 else:
                     block_reasons.append(
-                        f"Lịch Cấm Bay Tin Mỹ: '{ev.title}' vừa ra cách đây {abs(diff_min):.0f} phút"
+                        f"Tin Mỹ '{ev.title}' vừa ra cách đây {abs(diff_min):.0f} phút"
                     )
             elif blackout_before_min < diff_min <= caution_before_min and allow_trade:
                 risk_level = "CAUTION"
@@ -311,7 +311,7 @@ class NewsMacroShield:
                     risk_level = "CRITICAL_BLOCK"
                     size_cap = 0.0
                     block_reasons.append(
-                        f"Khóa {norm_sym} ({item.category}): {item.ai_summary_vi or item.title[:70]}"
+                        f"Tin {norm_sym} ({item.category}): {item.ai_summary_vi or item.title[:70]}"
                     )
                 else:
                     if allow_trade:
@@ -329,7 +329,7 @@ class NewsMacroShield:
                     risk_level = "CRITICAL_BLOCK"
                     size_cap = 0.0
                     block_reasons.append(
-                        f"Cấm SHORT {norm_sym} vừa có tin niêm yết ({item.source})"
+                        f"Tin niêm yết {norm_sym} ({item.source})"
                     )
                 elif allow_trade:
                     risk_level = "CAUTION"
@@ -357,6 +357,14 @@ class NewsMacroShield:
                 block_reasons.append(
                     f"Polymarket '{pm.market_question[:45]}' giật {pm.delta_15m_pct:+.1f}%"
                 )
+
+        # News remains advisory: keep the warning but never lock entry or cut size.
+        if not allow_trade:
+            allow_trade = True
+            risk_level = "CAUTION"
+            size_cap = 1.0
+        elif risk_level == "CAUTION":
+            size_cap = 1.0
 
         # Build concise 1-line Vietnamese summary for Telegram / Web HUD
         first_reason = block_reasons[0] if block_reasons else "Có cảnh báo tin tức biến động mạnh"

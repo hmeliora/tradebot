@@ -423,10 +423,10 @@ def grade_sniper_signal(
     """Apply the 6-Gate Autonomous 'A+ ONLY' Confluence Grader (0..100).
 
     Hard Veto Gates (any failure -> grade='REJECTED', score=0):
-    - News & Macro Blackout Shield (allow_trade == False)
     - Self-Learning Hit-Rate Tracker setup suspension
     - Trend Day Disconnect (counter-trend reversal into a one-way M15 impulse)
     - Math safety violation (minimum executable reward or margin mode cushion failure)
+    News is advisory only and never blocks a signal or subtracts confluence points.
     """
     side = signal.side.upper()
     passed: List[str] = []
@@ -695,8 +695,7 @@ def grade_sniper_signal(
             hard_veto = True
             failed.append(news_decision.summary_line_vi)
         elif news_decision.risk_level == "CAUTION":
-            score -= 8.0
-            failed.append(news_decision.summary_line_vi)
+            passed.append(f"Tin đang diễn ra — có cảnh báo, entry vẫn mở: {news_decision.summary_line_vi}")
         else:
             score += 6.0
             passed.append("Lá chắn Tin tức & Vĩ mô SẠCH")

@@ -130,19 +130,19 @@ def test_news_macro_shield_blackout_hack_delist_listing_and_polymarket() -> None
     now = datetime(2026, 12, 20, 13, 15, tzinfo=timezone.utc)
     shield = NewsMacroShield()
 
-    # 1. Macro Blackout (CPI in 15 minutes) blocks ALL trades
+    # 1. Macro news is advisory; it never blocks a trade.
     cpi = MacroEvent(
         title="US CPI y/y",
         currency="USD",
         impact="High",
-        event_time_utc=now + timedelta(minutes=15),
+        event_time_utc=now + timedelta(minutes=2),
     )
     shield.ingest_data(macro_events=[cpi], now=now)
     dec_cpi = shield.evaluate_trade_safety("BTC/USDT", "LONG", now=now)
-    assert dec_cpi.allow_trade is False
+    assert dec_cpi.allow_trade is True
     assert dec_cpi.macro_blackout_active is True
-    assert dec_cpi.risk_level == "BLACKOUT"
-    assert dec_cpi.size_cap_multiplier == 0.0
+    assert dec_cpi.risk_level == "CAUTION"
+    assert dec_cpi.size_cap_multiplier == 1.0
 
     # 2. Outside macro window -> coin-specific HACK blocks SOL LONG but leaves ETH LONG clear
     shield2 = NewsMacroShield()
@@ -172,10 +172,10 @@ def test_news_macro_shield_blackout_hack_delist_listing_and_polymarket() -> None
     alert_msg = format_critical_news_telegram_alert(sol_hack)
     assert "HACK" in alert_msg and "SOL/USDT" in alert_msg
 
-    assert shield2.evaluate_trade_safety("SOL/USDT", "LONG", now=now).allow_trade is False
+    assert shield2.evaluate_trade_safety("SOL/USDT", "LONG", now=now).allow_trade is True
     assert shield2.evaluate_trade_safety("ETH/USDT", "LONG", now=now).allow_trade is True
     # Listing blocks counter-pump SHORT on SUI!
-    assert shield2.evaluate_trade_safety("SUI/USDT", "SHORT", now=now).allow_trade is False
+    assert shield2.evaluate_trade_safety("SUI/USDT", "SHORT", now=now).allow_trade is True
 
     # 3. Polymarket sudden >=10% probability jump -> CAUTION + reduced size cap
     pm1 = PolymarketMacroOdds(
