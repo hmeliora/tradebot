@@ -2809,7 +2809,7 @@ class AgentNeuralMeshEngine {
           vote: binaryBit === 1 ? "YES" : binaryBit === 0 ? "VETO" : "CAUTION",
           score: Math.min(0.99, Math.max(0.15, curScore / 100)),
           weight: 1.0,
-          role: "Ngưỡng A 70đ cho phiếu tay · A+ 80đ cho CrossPaper và AI phản biện",
+          role: "Cổng kiểm tra điểm hội tụ, điều kiện entry và chuẩn A+",
           shortTask: binaryBit === 1 ? `BIT [1] ${curScore.toFixed(0)}đ` : curScore >= 70 ? `BIT [~] ${curScore.toFixed(0)}đ` : `BIT [0] ${curScore.toFixed(0)}đ`,
           reason: curScore >= 80
             ? `BIT [1] A+ KÍCH HOẠT: ${curSym} đạt ${curScore.toFixed(0)}/100đ → Đủ ngưỡng A+ 80đ cho AI phản biện và CrossPaper.`
@@ -5930,6 +5930,13 @@ function renderCrossPaper(wallet) {
     `${name} · ${stat.wins || 0} thắng/${stat.losses || Math.max(0, stat.count - stat.wins)} thua · ${stat.liquidations || 0} thanh lý · Ròng ${money(stat.net)} · Phí ${money(stat.fees || 0)}`).join(" | ") || "Chưa có lệnh đóng");
 }
 
+function renderSniperAutonomousStatus(sn = state.sniper) {
+  const summaryEl = $("sniper-abstention-summary");
+  if (summaryEl && sn?.abstention_summary_vi) {
+    summaryEl.textContent = sn.abstention_summary_vi;
+  }
+}
+
 function renderSniperDeck() {
   const sn = state.sniper;
   const enabled = Boolean(sn && sn.enabled);
@@ -5955,9 +5962,7 @@ function renderSniperDeck() {
   if ($("sniper-last-scan")) {
     $("sniper-last-scan").textContent = sn && sn.last_scan ? `${fmtVnClock(sn.last_scan)} VN` : "Chưa quét";
   }
-  if ($("sniper-abstention-banner") && sn && sn.abstention_summary_vi) {
-    $("sniper-abstention-banner").textContent = sn.abstention_summary_vi;
-  }
+  renderSniperAutonomousStatus(sn);
   if ($("sniper-scorecard-stat") && sn && sn.scorecard) {
     const sc = sn.scorecard;
     const tot = Number(sc.evaluated_count || 0);
@@ -6935,6 +6940,7 @@ async function refreshSniperStatus(retryAttempt = 0) {
     } else if (sn) {
       state.sniper = sn;
     }
+    renderSniperAutonomousStatus(state.sniper);
     if (state.strategy === "sniper") {
       renderSniperDeck();
       updateKineticOverlay();

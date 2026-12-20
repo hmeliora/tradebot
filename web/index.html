@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
     rel="stylesheet" />
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-  <link rel="stylesheet" href="/static/styles.css?v=73" />
+  <link rel="stylesheet" href="/static/styles.css?v=74" />
   <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
     defer onerror="var s=document.createElement('script');s.src='https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js';document.head.appendChild(s);"></script>
 </head>
@@ -343,6 +343,14 @@
         </div>
       </div>
 
+      <section id="sniper-abstention-banner" class="sniper-iso-banner mono sniper-neural-status" aria-label="Trạng thái Sniper tự động">
+        <div class="sniper-neural-status-head">
+          <strong>TRẠNG THÁI SNIPER TỰ ĐỘNG</strong>
+          <span>NGƯỠNG A 70Đ CHO PHIẾU TAY · A+ 80Đ CHO CROSSPAPER VÀ AI PHẢN BIỆN</span>
+        </div>
+        <div id="sniper-abstention-summary">Đang tải trạng thái Sniper…</div>
+      </section>
+
       <div id="ai-mesh-body" class="mesh-body">
         <div id="ai-mesh-stage" class="mesh-stage" title="Bấm vào từng Node Quant để soi tham số thật">
           <canvas id="ai-mesh-canvas"></canvas>
@@ -591,10 +599,6 @@
             </details>
             <button type="button" class="btn-main" id="cross-switch" disabled>Bật giả lập</button>
           </section>
-          <div id="sniper-abstention-banner" class="sniper-iso-banner mono">
-            🤖 TỰ ĐỘNG 24/7: Bắn Telegram kèo sạch ≥70đ (Hạng A / A+) · Không chắc tự đứng ngoài.
-          </div>
-
           <div class="kv-grid mono">
             <div><span>Lần quét cuối</span><strong id="sniper-last-scan">—</strong></div>
             <div><span>Win-Rate A+</span><strong id="sniper-scorecard-stat">Chưa có mẫu</strong></div>
@@ -933,7 +937,7 @@
     </div>
   </section>
 
-  <script type="module" src="/static/app.js?v=86"></script>
+  <script type="module" src="/static/app.js?v=87"></script>
 </body>
 
 </html>
