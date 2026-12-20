@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 
 # Versioned entry/exit and candle-grading semantics. Older rows remain 'legacy'.
-SNIPER_STRATEGY_VERSION = "sniper-roe50-sl150-cross50-entry-v5"
+SNIPER_STRATEGY_VERSION = "sniper-roe50-sl150-cross50-score70-v6"
 
 
 def utc_now() -> datetime:

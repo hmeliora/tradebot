@@ -4622,7 +4622,7 @@ function sniperEntryStatus(sig) {
 function renderWinrateReport(data) {
   if (!data) return;
   const ov = data.overall || {};
-  const tiers = data.by_tier || {};
+  const tiers = data.active_by_tier || data.by_tier || {};
   const setups = Array.isArray(data.by_setup) ? data.by_setup : [];
   const curve = Array.isArray(data.equity_curve) ? data.equity_curve : [];
   const hours = Array.isArray(data.by_hour_vn) ? data.by_hour_vn : [];

@@ -1723,7 +1723,9 @@ class TradingPlatform:
         # 100% 1-to-1 Parity: EVERY actionable non-rejected >= 70pt signal is persisted AND sent to Telegram
         # (NO 6/hour choke cap, NO 2-per-wave limit, NO burning cooldown before delivery succeeds).
         # Duplicate spam is prevented strictly by canonical 5m `(symbol, setup_name, side)` card + persistent `telegram_sent`.
-        min_tg_score = max(70.0, float(self.config.env.sniper_telegram_min_score))
+        # Trial the manual Sniper at 70 points regardless of a stale higher .env value.
+        # A+/CrossPaper qualification remains >=80 in the wave and simulator gates.
+        min_tg_score = 70.0
         unified_candidates: List[tuple] = []
         seen_wave_ids: Set[str] = set()
         seen_wave_keys: Set[tuple] = set()
@@ -2281,18 +2283,28 @@ class TradingPlatform:
     async def _cmd_score(self) -> str:
         rep = self.repo.build_permanent_winrate_report(days=None)
         ov = rep.get("overall") or {}
-        tiers = rep.get("by_tier") or {}
+        tiers = rep.get("active_by_tier") or rep.get("by_tier") or {}
         ap = tiers.get("A_PLUS") or {}
         st = tiers.get("S_TIER") or {}
+        a70 = tiers.get("A_70_79") or {}
+        active_version = next(
+            (
+                row for row in (rep.get("by_version") or [])
+                if row.get("strategy_version") == rep.get("active_strategy_version")
+            ),
+            {},
+        )
         ev_n = int(ov.get("evaluated") or 0)
         unfilled_n = int(ov.get("unfilled") or 0)
         uf_txt = f" · Không khớp: {unfilled_n}" if unfilled_n > 0 else ""
         lines = [
             "📊 BÁO CÁO WIN-RATE VĨNH VIỄN (SNIPER SCORECARD)",
             f"• Tổng kèo theo dõi: {ov.get('total_tracked', 0)} (Đã chấm: {ev_n} · Đang chạy: {ov.get('pending', 0)}{uf_txt})",
+            f"• Bản thử hiện tại: {active_version.get('evaluated', 0)} kèo đã chấm · {float(active_version.get('avg_r') or 0):+.2f}R/kèo",
             f"• Win-Rate (mọi lệnh đã khớp): {float(ov.get('win_rate_pct') or 0):.1f}% ({ov.get('wins', 0)}W / {ov.get('losses', 0)}L) · Chạm TP: {float(ov.get('tp_hit_rate_pct') or 0):.1f}%",
             f"• Tổng R: {float(ov.get('total_r') or 0):+.2f}R | PF: {float(ov.get('profit_factor') or 0):.2f}",
             f"• S-Tier: {float(st.get('win_rate_pct') or 0):.0f}% ({st.get('evaluated', 0)}) | A+: {float(ap.get('win_rate_pct') or 0):.0f}% ({ap.get('evaluated', 0)})",
+            f"• A (70–79đ): {float(a70.get('win_rate_pct') or 0):.0f}% ({a70.get('evaluated', 0)} kèo)",
         ]
         by_setup = [x for x in (rep.get("by_setup") or []) if int(x.get("evaluated") or 0) > 0]
         for row in by_setup[:10]:

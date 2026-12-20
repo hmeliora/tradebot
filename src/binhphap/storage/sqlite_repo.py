@@ -1614,19 +1614,28 @@ class SQLiteRepository(StorageRepository):
             "max_loss_streak": max_l,
         }
 
-        # Breakdown by Tier: S-Tier (>=90 / grade S), A+ (80-89), A (70-79)
-        s_rows = [r for r in evaluated if r.get("grade") == "S" or float(r.get("confluence_score") or 0.0) >= 90.0]
-        ap_rows = [
-            r
-            for r in evaluated
-            if r not in s_rows and (r.get("grade") == "A+" or float(r.get("confluence_score") or 0.0) >= 80.0)
+        # Breakdown by Tier: S-Tier (>=90 / grade S), A+ (80-89), A (70-79).
+        # Keep a second view for the active strategy version so threshold trials
+        # are not blended with older signal and exit logic.
+        def _tier_summary(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+            s_rows = [r for r in rows if r.get("grade") == "S" or float(r.get("confluence_score") or 0.0) >= 90.0]
+            ap_rows = [
+                r
+                for r in rows
+                if r not in s_rows and (r.get("grade") == "A+" or float(r.get("confluence_score") or 0.0) >= 80.0)
+            ]
+            a_rows = [r for r in rows if r not in s_rows and r not in ap_rows]
+            return {
+                "S_TIER": _summarize(s_rows),
+                "A_PLUS": _summarize(ap_rows),
+                "A_70_79": _summarize(a_rows),
+            }
+
+        by_tier = _tier_summary(evaluated)
+        active_evaluated = [
+            r for r in evaluated if str(r.get("strategy_version") or "legacy") == SNIPER_STRATEGY_VERSION
         ]
-        a_rows = [r for r in evaluated if r not in s_rows and r not in ap_rows]
-        by_tier = {
-            "S_TIER": _summarize(s_rows),
-            "A_PLUS": _summarize(ap_rows),
-            "A_70_79": _summarize(a_rows),
-        }
+        active_by_tier = _tier_summary(active_evaluated)
 
         # Breakdown across ALL 16 Sniper setups (evolution_status ALWAYS computed on All-Time rolling 40 to match live bot!)
         all_16_setups = [
@@ -1767,6 +1776,7 @@ class SQLiteRepository(StorageRepository):
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "overall": overall,
             "by_tier": by_tier,
+            "active_by_tier": active_by_tier,
             "by_setup": by_setup,
             "equity_curve": sliced_curve,
             "equity_curve_start_r": curve_start_r,
