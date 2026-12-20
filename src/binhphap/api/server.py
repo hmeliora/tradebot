@@ -786,6 +786,76 @@ class TradingPlatform:
         await self.hub.close()
         self.repo.close()
 
+    async def _orderflow_archive_loop(self) -> None:
+        """Archive stable whale sweeps and liquidations while live feeds are running."""
+        next_prune = 0.0
+        while True:
+            try:
+                snapshot = self.realtime_stream.get_orderflow_snapshot(
+                    "BTC/USDT", limit_symbol=1, limit_global=150
+                )
+                rows: List[Dict[str, object]] = []
+                for whale in snapshot.get("global_whales", []):
+                    if not isinstance(whale, dict):
+                        continue
+                    payload = dict(whale)
+                    payload.pop("age_seconds", None)
+                    sweep_id = str(payload.get("sweep_id") or "")
+                    symbol = str(payload.get("symbol") or "").upper().strip()
+                    if not sweep_id or not symbol:
+                        continue
+                    rows.append(
+                        {
+                            "event_id": f"SWEEP:{self._orderflow_archive_session}:{sweep_id}",
+                            "captured_at": str(payload.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+                            "event_type": "WHALE_SWEEP",
+                            "exchange": str(payload.get("exchange") or "binance"),
+                            "symbol": symbol,
+                            "side": str(payload.get("side") or "").upper(),
+                            "price": float(payload.get("price") or 0.0),
+                            "notional_usd": float(payload.get("notional_usd") or 0.0),
+                            "payload": payload,
+                        }
+                    )
+                for liquidation in snapshot.get("recent_liquidations", []):
+                    if not isinstance(liquidation, dict):
+                        continue
+                    payload = dict(liquidation)
+                    payload.pop("age_seconds", None)
+                    symbol = str(payload.get("symbol") or "").upper().strip()
+                    timestamp = str(payload.get("timestamp") or "")
+                    side = str(payload.get("liquidated_side") or "").upper()
+                    price = float(payload.get("price") or 0.0)
+                    notional = float(payload.get("notional_usd") or 0.0)
+                    if not symbol or not timestamp or not side:
+                        continue
+                    exchange = str(payload.get("exchange") or "")
+                    event_id = f"LIQ:{exchange}:{symbol}:{timestamp}:{side}:{price:.12g}:{notional:.2f}"
+                    rows.append(
+                        {
+                            "event_id": event_id,
+                            "captured_at": timestamp,
+                            "event_type": "LIQUIDATION",
+                            "exchange": exchange,
+                            "symbol": symbol,
+                            "side": side,
+                            "price": price,
+                            "notional_usd": notional,
+                            "payload": payload,
+                        }
+                    )
+                if rows:
+                    self.repo.save_orderflow_events(rows)
+                now_mono = time.monotonic()
+                if now_mono >= next_prune:
+                    self.repo.prune_orderflow_events(retention_days=1, max_rows=100000)
+                    next_prune = now_mono + 3600.0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Orderflow archive cycle skipped: %s", type(exc).__name__)
+            await asyncio.sleep(1.0)
+
     async def reconcile_pending_sniper_outcomes(
         self,
         max_signals: int = 80,
@@ -1458,6 +1528,8 @@ class TradingPlatform:
                 liq_burst = max(liquidation_by_side.values())
                 cvd_snap = self.realtime_stream.get_cvd_snapshot(sym)
                 of_snap = self.realtime_stream.get_orderflow_snapshot(sym, limit_symbol=4, limit_global=4)
+                orderflow_history = self.repo.get_orderflow_window_context(sym)
+                orderflow_history["whale_threshold_usd"] = float(of_snap.get("whale_threshold_usd") or 15_000.0)
                 # Fresh contractSize-normalized deep L2 clustered walls (depth=100, ±0.65%) + Anti-Spoof pull guard for #14 WHALE_WALL_BOUNCE!
                 l2_live = await self._fetch_fresh_l2_summary(
                     sym, exchange=primary_ex, ttl_seconds=8.0, depth=100, timeout=1.8
@@ -1523,6 +1595,7 @@ class TradingPlatform:
                     mexc_ref_price=mexc_ref,
                     account_equity_usd=self.risk.state.equity_usd,
                     news_decision=news_dec,
+                    orderflow_history=orderflow_history,
                     spot_perp_basis_bps=basis_bps,
                     funding_rate_8h=funding_8h,
                     liquidation_by_side=liquidation_by_side,
@@ -3742,6 +3815,16 @@ def create_app(
         exchange: str = Query(default="mexc"),
     ) -> Dict[str, object]:
         return await platform.get_live_orderflow(symbol=symbol, exchange=exchange)
+
+    @app.get("/api/market/orderflow/history")
+    async def get_market_orderflow_history(
+        symbol: Optional[str] = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=200),
+    ) -> Dict[str, object]:
+        since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        normalized = symbol.upper().strip() if symbol else None
+        events = platform.repo.list_orderflow_events(symbol=normalized, since=since, limit=limit)
+        return {"events": events, "retention_hours": 24}
 
     @app.get("/api/market/candles")
     async def get_market_candles(

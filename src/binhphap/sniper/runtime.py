@@ -293,7 +293,10 @@ class SniperRuntime:
             walls[side+"_wall_usd"] = 0 if zones.get(side+"_spoof_pulled") else wall.get("usd",0)
             walls[side+"_wall_age_sec"] = wall.get("age_sec") or 0
             walls[side+"_avg_usd"] = zones.get(side+"_avg_usd") or 0
-        walls["whale_net_60s_usd"] = a.realtime_stream.get_orderflow_snapshot(sym).get("whale_net_60s_usd",0)
+        of_snapshot = a.realtime_stream.get_orderflow_snapshot(sym)
+        walls["whale_net_60s_usd"] = of_snapshot.get("whale_net_60s_usd",0)
+        orderflow_history = a.repo.get_orderflow_window_context(sym)
+        orderflow_history["whale_threshold_usd"] = float(of_snapshot.get("whale_threshold_usd") or 15_000.0)
         ctx = external_traps(ctx, walls, btc_context)
         intel = a.intel_shield.snapshot()
         news_fresh = intel.updated_at and intel.sources_ok and 0<=now-intel.updated_at.timestamp()<=900
@@ -303,6 +306,7 @@ class SniperRuntime:
             btc_candles_m1=btc,btc_context=btc_context,strategies=a.config.strategies,phase_context=phase,
             news_decision=news["LONG"],account_equity_usd=1000,fast_scalp_profile=False,obi=obi,cvd_snapshot=cvd,
             mexc_ref_price=target.mid_price,liquidation_by_side=flow,oi_delta_5m_pct=oi,
+            orderflow_history=orderflow_history,
             pdh_price=pd[0],pdl_price=pd[1],funding_rate_8h=getattr(ticker,"funding_rate_8h",None),
             taker_fee=fee,trend_context=ctx,tp1_only=True,defer_rr=True,independent=True,news_by_side=news)
         rejected = []

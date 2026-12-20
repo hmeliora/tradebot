@@ -1992,11 +1992,18 @@ html[data-theme="light"] .orderflow-strip {
   color: var(--text);
 }
 
+.of-tape-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 .of-tape-list {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  max-height: 92px;
+  max-height: 128px;
   overflow-y: auto;
 }
 

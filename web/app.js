@@ -174,6 +174,8 @@ const state = {
   orderflowTimer: null,
   orderflowFetchSeq: 0,
   orderflowTapeScope: localStorage.getItem("tpm_of_scope") === "symbol" ? "symbol" : "all",
+  orderflowTapeHistory: false,
+  orderflowHistoryEvents: [],
   latestOrderflow: null,
   tvIndSeries: null,
   tvLevelLines: [],
@@ -4158,14 +4160,66 @@ function renderOrderflowStrip(data) {
 
   // Column 3: Institutional Whale Sweeps (350ms aggregated) + Liquidations (All pairs OR Current Symbol only)
   const scopeBtn = $("btn-of-tape-scope");
+  const historyBtn = $("btn-of-tape-history");
   const scopeSym = state.orderflowTapeScope === "symbol";
   const shortFocus = String(data.symbol || "BTC/USDT").replace("/USDT", "");
   if (scopeBtn) {
     scopeBtn.textContent = scopeSym ? `Chỉ ${shortFocus}` : `Tất cả (${subCnt})`;
     scopeBtn.classList.toggle("active", scopeSym);
   }
+  if (historyBtn) {
+    historyBtn.textContent = state.orderflowTapeHistory ? "↩ Live" : "📚 24h";
+    historyBtn.classList.toggle("active", state.orderflowTapeHistory);
+  }
 
   clear(tapeHost);
+  if (state.orderflowTapeHistory) {
+    const events = Array.isArray(state.orderflowHistoryEvents) ? state.orderflowHistoryEvents : [];
+    if (!events.length) {
+      tapeHost.appendChild(el("div", "of-empty", "Chưa có sự kiện lưu trong 24 giờ qua."));
+      return;
+    }
+    events.slice(0, 100).forEach((event) => {
+      const isLiq = event.event_type === "LIQUIDATION";
+      const side = String(event.side || "").toUpperCase();
+      const isBuy = side === "BUY" || (isLiq && side === "SHORT");
+      const symbol = String(event.symbol || "");
+      const ts = new Date(String(event.captured_at || ""));
+      const dateTxt = Number.isNaN(ts.getTime()) ? "—" : ts.toLocaleString("vi-VN", { hour12: false });
+      const tier = String(event.payload?.tier || "WHALE");
+      const fills = Number(event.payload?.fills_count || 1);
+      const action = isBuy ? "MÚC" : "XẢ";
+      const badge = isLiq
+        ? `🔥 CHÁY ${side}`
+        : tier.includes("MEGA")
+          ? `🐳 MEGA${fills > 1 ? ` ${fills}×` : ""} ${action}`
+          : fills > 1
+            ? `⚡ SWEEP ${fills}× ${action}`
+            : `🐋 ${action}`;
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = `of-tape-row ${isLiq ? "tape-liq" : tier.includes("MEGA") ? "tape-mega" : ""}`.trim();
+      row.appendChild(el("span", isLiq ? "warn" : isBuy ? "pos" : "neg", `${badge} ${symbol.replace("/USDT", "")}`));
+      const right = el("span", "", `$${(Number(event.notional_usd || 0) / 1000).toFixed(0)}K @ ${fmtPx(event.price)}`);
+      right.appendChild(el("span", "of-age", dateTxt));
+      row.appendChild(right);
+      row.addEventListener("click", () => {
+        if (!symbol) return;
+        pauseInspectorTemporarily(25000);
+        if ($("sniper-chart-symbol")) {
+          ensureSelectHasOption($("sniper-chart-symbol"), symbol);
+          $("sniper-chart-symbol").value = symbol;
+        }
+        const ex = getCurrentFocusExchange();
+        const tf = $("sniper-chart-tf")?.value || "5m";
+        loadCandlesIntoMainChart(ex, symbol, tf, true);
+        showToast(`Đang mở dữ liệu lịch sử ${symbol} (${dateTxt})`);
+      });
+      tapeHost.appendChild(row);
+    });
+    return;
+  }
+
   const srcWhales = scopeSym
     ? (Array.isArray(data.symbol_whales) ? data.symbol_whales : [])
     : (Array.isArray(data.global_whales) ? data.global_whales : []);
@@ -4269,6 +4323,22 @@ async function refreshOrderflowStrip(symbolOverride = null) {
     state.latestOrderflow = data;
     renderOrderflowStrip(data);
   } catch (_) { }
+}
+
+async function refreshOrderflowHistory() {
+  const params = new URLSearchParams({ limit: "100" });
+  if (state.orderflowTapeScope === "symbol") {
+    const symbol = activeOrderflowSymbol();
+    if (symbol) params.set("symbol", symbol);
+  }
+  try {
+    const data = await apiFetch(`/api/market/orderflow/history?${params.toString()}`);
+    state.orderflowHistoryEvents = Array.isArray(data.events) ? data.events : [];
+    if (state.latestOrderflow) renderOrderflowStrip(state.latestOrderflow);
+  } catch (_) {
+    state.orderflowHistoryEvents = [];
+    if (state.latestOrderflow) renderOrderflowStrip(state.latestOrderflow);
+  }
 }
 
 async function refreshDedicatedModalOrderflow() {
@@ -7738,7 +7808,17 @@ function bindEvents() {
   $("btn-of-tape-scope")?.addEventListener("click", () => {
     state.orderflowTapeScope = state.orderflowTapeScope === "symbol" ? "all" : "symbol";
     localStorage.setItem("tpm_of_scope", state.orderflowTapeScope);
-    if (state.latestOrderflow) renderOrderflowStrip(state.latestOrderflow);
+    if (state.orderflowTapeHistory) refreshOrderflowHistory();
+    else if (state.latestOrderflow) renderOrderflowStrip(state.latestOrderflow);
+  });
+  $("btn-of-tape-history")?.addEventListener("click", () => {
+    state.orderflowTapeHistory = !state.orderflowTapeHistory;
+    if (state.orderflowTapeHistory) {
+      refreshOrderflowHistory();
+      showToast("Đang mở lịch sử Sweep & thanh lý 24 giờ");
+    } else if (state.latestOrderflow) {
+      renderOrderflowStrip(state.latestOrderflow);
+    }
   });
   $("btn-bot-inspector")?.addEventListener("click", () => {
     const ins = state.inspector;

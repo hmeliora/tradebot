@@ -429,6 +429,7 @@ def grade_sniper_signal(
     regime_label: Optional[str] = None,
     min_a_plus_score: float = 80.0,
     defer_rr: bool = False,
+    orderflow_history: Optional[Dict[str, float]] = None,
 ) -> SniperSignal:
     """Apply the 6-Gate Autonomous 'A+ ONLY' Confluence Grader (0..100).
 
@@ -488,6 +489,69 @@ def grade_sniper_signal(
         elif cvd_opposed:
             score -= 5.0
             failed.append(f"Dòng tiền khớp thật CVD ngược chiều ({cvd_60s / 1000.0:+.0f}K · Mua {cvd_buy * 100:.0f}%)")
+
+    # Persisted whale sweeps add capped multi-window confirmation; totals cannot create a setup alone.
+    hist = orderflow_history if orderflow_history is not None else signal.orderflow_history
+    if hist:
+        whale_threshold = max(10_000.0, float(hist.get("whale_threshold_usd", 15_000.0) or 15_000.0))
+        buy_15 = max(0.0, float(hist.get("whale_buy_15m_usd", 0.0) or 0.0))
+        sell_15 = max(0.0, float(hist.get("whale_sell_15m_usd", 0.0) or 0.0))
+        total_15 = buy_15 + sell_15
+        net_15 = buy_15 - sell_15
+        cnt_15 = int(hist.get("whale_count_15m", 0) or 0)
+        aligned_net_15 = net_15 if side == "LONG" else -net_15
+        ratio_15 = aligned_net_15 / total_15 if total_15 > 0.0 else 0.0
+        if total_15 >= max(50_000.0, whale_threshold * 2.0) and cnt_15 >= 1:
+            if ratio_15 >= 0.55:
+                score += 4.0
+                passed.append(f"Sweep cá mập 15p cùng hướng mạnh (ròng ${aligned_net_15 / 1000.0:+.0f}K)")
+            elif ratio_15 >= 0.35:
+                score += 3.0
+                passed.append(f"Sweep cá mập 15p cùng hướng (ròng ${aligned_net_15 / 1000.0:+.0f}K)")
+            elif ratio_15 <= -0.55:
+                score -= 4.0
+                failed.append(f"Sweep cá mập 15p ngược hướng mạnh (ròng ${aligned_net_15 / 1000.0:+.0f}K)")
+            elif ratio_15 <= -0.35:
+                score -= 3.0
+                failed.append(f"Sweep cá mập 15p ngược hướng (ròng ${aligned_net_15 / 1000.0:+.0f}K)")
+
+        buy_60 = max(0.0, float(hist.get("whale_buy_60m_usd", 0.0) or 0.0))
+        sell_60 = max(0.0, float(hist.get("whale_sell_60m_usd", 0.0) or 0.0))
+        total_60 = buy_60 + sell_60
+        net_60 = buy_60 - sell_60
+        cnt_60 = int(hist.get("whale_count_60m", 0) or 0)
+        aligned_net_60 = net_60 if side == "LONG" else -net_60
+        ratio_60 = aligned_net_60 / total_60 if total_60 > 0.0 else 0.0
+        if total_60 >= max(100_000.0, whale_threshold * 5.0) and cnt_60 >= 3:
+            if ratio_60 >= 0.35:
+                score += 1.0
+                passed.append(f"Bối cảnh sweep 60p đồng pha ({aligned_net_60 / 1000.0:+.0f}K ròng)")
+            elif ratio_60 <= -0.35:
+                score -= 1.0
+                failed.append(f"Bối cảnh sweep 60p ngược pha ({aligned_net_60 / 1000.0:+.0f}K ròng)")
+
+        # Liquidation direction depends on setup type: capitulation supports reversals,
+        # while liquidation of the opposing side supports continuation/breakout setups.
+        long_liq_15 = max(0.0, float(hist.get("long_liq_15m_usd", 0.0) or 0.0))
+        short_liq_15 = max(0.0, float(hist.get("short_liq_15m_usd", 0.0) or 0.0))
+        reversal_flow_setups = {
+            "COMPRESSION_FAKEOUT", "SFP_LIQUIDITY_SWEEP", "MICRO_FLUSH_RECLAIM",
+            "CVD_ABSORPTION_REVERSAL", "FUNDING_COUNTDOWN_REBOUND", "VALUE_AREA_FAILED_AUCTION",
+            "OI_TRAPPED_SQUEEZE_CASCADE", "WHALE_WALL_BOUNCE", "STAT_BTC_ZSCORE_SNAPBACK",
+            "DUAL_RSI_CVD_DIVERGENCE",
+        }
+        if signal.setup_name in reversal_flow_setups:
+            aligned_liq, opposed_liq = (long_liq_15, short_liq_15) if side == "LONG" else (short_liq_15, long_liq_15)
+        else:
+            aligned_liq, opposed_liq = (short_liq_15, long_liq_15) if side == "LONG" else (long_liq_15, short_liq_15)
+        liq_edge = aligned_liq - opposed_liq
+        if aligned_liq + opposed_liq >= 250_000.0 and abs(liq_edge) >= 150_000.0:
+            if liq_edge > 0.0:
+                score += 2.0
+                passed.append(f"Thanh lý tích lũy 15p ủng hộ setup (${aligned_liq / 1000.0:.0f}K)")
+            else:
+                score -= 2.0
+                failed.append(f"Thanh lý tích lũy 15p ngược setup (${opposed_liq / 1000.0:.0f}K)")
 
     # Orthogonal Futures Filter #1: Open Interest Delta 5m (new money vs short covering/long closing)
     eff_oi = oi_delta_5m_pct if oi_delta_5m_pct is not None else signal.oi_delta_5m_pct
@@ -3362,6 +3426,7 @@ def detect_sniper_setups(
     tp1_only: bool = False,
     defer_rr: bool = False,
     news_by_side: Optional[Dict[str, NewsShieldDecision]] = None,
+    orderflow_history: Optional[Dict[str, float]] = None,
 ) -> List[SniperSignal]:
     """Detect 19 M1/M3/M5 setups including news reaction, then grade and fuse S-TIER signals.
 
@@ -3634,6 +3699,8 @@ def detect_sniper_setups(
     raw_found = [sig for sig in raw_found if sig.timeframe in ("1m", "3m", "5m")]
     graded: List[SniperSignal] = []
     for sig in raw_found:
+        if orderflow_history:
+            sig = sig.model_copy(update={"orderflow_history": dict(orderflow_history)})
         if tp1_only:
             sig = sig.model_copy(update={"tp1_close_pct":100,"tp2_reference_only":True})
         g_sig = grade_sniper_signal(
@@ -3651,6 +3718,7 @@ def detect_sniper_setups(
             pdl_price=pdl_price,
             regime_label=regime_label,
             defer_rr=defer_rr,
+            orderflow_history=orderflow_history,
             min_a_plus_score=min_a_plus_score,
         )
         # Remove signals rejected by score, setup health, regime or other deterministic grading gates.

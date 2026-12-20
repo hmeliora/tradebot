@@ -710,7 +710,50 @@ class SQLiteRepository(StorageRepository):
                 out.append(item)
             return out
 
-    def prune_orderflow_events(self, retention_days: int = 30, max_rows: int = 100000) -> int:
+    def get_orderflow_window_context(
+        self,
+        symbol: str,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, float]:
+        """Aggregate archived whale and liquidation flow for the last 15 and 60 minutes."""
+        ref = now or datetime.now(timezone.utc)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        cutoff_15 = (ref - timedelta(minutes=15)).isoformat()
+        cutoff_60 = (ref - timedelta(minutes=60)).isoformat()
+        normalized = str(symbol or "").upper().strip()
+        with self._lock:
+            conn = self._get_conn()
+            row = conn.execute(
+                """
+                SELECT
+                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='WHALE_SWEEP' AND side='BUY' THEN notional_usd ELSE 0 END),0) AS whale_buy_15m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='WHALE_SWEEP' AND side='SELL' THEN notional_usd ELSE 0 END),0) AS whale_sell_15m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='WHALE_SWEEP' AND side='BUY' THEN notional_usd ELSE 0 END),0) AS whale_buy_60m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='WHALE_SWEEP' AND side='SELL' THEN notional_usd ELSE 0 END),0) AS whale_sell_60m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='LIQUIDATION' AND side='LONG' THEN notional_usd ELSE 0 END),0) AS long_liq_15m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='LIQUIDATION' AND side='SHORT' THEN notional_usd ELSE 0 END),0) AS short_liq_15m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='LIQUIDATION' AND side='LONG' THEN notional_usd ELSE 0 END),0) AS long_liq_60m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='LIQUIDATION' AND side='SHORT' THEN notional_usd ELSE 0 END),0) AS short_liq_60m_usd,
+                  SUM(CASE WHEN captured_at >= ? AND event_type='WHALE_SWEEP' THEN 1 ELSE 0 END) AS whale_count_15m,
+                  SUM(CASE WHEN event_type='WHALE_SWEEP' THEN 1 ELSE 0 END) AS whale_count_60m,
+                  SUM(CASE WHEN captured_at >= ? THEN 1 ELSE 0 END) AS event_count_15m,
+                  COUNT(*) AS event_count_60m
+                FROM orderflow_event_archive_v1
+                WHERE symbol = ? AND captured_at >= ?
+                """,
+                (
+                    cutoff_15, cutoff_15, cutoff_60, cutoff_60,
+                    cutoff_15, cutoff_15, cutoff_60, cutoff_60,
+                    cutoff_15, cutoff_60, cutoff_15, normalized, cutoff_60,
+                ),
+            ).fetchone()
+            result = {key: float(row[key] or 0.0) for key in row.keys()} if row is not None else {}
+        result["whale_net_15m_usd"] = result.get("whale_buy_15m_usd", 0.0) - result.get("whale_sell_15m_usd", 0.0)
+        result["whale_net_60m_usd"] = result.get("whale_buy_60m_usd", 0.0) - result.get("whale_sell_60m_usd", 0.0)
+        return result
+
+    def prune_orderflow_events(self, retention_days: int = 1, max_rows: int = 100000) -> int:
         """Bound archive growth by age and row count; keep the freshest event rows."""
         cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retention_days)))).isoformat()
         cap = max(1000, int(max_rows))

@@ -122,6 +122,8 @@ class SniperSignal(_SniperCosts):
     confluent_setups: List[str] = Field(default_factory=list)
     confluent_schools_count: int = Field(default=1, ge=1)
     regime_label: str = "NEUTRAL"
+    # Rolling persisted orderflow context (15m signal + 60m background) used during grading.
+    orderflow_history: Dict[str, float] = Field(default_factory=dict)
 
 
 class SniperTrackedOutcome(_SniperCosts):
