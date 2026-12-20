@@ -23,6 +23,7 @@ _SETUP_LABELS = {
     "WHALE_WALL_BOUNCE": "Nảy Tường Sổ Lệnh L2 Thật + Cá Mập Bảo Vệ",
     "STAT_BTC_ZSCORE_SNAPBACK": "Đàn Hồi Thống Kê Lệch ±2.4σ So Với BTC",
     "DUAL_RSI_CVD_DIVERGENCE": "Phân Kỳ Kép Giá + RSI(14) + CVD Khớp Thật",
+    "NEWS_REACTION_BREAKOUT": "Phản Ứng Tin Tức + Phá Biên M1",
 }
 
 

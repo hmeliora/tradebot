@@ -391,9 +391,7 @@ class TradingPlatform:
         blocked = {"allowed": False, "status": "BLOCKED", "checked_at": datetime.now(timezone.utc).isoformat()}
         if self.risk.state.kill_switch_active or self.risk.state.paused or self.risk.state.daily_limit_breached:
             return {**blocked, "reason": "Risk manager đang khóa giao dịch"}
-        news = self.intel_shield.evaluate_trade_safety(signal.symbol, signal.side)
-        if not news.allow_trade:
-            return {**blocked, "reason": news.summary_line_vi}
+        # News stays advisory here too; this validator only checks live price, liquidity and account risk.
         adapter = self.hub._adapters.get(signal.exchange)
         cfg = self.config.exchanges.exchanges.get(signal.exchange)
         if adapter is None or cfg is None:
@@ -671,7 +669,7 @@ class TradingPlatform:
         # Native Telegram `/` popup menu (auto-synced via setMyCommands)
         self.telegram.set_menu_commands(
             [
-                {"command": "scan", "description": "⚡ Quét toàn bộ cặp đang theo dõi (16 bài Quant V4.0 M1–M5)"},
+                {"command": "scan", "description": "⚡ Quét 16 bài Quant + News Reaction M1 trên toàn bộ cặp theo dõi"},
                 {"command": "pulse", "description": "🤖 AI nhận định nhanh toàn thị trường & 3 kèo sáng"},
                 {"command": "watch", "description": "👀 Xem kèo đang QUAN SÁT & lý do chưa vào"},
                 {"command": "why", "description": "🧠 Giải trình AI cho 1 cặp (vd: /why SOL)"},
@@ -696,7 +694,7 @@ class TradingPlatform:
             "✅ TRADE PRO MAX AI — MENU LỆNH PRODUCTION\n"
             f"• Chế độ: {self.router.mode.value.upper()} | Sniper A+: {sniper_state} | AI: {ai_tag}\n\n"
             "📌 Lệnh hay dùng (bấm / để chọn nhanh):\n"
-            "• /scan — Quét toàn bộ cặp đang theo dõi (16 bài Quant V4.0 M1–M5)\n"
+            "• /scan — Quét 16 bài Quant + News Reaction M1 trên toàn bộ cặp theo dõi\n"
             "• /pulse — AI nhận định nhanh toàn cảnh thị trường\n"
             "• /watch — Xem kèo đang QUAN SÁT & lý do đứng ngoài\n"
             "• /why SOL — Giải trình chi tiết AI về 1 cặp coin\n"
@@ -1467,6 +1465,7 @@ class TradingPlatform:
                         "ask_wall_age_sec": float(aw.get("age_sec") or 0.0),
                         "whale_net_60s_usd": float(of_snap.get("whale_net_60s_usd", 0.0) or 0.0),
                     }
+                news_dec = self.intel_shield.evaluate_trade_safety(sym, "LONG")
                 oi_d5 = self._oi_delta_cache.get(sym.upper())
                 pdh_pdl = self._pdh_pdl_cache.get(sym.upper())
                 pdh_v = pdh_pdl[0] if pdh_pdl else None
@@ -1478,6 +1477,7 @@ class TradingPlatform:
                     obi=obi,
                     mexc_ref_price=mexc_ref,
                     account_equity_usd=self.risk.state.equity_usd,
+                    news_decision=news_dec,
                     spot_perp_basis_bps=basis_bps,
                     funding_rate_8h=funding_8h,
                     liquidation_by_side=liquidation_by_side,
@@ -1512,8 +1512,7 @@ class TradingPlatform:
                 best_tp = float(getattr(best_sig, "tp1", 0.0)) if best_sig is not None else 0.0
                 last_px = candles_m1[-1].close
 
-                # Check News Shield & Volatility context so EVERY coin explains WHY entered / WATCH / SKIP
-                news_dec = self.intel_shield.evaluate_trade_safety(sym, best_side or "LONG")
+                # Keep news context visible while explaining every coin's entry / watch / skip decision.
                 recent_ranges = [
                     (c.high - c.low) / max(1e-9, c.close)
                     for c in candles_m1[-15:]
@@ -1527,10 +1526,7 @@ class TradingPlatform:
                     why_reasons.extend(list(best_sig.passed_gates or []))
                     why_reasons.extend(list(best_sig.reasons or []))
                     missing_reasons.extend(list(best_sig.failed_gates or []))
-                    if not news_dec.allow_trade:
-                        decision_action = "KHÔNG ĐẶT"
-                        missing_reasons.insert(0, news_dec.summary_line_vi)
-                    elif best_score >= 90.0 and getattr(best_sig, "grade", "") == "S":
+                    if best_score >= 90.0 and getattr(best_sig, "grade", "") == "S":
                         decision_action = "CHỜ XÁC NHẬN ENTRY"
                     elif best_score >= 80.0:
                         decision_action = "CHỜ XÁC NHẬN ENTRY"
@@ -1547,9 +1543,7 @@ class TradingPlatform:
                         missing_reasons.append(f"Điểm hội tụ dưới ngưỡng 70 ({best_score:.0f}/100đ)")
                 else:
                     decision_action = "KHÔNG ĐẶT"
-                    if not news_dec.allow_trade:
-                        missing_reasons.append(news_dec.summary_line_vi)
-                    elif avg_m1_range_pct < 0.06:
+                    if avg_m1_range_pct < 0.06:
                         missing_reasons.append(
                             f"Thị trường quá phẳng (biên độ M1 chỉ {avg_m1_range_pct:.2f}% < 0.06%) -> Dễ bị phí/spread ăn mòn"
                         )
@@ -1560,7 +1554,7 @@ class TradingPlatform:
                     else:
                         cvd_u = float(cvd_snap.get("cvd_60s_usd", 0.0) or 0.0)
                         missing_reasons.append(
-                            f"Đã soi đủ 16 trường phái Quant V4.0 (Cấu trúc · Thanh khoản · Dòng tiền · Liên sàn): chưa có điểm vào (OBI {obi:+.2f} · CVD {cvd_u / 1000.0:+.0f}K)"
+                            f"Đã soi 16 trường phái Quant + News Reaction M1 (Cấu trúc · Thanh khoản · Dòng tiền · Liên sàn): chưa có điểm vào (OBI {obi:+.2f} · CVD {cvd_u / 1000.0:+.0f}K)"
                         )
                     if abs(obi) >= 0.25 or liq_burst >= 500_000.0 or abs(float(cvd_snap.get("cvd_60s_usd", 0.0) or 0.0)) >= 40_000.0:
                         decision_action = "QUAN SÁT"
@@ -2172,7 +2166,7 @@ class TradingPlatform:
             return "\n\n".join(lines)
         watch_rows = [r for r in self.recent_sniper_scan_log if r.get("decision_action") == "QUAN SÁT"][:4]
         lines = [
-            f"🔍 Đã quét xong {len(self.recent_sniper_scan_log)} cặp (16 bài Quant V4.0 M1/M3/M5):",
+            f"🔍 Đã quét xong {len(self.recent_sniper_scan_log)} cặp (16 bài Quant + News Reaction M1):",
             self.last_sniper_abstention_vi,
         ]
         if watch_rows:
@@ -3522,7 +3516,7 @@ def create_app(
 
         live_ping = (
             f"✅ [PRODUCTION CONNECTED] Trade Pro Max AI (@{bot_username})\n"
-            f"• Đã bật 16 bài Quant V4.0 Sniper M1–M5 (💎 S-Tier ≥90đ · 🏆 A+ ≥80đ · 🔥 A ≥70đ · tự lọc tin CPI/FOMC/Hack)\n"
+            f"• Đã bật 16 bài Quant + News Reaction M1 (💎 S-Tier ≥90đ · 🏆 A+ ≥80đ · 🔥 A ≥70đ · tin tức hiển thị cảnh báo, không khóa entry)\n"
             f"• Chat ID: {chat_id} | Chế độ: {platform.router.mode.value.upper()}\n"
             "• Bấm nút Menu (/) để chọn nhanh 15 lệnh (/scan, /report, /pulse, /watch, /why BTC, /news, /status...)."
         )
@@ -3945,13 +3939,7 @@ def create_app(
                 status_code=404,
                 detail=f"No active {req.strategy_kind} signal on {req.symbol} right now.",
             )
-        if req.execute_paper:
-            shield_dec = platform.intel_shield.evaluate_trade_safety(matched.symbol, matched.side.value)
-            if not shield_dec.allow_trade:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"NEWS SHIELD BLOCKED ({shield_dec.risk_level}): {shield_dec.summary_line_vi}",
-                )
+        # News remains advisory; the directional signal and normal execution risk gates apply.
         raw_dc = (scan_data.get("directional_councils") or {}).get(req.strategy_kind)
         from binhphap.core.domain import CouncilDecision as _CouncilDecision
 

@@ -1466,7 +1466,7 @@ class SQLiteRepository(StorageRepository):
         return out
 
     def build_permanent_winrate_report(self, days: Optional[int] = None) -> Dict[str, Any]:
-        """Compute full All-Time / N-day Win-Rate analytics across all 16 Sniper strategies & Auto-Bot."""
+        """Compute full All-Time / N-day Win-Rate analytics across 17 Sniper setups & Auto-Bot."""
         all_time_rows = self.list_permanent_outcomes(days=None, limit=20000)
         cutoff_dt = _report_cutoff_utc(days)
         if cutoff_dt is not None:
@@ -1637,8 +1637,8 @@ class SQLiteRepository(StorageRepository):
         ]
         active_by_tier = _tier_summary(active_evaluated)
 
-        # Breakdown across ALL 16 Sniper setups (evolution_status ALWAYS computed on All-Time rolling 40 to match live bot!)
-        all_16_setups = [
+        # Breakdown across all Sniper setups (evolution_status ALWAYS computed on All-Time rolling 40 to match live bot!)
+        all_setups = [
             "SFP_LIQUIDITY_SWEEP",
             "VWAP_EMA9_PULLBACK",
             "MICRO_FLUSH_RECLAIM",
@@ -1655,8 +1655,9 @@ class SQLiteRepository(StorageRepository):
             "WHALE_WALL_BOUNCE",
             "STAT_BTC_ZSCORE_SNAPBACK",
             "DUAL_RSI_CVD_DIVERGENCE",
+            "NEWS_REACTION_BREAKOUT",
         ]
-        seen_names = list(all_16_setups)
+        seen_names = list(all_setups)
         for r in all_time_rows:
             sn = str(r.get("setup_name") or "")
             if sn and sn not in seen_names:

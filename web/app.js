@@ -557,6 +557,10 @@ const SNIPER_SETUP_EXPLAIN = {
     name: "Phân Kỳ Kép RSI + CVD Khớp Thật",
     why: "Giá tạo đáy/đỉnh mới nhưng đồng thời cả động lượng RSI lẫn dòng tiền khớp thật CVD đều tạo phân kỳ ngược chiều — xác suất đảo chiều ngắn hạn cao.",
   },
+  NEWS_REACTION_BREAKOUT: {
+    name: "Phản Ứng Tin Tức + Phá Biên M1",
+    why: "Chỉ xét headline mới hoặc tin vĩ mô vừa công bố; nến M1 phải phá biên 5 nến với volume bùng nổ và OBI/CVD xác nhận cùng hướng.",
+  },
 };
 
 function explainSniperSetup(setupName) {
@@ -1014,7 +1018,7 @@ async function runAutonomousInspectorStep() {
       const liqTxt = liqUsd >= 1000 ? ` · Cháy 60s $${(liqUsd / 1000).toFixed(0)}K` : "";
       const pxTxt = loaded2 && loaded2.last_price ? `$${fmtPx(loaded2.last_price)}` : "";
       setInspectorHud(
-        `🧠 [2/3] ${target.symbol} ${pxTxt} · Khung M5 · OBI ${obiVal >= 0 ? "+" : ""}${obiVal.toFixed(2)}${liqTxt} · 16 bài Quant V4.0`,
+        `🧠 [2/3] ${target.symbol} ${pxTxt} · Khung M5 · OBI ${obiVal >= 0 ? "+" : ""}${obiVal.toFixed(2)}${liqTxt} · 16 Quant + News Reaction`,
         `Soi ${target.symbol} [2/3]: Khung M5 (Quét râu / Nén / ORB / VWAP)`
       );
       renderSniperDeck();
@@ -2436,11 +2440,11 @@ class ChartAITradingOverlay {
               : (sc >= 80 && grUp !== "REJECTED" ? "🏆 A+" : `🔥 ${sc}đ`);
             badge.textContent = `${tier} · ${sig.symbol} ${viSide(sig.side)} (${sig.suggested_leverage}×) · Vào ${fmtPx(sig.entry_low)}–${fmtPx(sig.entry_high)} | TP1 ${fmtPx(sig.tp1)} | SL ${fmtPx(sig.stop_loss)}`;
           } else {
-            badge.textContent = state.liveScanNote || `⚛ QUANT SCAN · ${curChartSym || "28 CẶP"} · 16 BÀI QUANT V4.0 (${savedCnt} KÈO ≥70đ)`;
+            badge.textContent = state.liveScanNote || `⚛ QUANT SCAN · ${curChartSym || "28 CẶP"} · 16 QUANT + NEWS REACTION (${savedCnt} KÈO ≥70đ)`;
           }
         }
       } else if (badge) {
-        badge.textContent = state.liveScanNote || "⚛ QUANT SCAN · 28 CẶP · 16 BÀI QUANT V4.0 (BINARY GATE 0/1)";
+        badge.textContent = state.liveScanNote || "⚛ QUANT SCAN · 28 CẶP · 16 QUANT + NEWS REACTION (BINARY GATE 0/1)";
       }
     } else {
       const meta = STRATEGIES[state.strategy];
@@ -6375,7 +6379,7 @@ function renderSniperDeck() {
     $("sn-detail-title").textContent = `${selScan.symbol} · ${act}`;
     $("sn-detail-sub").textContent = score > 0
       ? `Bài gần nhất: ${selScan.best_setup || "—"} (${selScan.best_tf || "5m"}) · ${score.toFixed(0)}/100đ`
-      : `Giá $${fmtPx(selScan.price)} · Soi đủ 16 bài Quant V4.0 M1/M3/M5`;
+      : `Giá $${fmtPx(selScan.price)} · Soi 16 bài Quant + News Reaction M1`;
     $("sn-detail-lev").textContent = act.includes("CHỜ") ? "CHỜ ENTRY" : act.includes("ĐỦ CHUẨN A") ? "ENTRY ĐẠT" : act === "QUAN SÁT" ? "RÌNH VÀO" : "ĐỨNG NGOÀI";
 
     // If Sổ Kèo already has >=70pt signals while user is inspecting a live scan pair, keep 1-click access to the latest signal chart!
@@ -6469,7 +6473,7 @@ function updateKineticOverlay() {
     big.textContent = sel ? `${sel.suggested_leverage}× ${sel.margin_mode || "Isolated"}` : (enabled ? "SNIPER ON" : "SNIPER OFF");
     cap.textContent = sel
       ? `${sel.symbol} · ${viSide(sel.side)} · ${sel.timeframe}`
-      : `${curSym} · ${(state.inspector.currentTf || "5m").toUpperCase()} · 16 BÀI QUANT V4.0`;
+      : `${curSym} · ${(state.inspector.currentTf || "5m").toUpperCase()} · 16 QUANT + NEWS REACTION`;
     pill.textContent = enabled ? "ĐANG CANH" : "CHỜ BẬT";
     pill.className = `lux-pill mono ${enabled ? "pill-pass" : "pill-warn"}`;
     [

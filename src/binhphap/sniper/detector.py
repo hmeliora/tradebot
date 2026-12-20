@@ -1,11 +1,12 @@
 """Zero-interference M1/M3/M5 Manual Scalp Sniper V2 ("A+ ONLY — No Edge, No Trade").
 
 Takes ONE M1 candle feed per symbol and resamples locally into M3, M5, M15 (zero extra API calls).
-Implements 4 high-precision setups + 6-Gate Autonomous A+ Confluence Grader:
+Implements 16 Quant setups plus a news-confirmed breakout, with a 6-Gate A+ Confluence Grader:
 1. SFP_LIQUIDITY_SWEEP (M3/M5)
 2. VWAP_EMA9_PULLBACK (M5 aligned with M15)
 3. MICRO_FLUSH_RECLAIM (M1 panic flush reclaim)
 4. FUNDING_COUNTDOWN_REBOUND (T-3m..T+12m around 00:00/08:00/16:00 UTC extreme funding)
+17. NEWS_REACTION_BREAKOUT (fresh event + M1 range break + volume/orderflow confirmation)
 
 Defenses built in:
 - Strict Margin Safety (Cross account equity remains above maintenance at hard SL)
@@ -30,7 +31,7 @@ import pandas as pd
 from binhphap.core.domain import BTCMacroContext, Candle
 from binhphap.exchanges.historical_store import closed_candles
 from binhphap.intel.feeds import AICaller
-from binhphap.intel.models import NewsShieldDecision
+from binhphap.intel.models import NewsItem, NewsShieldDecision
 from binhphap.intel.shield import NewsMacroShield, run_ai_devils_advocate
 from binhphap.sniper.models import (
     APlusWaveResult,
@@ -490,6 +491,7 @@ def grade_sniper_signal(
             "VWAP_STRUCTURE_BREAKOUT",
             "BREAK_AND_RETEST_FLIP",
             "FVG_VWAP_MITIGATION",
+            "NEWS_REACTION_BREAKOUT",
         )
         if is_breakout:
             if eff_oi >= 0.40:
@@ -691,13 +693,10 @@ def grade_sniper_signal(
     news_status_vi = signal.news_status_vi
     if news_decision is not None:
         news_status_vi = news_decision.summary_line_vi
-        if not news_decision.allow_trade:
-            hard_veto = True
-            failed.append(news_decision.summary_line_vi)
-        elif news_decision.risk_level == "CAUTION":
+        score += 6.0
+        if news_decision.risk_level == "CAUTION" or not news_decision.allow_trade:
             passed.append(f"Tin đang diễn ra — có cảnh báo, entry vẫn mở: {news_decision.summary_line_vi}")
         else:
-            score += 6.0
             passed.append("Lá chắn Tin tức & Vĩ mô SẠCH")
     else:
         score += 4.0
@@ -2861,9 +2860,6 @@ def _detect_stat_btc_zscore_snapback(
     """Setup #15 (Cross-Asset Stat-Arb Snapback — Anti-Falling-Knife): Altcoin stretched >=2.4σ vs calm BTC + confirmed reversal wick + CVD."""
     if symbol.upper().startswith("BTC/") or df_btc_m1 is None or len(df_m1) < 60 or len(df_btc_m1) < 60 or len(df_tf) < 16:
         return None
-    if news_decision is not None and not news_decision.allow_trade:
-        return None
-
     df_m1, df_btc_m1 = _align_cross_asset(df_m1, df_btc_m1)
     if len(df_m1) < 60:
         return None
@@ -3116,6 +3112,189 @@ def _detect_dual_rsi_cvd_divergence(
     return None
 
 
+def _detect_news_reaction_breakout(
+    symbol: str,
+    df_m1: pd.DataFrame,
+    news_decision: Optional[NewsShieldDecision],
+    obi: float,
+    cvd_snapshot: Optional[Dict[str, float]],
+    mexc_ref_price: Optional[float],
+    account_equity_usd: float,
+    now: datetime,
+    btc_context: Optional[BTCMacroContext] = None,
+    fast_scalp_profile: bool = True,
+) -> Optional[SniperSignal]:
+    """Setup #17: trade fresh, directional news only after a confirmed M1 impulse."""
+    if not fast_scalp_profile or news_decision is None or len(df_m1) < 26:
+        return None
+
+    now_utc = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    bar = df_m1.iloc[-1]
+    bar_ts = bar["timestamp"].to_pydatetime()
+    bar_ts = bar_ts if bar_ts.tzinfo is not None else bar_ts.replace(tzinfo=timezone.utc)
+    bar_close_ts = bar_ts + timedelta(minutes=1)
+    if bar_close_ts > now_utc:
+        return None
+
+    symbol = symbol.upper().strip()
+    event_side: Optional[str] = None
+    event_reason = ""
+    event_age_min: Optional[float] = None
+    candidates: List[Tuple[float, float, Optional[str], NewsItem]] = []
+    for item in news_decision.active_breaking_alerts:
+        published = item.published_at
+        published = published if published.tzinfo is not None else published.replace(tzinfo=timezone.utc)
+        age_min = (now_utc - published).total_seconds() / 60.0
+        category = str(item.category or "").upper()
+        if not 0.0 <= age_min <= 10.0 or item.severity_score < 7.0:
+            continue
+        title_lower = item.title.lower()
+        if category in ("DELIST", "LISTING") and any(
+            phrase in title_lower for phrase in ("onchain earn", "staking", "simple earn", "yield", "savings")
+        ):
+            continue
+        mentioned = {str(s).upper().strip() for s in item.symbols_mentioned}
+        global_news = category in ("HACK_EXPLOIT", "MACRO_SHOCK") and (
+            not mentioned or "BTC/USDT" in mentioned or "USDT/USDT" in mentioned or "USDC/USDT" in mentioned
+        )
+        if symbol not in mentioned and not global_news:
+            continue
+
+        if category in ("HACK_EXPLOIT", "DELIST"):
+            side = "SHORT"
+        elif category == "LISTING":
+            side = "LONG"
+        elif str(item.sentiment or "").upper() == "BULLISH":
+            side = "LONG"
+        elif str(item.sentiment or "").upper() == "BEARISH":
+            side = "SHORT"
+        elif category == "MACRO_SHOCK":
+            # Macro headlines often have no reliable direction; let the confirmed M1 break choose it.
+            side = None
+        else:
+            continue
+        candidates.append((float(item.severity_score), age_min, side, item))
+
+    if candidates:
+        top_severity = max(row[0] for row in candidates)
+        top = [row for row in candidates if top_severity - row[0] < 0.5]
+        top_sides = {row[2] for row in top if row[2] is not None}
+        if len(top_sides) != 1:
+            return None
+        _, event_age_min, selected_side, selected = min(top, key=lambda row: row[1])
+        event_side = next(iter(top_sides)) if top_sides else selected_side
+        event_reason = f"{selected.category}: {selected.title[:100]}"
+        # Use only a full M1 candle that opened after the headline.
+        selected_at = selected.published_at
+        selected_at = selected_at if selected_at.tzinfo is not None else selected_at.replace(tzinfo=timezone.utc)
+        if bar_ts < selected_at:
+            return None
+    elif (
+        news_decision.macro_blackout_active
+        and news_decision.next_macro_event_title
+        and news_decision.minutes_to_next_macro_event is not None
+        and -5.0 <= news_decision.minutes_to_next_macro_event < 0.0
+    ):
+        macro_at = now_utc + timedelta(minutes=news_decision.minutes_to_next_macro_event)
+        if bar_ts < macro_at:
+            return None
+        event_reason = f"MACRO đã công bố: {news_decision.next_macro_event_title[:100]}"
+    else:
+        return None
+
+    prior = df_m1.iloc[-6:-1]
+    volume_baseline = float(df_m1["volume"].iloc[-21:-1].median())
+    if len(prior) != 5 or not math.isfinite(volume_baseline) or volume_baseline <= 0.0:
+        return None
+    bar_open = float(bar["open"])
+    bar_high = float(bar["high"])
+    bar_low = float(bar["low"])
+    bar_close = float(bar["close"])
+    bar_volume = float(bar["volume"])
+    candle_range = bar_high - bar_low
+    atr = float(_atr(df_m1, 14).iloc[-1])
+    if (
+        not all(math.isfinite(v) for v in (bar_open, bar_high, bar_low, bar_close, bar_volume, atr))
+        or bar_close <= 0.0
+        or candle_range <= 0.0
+        or atr <= 0.0
+    ):
+        return None
+    volume_ratio = bar_volume / volume_baseline
+    close_location = (bar_close - bar_low) / candle_range
+    body_ratio = abs(bar_close - bar_open) / candle_range
+    if volume_ratio < 1.8 or candle_range < atr * 0.75 or body_ratio < 0.60:
+        return None
+
+    prior_high = float(prior["high"].max())
+    prior_low = float(prior["low"].min())
+    long_break = bar_close > prior_high and bar_close > bar_open and close_location >= 0.75
+    short_break = bar_close < prior_low and bar_close < bar_open and close_location <= 0.25
+    if event_side is None:
+        if long_break:
+            event_side = "LONG"
+        elif short_break:
+            event_side = "SHORT"
+        else:
+            return None
+    elif (event_side == "LONG" and not long_break) or (event_side == "SHORT" and not short_break):
+        return None
+
+    signed_obi = float(obi) if event_side == "LONG" else -float(obi)
+    cvd_usd = float((cvd_snapshot or {}).get("cvd_60s_usd", 0.0) or 0.0)
+    cvd_count = int((cvd_snapshot or {}).get("trade_count_60s", 0) or 0)
+    cvd_aligned = cvd_usd > 0.0 if event_side == "LONG" else cvd_usd < 0.0
+    flow_confirmed = signed_obi >= 0.08 or (cvd_count >= 5 and cvd_aligned)
+    if not flow_confirmed:
+        return None
+
+    if event_age_min is None:
+        event_age_text = "sau xác nhận nến M1"
+    else:
+        event_age_text = f"tin mới {event_age_min:.1f} phút"
+    if event_side == "LONG":
+        entry_low, entry_high = bar_close - 0.15 * atr, bar_close + 0.05 * atr
+        max_chase = bar_close + 0.20 * atr
+        invalidation = prior_low
+        tp1, tp2 = bar_close + atr, bar_close + 1.8 * atr
+    else:
+        entry_low, entry_high = bar_close - 0.05 * atr, bar_close + 0.15 * atr
+        max_chase = bar_close - 0.20 * atr
+        invalidation = prior_high
+        tp1, tp2 = bar_close - atr, bar_close - 1.8 * atr
+
+    confidence = min(
+        0.94,
+        0.80 + min(0.08, (volume_ratio - 1.8) * 0.025) + (0.04 if signed_obi >= 0.15 else 0.0),
+    )
+    return _build_signal(
+        symbol=symbol,
+        timeframe="1m",
+        setup_name="NEWS_REACTION_BREAKOUT",
+        side=event_side,
+        entry_low=entry_low,
+        entry_high=entry_high,
+        max_chase_price=max_chase,
+        stop_loss=invalidation,
+        tp1=tp1,
+        tp2=tp2,
+        ttl_seconds=60,
+        time_exit_minutes=14,
+        confidence_score=confidence,
+        ts=bar_ts,
+        btc_context=btc_context,
+        obi=obi,
+        mexc_ref_price=mexc_ref_price,
+        account_equity_usd=account_equity_usd,
+        reasons=[
+            f"{event_reason} · {event_age_text}",
+            f"Nến M1 phá biên 5 nến, volume {volume_ratio:.1f}× MA20, thân {body_ratio:.0%}",
+            f"Xác nhận dòng lệnh OBI {obi:+.2f}, CVD60 ${cvd_usd:,.0f}",
+        ],
+        fast_scalp_profile=fast_scalp_profile,
+    )
+
+
 def detect_sniper_setups(
     symbol: str,
     candles_m1: List[Candle],
@@ -3141,7 +3320,7 @@ def detect_sniper_setups(
     funding_interval_hours: Optional[int] = None,
     liquidation_by_side: Optional[Dict[str, float]] = None,
 ) -> List[SniperSignal]:
-    """Detect all 16 orthogonal M1/M3/M5 Quant setups, route by M15 Regime, grade & fuse S-TIER signals.
+    """Detect 16 M1/M3/M5 Quant setups plus news reaction, then grade and fuse S-TIER signals.
 
     100% backward-compatible with Contract #015 when optional V2/V4 parameters are omitted.
     """
@@ -3326,6 +3505,21 @@ def detect_sniper_setups(
     if sig_cvd is not None:
         raw_found.append(sig_cvd)
 
+    sig_news = _detect_news_reaction_breakout(
+        symbol=symbol,
+        df_m1=df_m1,
+        news_decision=news_decision,
+        obi=obi,
+        cvd_snapshot=cvd_snapshot,
+        mexc_ref_price=mexc_ref_price,
+        account_equity_usd=account_equity_usd,
+        now=as_of,
+        btc_context=btc_context,
+        fast_scalp_profile=fast_scalp_profile,
+    )
+    if sig_news is not None:
+        raw_found.append(sig_news)
+
     graded: List[SniperSignal] = []
     for sig in raw_found:
         g_sig = grade_sniper_signal(
@@ -3344,7 +3538,7 @@ def detect_sniper_setups(
             regime_label=regime_label,
             min_a_plus_score=min_a_plus_score,
         )
-        # Hard safety shield always suppresses REJECTED signals (Macro Blackout / Hack / Suspended setup / Regime Veto)
+        # Remove signals rejected by score, setup health, regime or other deterministic grading gates.
         if g_sig.grade == "REJECTED":
             continue
         graded.append(g_sig)
@@ -3389,7 +3583,7 @@ def select_a_plus_sniper_wave(
 ) -> APlusWaveResult:
     """Strict 'A+ ONLY — No Edge, No Trade' wave selector (synchronous version).
 
-    - Rejects any signal below `min_confluence_score` or failing NewsShield / HitRateTracker.
+    - Rejects any signal below `min_confluence_score` or failing setup-health gates; news is advisory.
     - Deduplicates by symbol and caps at `max_signals`.
     - Tracking starts only after the publication entry guard accepts a ticket.
     """

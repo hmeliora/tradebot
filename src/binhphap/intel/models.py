@@ -55,7 +55,7 @@ class PolymarketMacroOdds(BaseModel):
 
 
 class NewsShieldDecision(BaseModel):
-    """Autonomous go/no-go decision produced by NewsMacroShield before any trade or alert."""
+    """Advisory news and macro context attached to a trade or signal."""
 
     allow_trade: bool = True
     risk_level: str = "CLEAR"  # 'CLEAR' | 'CAUTION' | 'BLACKOUT' | 'CRITICAL_BLOCK'

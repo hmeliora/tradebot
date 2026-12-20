@@ -1,9 +1,8 @@
-"""Autonomous News, Macro Calendar & AI Devil's Advocate Shield.
+"""News, Macro Calendar & AI Devil's Advocate advisory context.
 
-Zero-interference safety layer:
-- Blocks entries during High-Impact USD macro blackouts (CPI / FOMC / NFP / PPI).
-- Blocks entries when breaking Hack / Exploit / Delist / Depeg / Macro Shock alerts fire.
-- Blocks counter-rally SHORTs immediately after fresh Binance / Upbit Listing announcements.
+News and macro headlines remain visible to the trader and news-reaction strategy.
+They do not lock entries; deterministic setup, price, liquidity, and account risk checks
+continue to govern execution.
 - Provides an optional AI Devil's Advocate veto on top A+ setups (may ONLY confirm,
   caution, or REJECT — NEVER force a trade or weaken deterministic risk rules).
 
@@ -76,7 +75,7 @@ def format_critical_news_telegram_alert(item: NewsItem) -> str:
 
 
 class NewsMacroShield:
-    """Stateful background cache and go/no-go trade shield for News, Macro & Polymarket."""
+    """Stateful background cache for advisory News, Macro & Polymarket context."""
 
     def __init__(
         self,
@@ -229,7 +228,7 @@ class NewsMacroShield:
         global_shock_ttl_minutes: int = 120,
         coin_shock_ttl_minutes: int = 240,
     ) -> NewsShieldDecision:
-        """Evaluate whether macro calendar or breaking news blocks/scales a proposed trade."""
+        """Collect macro and breaking-news context without blocking or scaling a proposed trade."""
         ts = _ensure_utc(now) if now is not None else datetime.now(timezone.utc)
         norm_sym = _normalize_symbol(symbol)
         norm_side = side.upper().strip()
@@ -287,7 +286,7 @@ class NewsMacroShield:
                 or "USDC/USDT" in item.symbols_mentioned
             )
 
-            # Global critical shock / major hack / stablecoin depeg blocks ALL directions
+            # Record global critical headlines as visible advisory alerts.
             if (
                 item.category in ("HACK_EXPLOIT", "MACRO_SHOCK")
                 and is_global_event
@@ -302,6 +301,16 @@ class NewsMacroShield:
                     f"Tin sốc toàn thị trường ({item.severity_score:.1f}/10): {item.ai_summary_vi or item.title[:70]}"
                 )
                 continue
+
+            # Keep major global headlines available to the reaction setup even when they are
+            # below the critical blocking threshold. News is advisory; M1 price/flow confirms entry.
+            elif (
+                item.category in ("HACK_EXPLOIT", "MACRO_SHOCK")
+                and is_global_event
+                and item.severity_score >= 7.0
+                and age_min <= global_shock_ttl_minutes
+            ):
+                active_alerts.append(item)
 
             # Coin-specific Hack or Delisting
             if mentions_coin and item.category in ("HACK_EXPLOIT", "DELIST") and age_min <= coin_shock_ttl_minutes:
@@ -368,9 +377,7 @@ class NewsMacroShield:
 
         # Build concise 1-line Vietnamese summary for Telegram / Web HUD
         first_reason = block_reasons[0] if block_reasons else "Có cảnh báo tin tức biến động mạnh"
-        if not allow_trade:
-            summary_vi = f"⛔ CHẶN BÃO TIN ({risk_level}): {first_reason}"
-        elif risk_level == "CAUTION":
+        if risk_level == "CAUTION":
             summary_vi = f"⚠️ THẬN TRỌNG TIN: {first_reason}"
         elif next_event_title and next_event_mins is not None and next_event_mins > 0:
             hrs = next_event_mins / 60.0

@@ -403,8 +403,8 @@ class AIAdvisor:
             candidates = []
 
         if not news_allow:
-            stance = "PHÒNG THỦ"
-            summary = f"Lá chắn tin tức đang khóa giao dịch ({news_reason or 'sự kiện vĩ mô/tin nóng'}). Giữ tiền mặt đứng ngoài."
+            stance = "THẬN TRỌNG"
+            summary = f"Có cảnh báo tin tức ({news_reason or 'sự kiện vĩ mô/tin nóng'}); entry vẫn mở, chờ nến đóng và xác nhận dòng tiền."
         elif abs(btc_z) >= 2.2:
             stance = "PHÒNG THỦ"
             summary = f"BTC biến động mạnh (z={btc_z:+.2f}, ${btc_px:,.0f}). Tránh bắt đáy/đỉnh ngược sóng, chờ nến đóng ổn định."
