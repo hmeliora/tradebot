@@ -1,9 +1,9 @@
 """V4.0 Tier 4: Dynamic Hot-Money Universe Selector (Anti-Trash Liquidity Guard).
 
 Selects up to `max_hot_coins` (default 6) high-liquidity, actively moving Futures pairs
-on top of the 22 core Sniper symbols (total <= 28 symbols) with 4 mandatory safety gates:
+on top of the configured core Sniper symbols (total capped by the scanner) with 4 mandatory safety gates:
 1. Real 24h Volume >= $50M USD (rejects illiquid pump-and-dump coins).
-2. Listed on BOTH MEXC Futures (for 0%-fee manual execution) AND Binance/Bybit (for real aggTrade CVD).
+2. Listed on BOTH MEXC Futures AND Binance/Bybit (for real aggTrade CVD).
 3. Clean volatility (1.5% <= |24h change| <= 28%) and tight spread <= 6 bps (rejects scam-wick trash).
 4. Excluded immediately if NewsMacroShield flags Hack / Delist / Blackout.
 
@@ -172,7 +172,7 @@ def select_hot_money_candidates(
 
 
 class DynamicHotMoneyTracker:
-    """Stateful 15-minute hot-money coin tracker combining 22 core pairs + up to 6 hot pairs."""
+    """Stateful 15-minute hot-money tracker combining configured core pairs and hot pairs."""
 
     def __init__(
         self,
@@ -195,7 +195,7 @@ class DynamicHotMoneyTracker:
         return [c.symbol for c in self._hot_candidates]
 
     def get_active_universe(self, base_symbols: Sequence[str]) -> List[str]:
-        """Return deduplicated core 22 symbols + active dynamic hot-money symbols."""
+        """Return deduplicated configured core symbols + active dynamic hot-money symbols."""
         out: List[str] = []
         seen: Set[str] = set()
         for s in base_symbols:

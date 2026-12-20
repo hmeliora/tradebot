@@ -89,7 +89,7 @@ from binhphap.notifications.telegram_bot import TelegramController
 from binhphap.risk.manager import RiskManager
 from binhphap.sniper import DynamicHotMoneyTracker, SniperHitRateTracker
 from binhphap.sniper.models import SniperSignal
-from binhphap.sniper.cross_paper import CrossPaper, NOTIONAL
+from binhphap.sniper.cross_paper import CrossPaper, LEVERAGE, NOTIONAL
 from binhphap.sniper.entry_guard import check_entry, executable_reward
 from binhphap.storage.sqlite_repo import SQLiteRepository
 from binhphap.strategies.arbitrage_v2 import SmartArbitrageV2Engine
@@ -329,7 +329,7 @@ class TradingPlatform:
 
         # #024 Autonomous News/Macro/Polymarket Shield & #025 Sub-Second Public WebSocket Stream
         self.intel_shield = NewsMacroShield()
-        # V4.0 Tier 4: Dynamic Hot-Money Universe (22 core + up to 6 liquid MEXC+Binance/Bybit hot coins)
+        # V4.0 Tier 4: Dynamic Hot-Money Universe (28 core + up to 10 liquid MEXC+Binance/Bybit hot coins)
         self.hot_money = DynamicHotMoneyTracker(
             enabled=config.env.sniper_dynamic_hot_coins_enabled,
             max_hot_coins=config.env.sniper_hot_coins_max,
@@ -653,7 +653,7 @@ class TradingPlatform:
         # Native Telegram `/` popup menu (auto-synced via setMyCommands)
         self.telegram.set_menu_commands(
             [
-                {"command": "scan", "description": "⚡ Quét ngay 22–28 cặp (16 bài Quant V4.0 M1–M5)"},
+                {"command": "scan", "description": "⚡ Quét toàn bộ cặp đang theo dõi (16 bài Quant V4.0 M1–M5)"},
                 {"command": "pulse", "description": "🤖 AI nhận định nhanh toàn thị trường & 3 kèo sáng"},
                 {"command": "watch", "description": "👀 Xem kèo đang QUAN SÁT & lý do chưa vào"},
                 {"command": "why", "description": "🧠 Giải trình AI cho 1 cặp (vd: /why SOL)"},
@@ -678,7 +678,7 @@ class TradingPlatform:
             "✅ TRADE PRO MAX AI — MENU LỆNH PRODUCTION\n"
             f"• Chế độ: {self.router.mode.value.upper()} | Sniper A+: {sniper_state} | AI: {ai_tag}\n\n"
             "📌 Lệnh hay dùng (bấm / để chọn nhanh):\n"
-            "• /scan — Quét ngay 22–28 cặp (16 bài Quant V4.0 M1–M5)\n"
+            "• /scan — Quét toàn bộ cặp đang theo dõi (16 bài Quant V4.0 M1–M5)\n"
             "• /pulse — AI nhận định nhanh toàn cảnh thị trường\n"
             "• /watch — Xem kèo đang QUAN SÁT & lý do đứng ngoài\n"
             "• /why SOL — Giải trình chi tiết AI về 1 cặp coin\n"
@@ -1344,7 +1344,7 @@ class TradingPlatform:
             if "mexc" in self.hub.active_exchanges
             else ("bybit" if "bybit" in self.hub.active_exchanges else (self.hub.active_exchanges[0] if self.hub.active_exchanges else "bybit"))
         )
-        symbols = self.hot_money.get_active_universe(self.config.env.sniper_symbol_list)[:28]
+        symbols = self.hot_money.get_active_universe(self.config.env.sniper_symbol_list)[:40]
         total_syms = len(symbols)
         sem = asyncio.Semaphore(4)
 
@@ -1610,7 +1610,7 @@ class TradingPlatform:
                 }
                 self.recent_sniper_scan_log = [scan_item] + [
                     x for x in self.recent_sniper_scan_log if x.get("symbol") != sym
-                ][:23]
+                ][:49]
                 await self.broadcast_ws(scan_item)
                 return found
 
@@ -1884,6 +1884,11 @@ class TradingPlatform:
             if not risk_parameters:
                 self.cross.reason = "Không có MMR/bậc rủi ro mới từ hợp đồng MEXC"
                 continue
+            if risk_parameters.get("source") == "mexc_contract_detail":
+                max_leverage = float(risk_parameters.get("max_leverage") or 0.0)
+                if max_leverage < LEVERAGE:
+                    self.cross.reason = f"MEXC chỉ cho tối đa {max_leverage:g}×; bỏ entry mô phỏng {LEVERAGE}×"
+                    continue
             funding_snapshot = await asyncio.wait_for(adapter.fetch_funding(signal.symbol), timeout=2.0)
             if not funding_snapshot or not funding_snapshot.next_funding_time:
                 self.cross.reason = "Thiếu rate/lịch funding MEXC mới; bỏ qua entry giả lập"
@@ -1974,6 +1979,7 @@ class TradingPlatform:
             "news_allow_trade": btc_dec.allow_trade,
             "news_reason_vi": btc_dec.summary_line_vi,
             "scanned_count": len(self.recent_sniper_scan_log),
+            "configured_symbol_count": len(self.hot_money.get_active_universe(self.config.env.sniper_symbol_list)),
             "top_candidates": ranked_scans[:6],
             "top_arb": top_arb,
         }
@@ -2059,7 +2065,7 @@ class TradingPlatform:
         sem = asyncio.Semaphore(4)
         while True:
             try:
-                syms = self.config.env.sniper_symbol_list[:24]
+                syms = self.config.env.sniper_symbol_list[:40]
                 now_ts = datetime.now(timezone.utc).timestamp()
                 async with httpx.AsyncClient(timeout=httpx.Timeout(3.5)) as client:
                     async def _fetch_one(sym: str) -> None:
@@ -2155,7 +2161,8 @@ class TradingPlatform:
             await self.run_manual_sniper_scan_once(prefer_live=True, dispatch_telegram=False)
         rows = self.recent_sniper_scan_log
         if not rows:
-            return "Chưa có dữ liệu quét. Gõ /scan để AI soi ngay 22 cặp!"
+            count = len(self.hot_money.get_active_universe(self.config.env.sniper_symbol_list))
+            return f"Chưa có dữ liệu quét. Gõ /scan để AI soi ngay {count} cặp!"
         watch = [r for r in rows if r.get("decision_action") in ("CHỐT A+", "QUAN SÁT")]
         target = watch[:6] if watch else rows[:6]
         lines = ["👀 SỔ GIẢI TRÌNH QUAN SÁT (VÌ SAO CHƯA VÀO):"]

@@ -155,6 +155,7 @@ class CCXTExchangeAdapter(ExchangeAdapter):
                 "risk_increment_volume": float(info.get("riskIncrVol") or 0.0),
                 "risk_increment_mmr": float(info.get("riskIncrMmr") or 0.0),
                 "contract_size": float(market.get("contractSize") or info["contractSize"]),
+                "max_leverage": float(info.get("maxLeverage") or 0.0),
             }
             if (not all(math.isfinite(value) and value >= 0 for value in vals.values())
                     or vals["maintenance_margin_rate"] >= 1 or vals["contract_size"] <= 0):

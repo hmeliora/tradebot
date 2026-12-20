@@ -420,7 +420,7 @@ class AIAdvisor:
             else:
                 stance = "ĐỨNG NGOÀI"
                 summary = (
-                    f"BTC đi ngang (z={btc_z:+.2f}, ${btc_px:,.0f}), toàn bộ 22 cặp chưa hình thành điểm nổ A+ (≥80đ). "
+                    f"BTC đi ngang (z={btc_z:+.2f}, ${btc_px:,.0f}), các cặp đang theo dõi chưa hình thành điểm nổ A+ (≥80đ). "
                     "Tiếp tục quan sát, bảo toàn vốn."
                 )
 
@@ -453,7 +453,7 @@ class AIAdvisor:
         }
 
     async def run_tactical_market_pulse(self, snapshot: Dict[str, object]) -> Dict[str, object]:
-        """Run 1 compact LLM call (every 10 min) summarizing 22 pairs + macro; strictly advisory, never places orders."""
+        """Run 1 compact LLM call (every 10 min) summarizing tracked pairs + macro; strictly advisory, never places orders."""
         fallback = self._build_quant_local_pulse(snapshot)
         if not self.is_available:
             return fallback
@@ -492,7 +492,7 @@ class AIAdvisor:
             f"Chay60s=${float(snapshot.get('liq_60s_usd', 0) or 0):,.0f}\n"
             f"TinTuc: allow={snapshot.get('news_allow_trade', True)} ({snapshot.get('news_reason_vi', 'Sạch')})\n"
             f"TopArb: {arb_txt}\n"
-            f"TopCapDangSoi ({snapshot.get('scanned_count', 0)}/22):\n"
+            f"TopCapDangSoi ({snapshot.get('scanned_count', 0)}/{snapshot.get('configured_symbol_count', '—')}):\n"
             + ("\n".join(cand_lines) if cand_lines else "- Chưa có cặp nào nổi bật")
         )
 

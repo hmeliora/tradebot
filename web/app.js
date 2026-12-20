@@ -2757,9 +2757,9 @@ class AgentNeuralMeshEngine {
       const sniperDefs = [
         {
           id: "UNIVERSE", label: "QUANT MATRIX", code: "Q", nx: 0.055, ny: 0.48, stage: 0,
-          vote: "YES", score: 0.98, weight: 1.0, role: "Ma trận lượng tử đa khung 22×4",
+          vote: "YES", score: 0.98, weight: 1.0, role: "Ma trận lượng tử đa khung theo universe",
           shortTask: `${curSym.replace("/USDT", "")} · ${curTf}`,
-          reason: `Đang quét lượng tử ${curSym} (${curTf} · ${formatTfBiasCompact(curItem?.tf_bias)}) · Đã đồng bộ ${scanLog.length}/22 cặp thời gian thực.`,
+          reason: `Đang quét lượng tử ${curSym} (${curTf} · ${formatTfBiasCompact(curItem?.tf_bias)}) · Đã đồng bộ ${scanLog.length}/${Number(curItem?.total || 28)} cặp thời gian thực.`,
         },
         {
           id: "SCAN", label: "SFP/FLUSH α1", code: "α1", nx: 0.205, ny: 0.16, stage: 1,
@@ -6066,7 +6066,7 @@ function renderSniperDeck() {
   aLeft.appendChild(el("div", "lr-meta mono", `${curBias} · ${curObi}`));
   const aRight = el("div", "lr-right mono");
   aRight.appendChild(el("div", "lr-apr", curItem && curItem.price ? `$${fmtPx(curItem.price)}` : "TRỰC TIẾP"));
-  aRight.appendChild(el("div", "lr-sub", `${scanLog.length}/${symbols.length || 22} cặp`));
+  aRight.appendChild(el("div", "lr-sub", `${scanLog.length}/${symbols.length || 28} cặp`));
   activeCard.appendChild(aLeft);
   activeCard.appendChild(aRight);
   activeCard.addEventListener("click", () => {
@@ -6104,7 +6104,7 @@ function renderSniperDeck() {
     $("sn-detail-sub").textContent = "Bấm vào kèo ≥70đ bên trái để xem Biểu đồ + Vị trí Vào/TP/SL + Lý do chi tiết";
     $("sn-detail-lev").textContent = "≥70đ / A+";
     detailHost.appendChild(
-      el("div", "empty-msg", "Đang chờ lượt quét đầu tiên để giải trình chi tiết 22 cặp coin...")
+      el("div", "empty-msg", "Đang chờ lượt quét đầu tiên để giải trình chi tiết các cặp coin đang theo dõi...")
     );
   } else if (sel) {
     const score = Math.round(Number(sel.confluence_score || 0));
