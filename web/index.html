@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
     rel="stylesheet" />
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-  <link rel="stylesheet" href="/static/styles.css?v=72" />
+  <link rel="stylesheet" href="/static/styles.css?v=73" />
   <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
     defer onerror="var s=document.createElement('script');s.src='https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js';document.head.appendChild(s);"></script>
 </head>
@@ -534,27 +534,6 @@
           <span id="sniper-quota-pill" class="lux-pill mono">100% ≥70đ · TELE</span>
         </div>
         <div class="exec-body">
-          <section class="sniper-iso-banner mono">
-            <strong>VÍ GIẢ LẬP · MEXC CROSS 50×</strong>
-            <div>100 USDT ban đầu · 1 vị thế 1.000 USDT · Ký quỹ 20</div>
-            <div>TP +50% / SL −150% ROE · Giá +1% / −3% theo hướng lệnh</div>
-            <div>Tự nạp 100 USDT khi ví còn thiếu ký quỹ 20 USDT và phí cho lệnh tiếp theo</div>
-            <div id="cross-wallet">Đang tải ví…</div>
-            <div id="cross-position"></div>
-            <div id="cross-result"></div>
-            <div id="cross-total-return"></div>
-            <details><summary>Hiệu quả từng bài và giả định</summary>
-              <div id="cross-setups"></div>
-              <div>Ròng lũy kế cộng toàn bộ nhật ký cũ và mới. Lãi/lỗ gộp, phí, thanh lý và funding chi tiết được cộng từ ngày nâng cấp vì bản ghi cũ chỉ lưu lãi/lỗ ròng.</div>
-              <div>Định giá bằng VWAP sổ lệnh, lấy mẫu mỗi 2 giây. Mô phỏng 1 vị thế, MMR và risk tier lấy từ thông tin hợp đồng MEXC; thanh lý kích hoạt theo fair/mark price. Phí thanh lý chưa được tính; funding lấy theo API MEXC tại thời điểm mở và cập nhật ở kỳ settlement. Mọi lần nạp lại đều là USDT mô phỏng.</div>
-              <div>Tắt mở mới vẫn theo dõi lệnh đang giữ khi máy chủ chạy.</div>
-            </details>
-            <button type="button" class="btn-main" id="cross-switch" disabled>Bật giả lập</button>
-          </section>
-          <div id="sniper-abstention-banner" class="sniper-iso-banner mono">
-            🤖 TỰ ĐỘNG 24/7: Bắn Telegram kèo sạch ≥70đ (Hạng A / A+) · Không chắc tự đứng ngoài.
-          </div>
-
           <section class="sniper-signal-context mono" aria-label="Điểm tín hiệu và tâm lý thị trường">
             <div class="sniper-context-head">
               <strong id="sniper-context-symbol">TÍN HIỆU GIAO DỊCH · ĐANG CHỜ QUÉT</strong>
@@ -595,6 +574,26 @@
               </div>
             </div>
           </section>
+          <section class="sniper-iso-banner mono">
+            <strong>VÍ GIẢ LẬP · MEXC CROSS 50×</strong>
+            <div>100 USDT ban đầu · 1 vị thế 1.000 USDT · Ký quỹ 20</div>
+            <div>TP +50% / SL −150% ROE · Giá +1% / −3% theo hướng lệnh</div>
+            <div>Tự nạp 100 USDT khi ví còn thiếu ký quỹ 20 USDT và phí cho lệnh tiếp theo</div>
+            <div id="cross-wallet">Đang tải ví…</div>
+            <div id="cross-position"></div>
+            <div id="cross-result"></div>
+            <div id="cross-total-return"></div>
+            <details><summary>Hiệu quả từng bài và giả định</summary>
+              <div id="cross-setups"></div>
+              <div>Ròng lũy kế cộng toàn bộ nhật ký cũ và mới. Lãi/lỗ gộp, phí, thanh lý và funding chi tiết được cộng từ ngày nâng cấp vì bản ghi cũ chỉ lưu lãi/lỗ ròng.</div>
+              <div>Định giá bằng VWAP sổ lệnh, lấy mẫu mỗi 2 giây. Mô phỏng 1 vị thế, MMR và risk tier lấy từ thông tin hợp đồng MEXC; thanh lý kích hoạt theo fair/mark price. Phí thanh lý chưa được tính; funding lấy theo API MEXC tại thời điểm mở và cập nhật ở kỳ settlement. Mọi lần nạp lại đều là USDT mô phỏng.</div>
+              <div>Tắt mở mới vẫn theo dõi lệnh đang giữ khi máy chủ chạy.</div>
+            </details>
+            <button type="button" class="btn-main" id="cross-switch" disabled>Bật giả lập</button>
+          </section>
+          <div id="sniper-abstention-banner" class="sniper-iso-banner mono">
+            🤖 TỰ ĐỘNG 24/7: Bắn Telegram kèo sạch ≥70đ (Hạng A / A+) · Không chắc tự đứng ngoài.
+          </div>
 
           <div class="kv-grid mono">
             <div><span>Lần quét cuối</span><strong id="sniper-last-scan">—</strong></div>
@@ -934,7 +933,7 @@
     </div>
   </section>
 
-  <script type="module" src="/static/app.js?v=85"></script>
+  <script type="module" src="/static/app.js?v=86"></script>
 </body>
 
 </html>
