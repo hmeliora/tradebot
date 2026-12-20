@@ -72,8 +72,8 @@
         <button id="btn-theme-toggle" class="lux-btn lux-btn-quantum" type="button"
           title="Chuyển Nền Tối 3D ↔ Nền Trắng">☀ Nền Trắng</button>
         <button id="btn-open-report" class="lux-btn lux-btn-report" type="button"
-          title="Mở Màn Hình Báo Cáo Tỷ Lệ Thắng Vĩnh Viễn (16 chiến lược · Bất tử qua dọn DB 5 ngày)">
-          📊 Báo Cáo
+          title="Xem riêng sổ v8.0">
+          📊 Sổ cũ v8.0
         </button>
         <button id="btn-open-drawer" class="lux-btn lux-btn-setup" type="button">
           ⚙ Cài Đặt <span id="drawer-pos-pill" class="mini-count mono">0</span>
@@ -347,7 +347,7 @@
       <section id="sniper-abstention-banner" class="sniper-iso-banner mono sniper-neural-status" aria-label="Trạng thái Sniper tự động">
         <div class="sniper-neural-status-head">
           <strong>TRẠNG THÁI SNIPER TỰ ĐỘNG</strong>
-          <span>NGƯỠNG A 70Đ CHO PHIẾU TAY · A+ 80Đ CHO CROSSPAPER VÀ AI PHẢN BIỆN</span>
+          <span>BINANCE → MEXC · AI PHẢN BIỆN SAU KHI GỬI</span>
         </div>
         <div id="sniper-abstention-summary">Đang tải trạng thái Sniper…</div>
       </section>
@@ -394,7 +394,7 @@
           <span class="sniper-context-kicker">SNIPER · M1 / M3 / M5</span>
           <strong id="sniper-context-symbol">ĐANG CHỜ QUÉT</strong>
         </div>
-        <span class="sniper-context-threshold"><i></i>A ≥70 · PHIẾU TAY</span>
+        <span class="sniper-context-threshold"><i></i>PHIẾU TAY</span>
       </div>
       <div class="sniper-context-main">
         <div class="sniper-score-wrap">
@@ -425,13 +425,18 @@
         </div>
         <div class="sniper-context-side">
           <div class="sniper-timeframe-block">
-            <div class="sniper-context-section-title">XU HƯỚNG ĐA KHUNG</div>
+            <div class="sniper-context-section-title">BỐI CẢNH KHUNG LỚN</div>
+            <div id="sniper-phase-context" class="mono">H1 — · M15 —</div>
+            <div class="sniper-context-section-title" id="sniper-entry-title">KHUNG VÀO LỆNH</div>
+            <div id="sniper-counter-watch" class="sniper-iso-banner hidden"></div>
             <div class="sniper-timeframe-grid">
               <div><span>M1</span><strong id="sniper-trend-m1">—</strong></div>
               <div><span>M3</span><strong id="sniper-trend-m3">—</strong></div>
               <div><span>M5</span><strong id="sniper-trend-m5">—</strong></div>
             </div>
           </div>
+          <div id="sniper-v9-phase" hidden></div>
+          <div id="sniper-components" title="Điểm thành phần theo thang 100. Dấu gạch ngang nghĩa là chưa đủ dữ liệu."></div>
           <div class="sniper-fng-card">
             <div class="sniper-fng-head">
               <strong><span class="sniper-fng-icon">◉</span> FEAR &amp; GREED <small>BTC</small></strong>
@@ -574,13 +579,13 @@
       <article class="card panel-col">
         <div class="col-head">
           <div>
-            <h2 class="col-title">Sổ Kèo ≥70đ · A+ · S-Tier (17 Setup · Lưu 5 Ngày)</h2>
-            <span id="sniper-list-sub" class="col-sub mono">0 kèo ≥70đ đã lưu</span>
+            <h2 class="col-title">Sổ tín hiệu · 19 setup</h2>
+            <span id="sniper-list-sub" class="col-sub mono">Chưa có tín hiệu</span>
           </div>
           <span id="sniper-status-pill" class="lux-pill pill-warn mono">ĐANG TẮT</span>
         </div>
         <div id="sniper-signal-list" class="col-scroll">
-          <div class="empty-msg">AI đang quét 16 bài Quant V4.0 và News Reaction M1 — mọi kèo ≥70đ sẽ tự lưu tại đây &amp; bắn Telegram...</div>
+          <div class="empty-msg">Đang chờ nến đóng để đánh giá 19 setup.</div>
         </div>
       </article>
 
@@ -594,7 +599,7 @@
           <span id="sn-detail-lev" class="lux-pill mono">BẨY AN TOÀN</span>
         </div>
         <div id="sniper-detail-body" class="col-scroll padded">
-          <div class="empty-msg">Kèo từ 70 điểm có thể vào phiếu sau kiểm tra entry; AI Bull vs Bear và CrossPaper vẫn yêu cầu A+ từ 80 điểm.</div>
+          <div class="empty-msg">Gửi từng kèo hợp lệ vượt ngưỡng Telegram. Ví Algorithm xét từ 80 điểm.</div>
         </div>
       </article>
 
@@ -602,31 +607,51 @@
         <div class="col-head">
           <div>
             <h2 class="col-title">Trạng Thái Sniper Tự Động</h2>
-            <span class="col-sub mono">16 Quant + News Reaction · Cross 50× · TP +100% ROE chốt 100% · SL −300% ROE</span>
+            <span class="col-sub mono">19 setup · M1 / M3 / M5 · Thoát theo cấu trúc</span>
           </div>
-          <span id="sniper-quota-pill" class="lux-pill mono">100% ≥70đ · TELE</span>
+          <span id="sniper-quota-pill" class="lux-pill mono">TELEGRAM</span>
         </div>
         <div class="exec-body">
           <section class="sniper-iso-banner mono">
-            <strong>VÍ GIẢ LẬP · MEXC CROSS 50×</strong>
-            <div>100 USDT ban đầu · 1 vị thế 1.000 USDT · Ký quỹ 20</div>
-            <div>TP +100% / SL −300% ROE · Giá +2% / −6% theo hướng lệnh</div>
-            <div>Tự nạp 100 USDT khi ví còn thiếu ký quỹ 20 USDT và phí cho lệnh tiếp theo</div>
+            <strong>SNIPER 10.1 · VÍ MÔ PHỎNG</strong>
             <div id="cross-wallet">Đang tải ví…</div>
-            <div id="cross-position"></div>
-            <div id="cross-result"></div>
-            <div id="cross-total-return"></div>
-            <details><summary>Hiệu quả từng bài và giả định</summary>
-              <div id="cross-setups"></div>
-              <div>Ròng lũy kế cộng toàn bộ nhật ký cũ và mới. Lãi/lỗ gộp, phí, thanh lý và funding chi tiết được cộng từ ngày nâng cấp vì bản ghi cũ chỉ lưu lãi/lỗ ròng.</div>
-              <div>Định giá bằng VWAP sổ lệnh, lấy mẫu mỗi 2 giây. Mô phỏng 1 vị thế, MMR và risk tier lấy từ thông tin hợp đồng MEXC; thanh lý kích hoạt theo fair/mark price. Phí thanh lý chưa được tính; funding lấy theo API MEXC tại thời điểm mở và cập nhật ở kỳ settlement. Mọi lần nạp lại đều là USDT mô phỏng.</div>
-              <div>Tắt mở mới vẫn theo dõi lệnh đang giữ khi máy chủ chạy.</div>
+            <div id="sniper-portfolios"></div>
+            <div id="sniper-latency"></div>
+            <details class="v88-review">
+              <summary id="v9-reject-count">Nhật ký loại phiếu</summary>
+              <div class="v9-log" id="v9-rejected"></div>
+            </details>
+            <details class="v88-review">
+              <summary>Vị thế đã đóng gần đây</summary>
+              <p>MFE và MAE đo mức thuận lợi và bất lợi lớn nhất đã quan sát, theo đơn vị rủi ro R. Thiếu dữ liệu có thể làm sai lệch kết quả.</p>
+              <div class="v9-log" id="v9-closed"></div>
+            </details>
+            <details id="v88-settings" class="v88-review">
+              <summary>Phí MEXC Web/App và rủi ro</summary>
+              <label>Phí taker giả định mỗi chiều (bps) <input id="v9-default-taker" type="number" min="0.0001" max="99.9999" step="any" required></label>
+              <p>3,2 bps = 0,032% mỗi chiều. Sniper tính phí cả lúc vào và thoát. Có thể nhập phí riêng từng cặp bên dưới, mỗi cặp một dòng. Cặp chưa khai báo dùng mức giả định.</p>
+              <textarea id="v88-fees" rows="5" aria-label="Phí theo cặp" placeholder="SOL/USDT = …"></textarea>
+              <label>Rủi ro mỗi lệnh (10–20 USDT) <input id="v88-risk" type="number" min="10" max="20" step="0.1"></label>
+              <label>Telegram chỉ gửi khi điểm lớn hơn <input id="v88-threshold" type="number" min="0" max="100" step="0.1"></label>
+              <button type="button" id="v88-save" class="lux-btn-sm" disabled>Lưu cấu hình</button>
+              <div id="v88-config-note" aria-live="polite"></div>
+            </details>
+            <details class="v88-review">
+              <summary>Kiểm chứng V10.1 · Tổ hợp, phát lại và AI</summary>
+              <label>Từ ngày (giờ Việt Nam) <input type="date" id="v88-date"></label>
+              <button class="lux-btn-sm" type="button" id="v88-audit">Đánh giá</button>
+              <div id="v88-results" aria-live="polite">Để trống ngày để xem toàn bộ mẫu.</div>
+              <p>Chọn một phiếu bên trái rồi bấm “Phát lại” để đối chiếu quyết định trên dữ liệu đã lưu.</p>
+            </details>
+            <details><summary>Quy tắc ghi sổ</summary>
+              <p>Mỗi ví bắt đầu với 1.000 USDT. Khi hết vị thế và vốn còn tối đa 500 USDT, hệ thống nạp bù về 1.000. Lãi ròng đã loại tiền nạp.</p>
+              <p>Giá khớp mô phỏng theo độ sâu MEXC. Có thể bỏ lỡ biến động giữa hai lần lấy mẫu. Phí thanh lý chưa được tính.</p>
             </details>
             <button type="button" class="btn-main" id="cross-switch" disabled>Bật giả lập</button>
           </section>
           <div class="kv-grid mono">
             <div><span>Lần quét cuối</span><strong id="sniper-last-scan">—</strong></div>
-            <div><span>Win-Rate A+</span><strong id="sniper-scorecard-stat">Chưa có mẫu</strong></div>
+            <div><span>Telegram · Đã đóng</span><strong id="sniper-scorecard-stat">Chưa có mẫu</strong></div>
           </div>
 
           <div id="ai-pulse-card" class="ai-pulse-card mono">
@@ -651,7 +676,7 @@
 
           <div class="exec-btn-stack">
             <button id="btn-sniper-open-report" class="lux-btn-sm btn-accent" type="button"
-              title="Xem tỷ lệ thắng vĩnh viễn của 16 bài Quant + News Reaction, biểu đồ R & giờ vàng VN">📊 Xem Báo Cáo Tỷ Lệ Thắng Vĩnh Viễn</button>
+              title="Xem tỷ lệ thắng vĩnh viễn của 19 setup, biểu đồ R & giờ vàng VN">📊 Xem sổ cũ v8.0</button>
             <button id="btn-sniper-toggle" class="btn-main" type="button">⚡ Bật Kênh Sniper Tự Động</button>
           </div>
         </div>
@@ -855,7 +880,7 @@
 
     <div class="scm-body">
       <div class="scm-chart-pane">
-        <div id="scm-ind-legend" class="scm-ind-legend mono">Đang tải nến &amp; đường Entry / TP1 / TP2 / SL...</div>
+        <div id="scm-ind-legend" class="scm-ind-legend mono">Đang tải nến &amp; đường Entry / TP / SL...</div>
         <div id="scm-tv-host" class="scm-tv-host"></div>
       </div>
       <aside id="scm-sidebar" class="scm-sidebar"></aside>
@@ -870,8 +895,8 @@
     aria-label="Màn hình báo cáo tỷ lệ thắng vĩnh viễn">
     <header class="rep-head">
       <div class="rep-title-group">
-        <h2 class="rep-title mono">📊 BÁO CÁO TỶ LỆ THẮNG VĨNH VIỄN</h2>
-        <span id="rep-immortal-badge" class="lux-pill pill-pass mono">🔒 LƯU VĨNH VIỄN · BẤT TỬ QUA DỌN DB 5 NGÀY</span>
+        <h2 class="rep-title mono">📊 BÁO CÁO CŨ · V8.0</h2>
+        <span id="rep-immortal-badge" class="lux-pill pill-pass mono">Tách riêng khỏi 3 ví V10</span>
         <span id="rep-updated-at" class="rep-sub mono">Đang tải...</span>
       </div>
       <div class="rep-actions">
@@ -907,7 +932,7 @@
 
       <article class="rep-card">
         <div class="rep-card-head">
-          <h3 class="rep-card-title mono">🏆 TỶ LỆ THẮNG TỪNG CHIẾN LƯỢC (16 QUANT + NEWS REACTION)</h3>
+          <h3 class="rep-card-title mono">🏆 TỶ LỆ THẮNG TỪNG CHIẾN LƯỢC (19 SETUP)</h3>
           <span id="rep-setup-summary" class="rep-sub mono">—</span>
         </div>
         <div class="rep-table-wrap">

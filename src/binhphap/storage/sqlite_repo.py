@@ -132,7 +132,8 @@ class SQLiteRepository(StorageRepository):
                 CREATE INDEX IF NOT EXISTS idx_telemetry_ticket
                     ON trade_telemetry(ticket_id);
 
-                CREATE TABLE IF NOT EXISTS cross_paper_events (
+                -- Separate v8 tables keep v7 out of startup reconciliation, resets and pruning.
+                CREATE TABLE IF NOT EXISTS cross_paper_events_v8 (
                     version INTEGER PRIMARY KEY,
                     event TEXT UNIQUE NOT NULL,
                     payload TEXT NOT NULL
@@ -172,6 +173,22 @@ class SQLiteRepository(StorageRepository):
                 CREATE INDEX IF NOT EXISTS idx_l2_captured_at
                     ON l2_microstructure_snapshots(captured_at);
 
+                CREATE TABLE IF NOT EXISTS orderflow_event_archive_v1 (
+                    event_id TEXT PRIMARY KEY,
+                    captured_at TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    exchange TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    price REAL NOT NULL,
+                    notional_usd REAL NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_orderflow_archive_time
+                    ON orderflow_event_archive_v1(captured_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_orderflow_archive_symbol_time
+                    ON orderflow_event_archive_v1(symbol, captured_at DESC);
+
                 CREATE TABLE IF NOT EXISTS pending_orders (
                     order_id TEXT PRIMARY KEY,
                     status TEXT NOT NULL,
@@ -182,7 +199,7 @@ class SQLiteRepository(StorageRepository):
                 CREATE INDEX IF NOT EXISTS idx_pending_orders_status
                     ON pending_orders(status, created_at DESC);
 
-                CREATE TABLE IF NOT EXISTS sniper_signals (
+                CREATE TABLE IF NOT EXISTS sniper_signals_v8 (
                     signal_id TEXT PRIMARY KEY,
                     symbol TEXT NOT NULL,
                     setup_name TEXT NOT NULL,
@@ -193,13 +210,13 @@ class SQLiteRepository(StorageRepository):
                     created_at TEXT NOT NULL,
                     payload_json TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_sniper_signals_created
-                    ON sniper_signals(created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_sniper_signals_dedup
-                    ON sniper_signals(symbol, setup_name, side, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_sniper_signals_v8_created
+                    ON sniper_signals_v8(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_sniper_signals_v8_dedup
+                    ON sniper_signals_v8(symbol, setup_name, side, created_at DESC);
 
                 -- PERMANENT IMMORTAL WIN-RATE LEDGER (NEVER PRUNED BY 5-DAY DB CLEANUP!)
-                CREATE TABLE IF NOT EXISTS sniper_outcomes_ledger (
+                CREATE TABLE IF NOT EXISTS sniper_outcomes_ledger_v8 (
                     signal_id TEXT PRIMARY KEY,
                     symbol TEXT NOT NULL,
                     setup_name TEXT NOT NULL,
@@ -220,37 +237,21 @@ class SQLiteRepository(StorageRepository):
                     estimated_roe_pct REAL,
                     confluent_setups_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
-                    resolved_at TEXT
+                    resolved_at TEXT,
+                    ttl_seconds INTEGER NOT NULL DEFAULT 120,
+                    strategy_version TEXT NOT NULL DEFAULT 'legacy',
+                    exchange TEXT NOT NULL DEFAULT '',
+                    cost_bps REAL,
+                    cost_source TEXT GENERATED ALWAYS AS (
+                        CASE WHEN cost_bps IS NULL THEN 'FEE_ASSUMED_FALLBACK' ELSE 'COST_BPS_ESTIMATE' END
+                    ) VIRTUAL
                 );
-                CREATE INDEX IF NOT EXISTS idx_outcomes_ledger_created
-                    ON sniper_outcomes_ledger(created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_outcomes_ledger_setup
-                    ON sniper_outcomes_ledger(setup_name, status);
+                CREATE INDEX IF NOT EXISTS idx_outcomes_ledger_v8_created
+                    ON sniper_outcomes_ledger_v8(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_outcomes_ledger_v8_setup
+                    ON sniper_outcomes_ledger_v8(setup_name, status);
                 """
             )
-            # Additive migration: preserve old prices, outcomes and unknown versions.
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(sniper_outcomes_ledger)")}
-            metadata_migration = "ttl_seconds" not in columns
-            for name, declaration in (
-                ("ttl_seconds", "INTEGER NOT NULL DEFAULT 120"),
-                ("cost_bps", "REAL"),
-                ("strategy_version", "TEXT NOT NULL DEFAULT 'legacy'"),
-                ("exchange", "TEXT NOT NULL DEFAULT ''"),
-            ):
-                if name not in columns:
-                    conn.execute(f"ALTER TABLE sniper_outcomes_ledger ADD COLUMN {name} {declaration}")
-            if metadata_migration:
-                for row in conn.execute("SELECT signal_id, payload_json FROM sniper_signals").fetchall():
-                    try:
-                        metadata = json.loads(row["payload_json"])
-                        ttl = max(30, min(600, int(metadata.get("ttl_seconds") or 120)))
-                    except (ValueError, TypeError, AttributeError):
-                        continue
-                    conn.execute(
-                        "UPDATE sniper_outcomes_ledger SET ttl_seconds = ?, strategy_version = ?, exchange = ? WHERE signal_id = ?",
-                        (ttl, str(metadata.get("strategy_version") or "legacy"),
-                         str(metadata.get("exchange") or ""), row["signal_id"]),
-                    )
             conn.commit()
 
     def close(self) -> None:
@@ -506,14 +507,14 @@ class SQLiteRepository(StorageRepository):
     def cross_latest(self):
         with self._lock:
             row = self._get_conn().execute(
-                "SELECT payload FROM cross_paper_events ORDER BY version DESC LIMIT 1"
+                "SELECT payload FROM cross_paper_events_v8 ORDER BY version DESC LIMIT 1"
             ).fetchone()
             return json.loads(row[0]) if row else None
 
     def cross_append(self, event, state):
         with self._lock, self._get_conn() as conn:
             result = conn.execute(
-                "INSERT OR IGNORE INTO cross_paper_events(version,event,payload) VALUES (?,?,?)",
+                "INSERT OR IGNORE INTO cross_paper_events_v8(version,event,payload) VALUES (?,?,?)",
                 (state["version"], event, json.dumps(state, allow_nan=False)),
             )
             return result.rowcount == 1
@@ -627,6 +628,113 @@ class SQLiteRepository(StorageRepository):
             conn.commit()
             return int(cur.rowcount if cur.rowcount is not None and cur.rowcount > 0 else 0)
 
+    def save_orderflow_events(self, rows: List[Dict[str, object]]) -> int:
+        """Persist deduplicated institutional sweeps and liquidation prints for later review."""
+        if not rows:
+            return 0
+        with self._lock:
+            conn = self._get_conn()
+            values = []
+            for row in rows:
+                payload = dict(row.get("payload") or {})
+                values.append(
+                    (
+                        str(row["event_id"]),
+                        str(row["captured_at"]),
+                        str(row["event_type"]),
+                        str(row["exchange"]),
+                        str(row["symbol"]),
+                        str(row["side"]),
+                        float(row.get("price") or 0.0),
+                        float(row.get("notional_usd") or 0.0),
+                        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    )
+                )
+            conn.executemany(
+                """
+                INSERT INTO orderflow_event_archive_v1 (
+                    event_id, captured_at, event_type, exchange, symbol, side,
+                    price, notional_usd, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(event_id) DO UPDATE SET
+                    captured_at = excluded.captured_at,
+                    price = excluded.price,
+                    notional_usd = excluded.notional_usd,
+                    payload_json = excluded.payload_json
+                WHERE orderflow_event_archive_v1.price != excluded.price
+                   OR orderflow_event_archive_v1.notional_usd != excluded.notional_usd
+                   OR orderflow_event_archive_v1.payload_json != excluded.payload_json
+                """,
+                values,
+            )
+            conn.commit()
+            return len(values)
+
+    def list_orderflow_events(
+        self,
+        symbol: Optional[str] = None,
+        since: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, object]]:
+        """Read newest archived events, optionally filtered by symbol and cutoff timestamp."""
+        clauses: List[str] = []
+        params: List[object] = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper().strip())
+        if since:
+            clauses.append("captured_at >= ?")
+            params.append(since)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(500, int(limit))))
+        with self._lock:
+            conn = self._get_conn()
+            rows = conn.execute(
+                f"""
+                SELECT event_id, captured_at, event_type, exchange, symbol, side,
+                       price, notional_usd, payload_json
+                FROM orderflow_event_archive_v1
+                {where}
+                ORDER BY captured_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+            out: List[Dict[str, object]] = []
+            for row in rows:
+                item = dict(row)
+                try:
+                    item["payload"] = json.loads(str(item.pop("payload_json") or "{}"))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    item["payload"] = {}
+                out.append(item)
+            return out
+
+    def prune_orderflow_events(self, retention_days: int = 30, max_rows: int = 100000) -> int:
+        """Bound archive growth by age and row count; keep the freshest event rows."""
+        cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retention_days)))).isoformat()
+        cap = max(1000, int(max_rows))
+        with self._lock:
+            conn = self._get_conn()
+            cur = conn.execute(
+                "DELETE FROM orderflow_event_archive_v1 WHERE captured_at < ?",
+                (cutoff_iso,),
+            )
+            deleted = max(0, int(cur.rowcount or 0))
+            cur = conn.execute(
+                """
+                DELETE FROM orderflow_event_archive_v1
+                WHERE event_id NOT IN (
+                    SELECT event_id FROM orderflow_event_archive_v1
+                    ORDER BY captured_at DESC LIMIT ?
+                )
+                """,
+                (cap,),
+            )
+            deleted += max(0, int(cur.rowcount or 0))
+            conn.commit()
+            return deleted
+
     def prune_operational_tables(
         self, max_audit_rows: int = 2000, max_ticket_rows: int = 1000
     ) -> Dict[str, int]:
@@ -679,8 +787,8 @@ class SQLiteRepository(StorageRepository):
                 "reflection_memories": _cnt("SELECT COUNT(*) FROM reflection_memories"),
                 "positions": _cnt("SELECT COUNT(*) FROM positions"),
                 "pending_orders": _cnt("SELECT COUNT(*) FROM pending_orders"),
-                "sniper_signals": _cnt("SELECT COUNT(*) FROM sniper_signals"),
-                "sniper_outcomes_ledger": _cnt("SELECT COUNT(*) FROM sniper_outcomes_ledger"),
+                "sniper_signals": _cnt("SELECT COUNT(*) FROM sniper_signals_v8"),
+                "sniper_outcomes_ledger": _cnt("SELECT COUNT(*) FROM sniper_outcomes_ledger_v8"),
             }
         size_bytes = 0
         if str(self._db_path) != ":memory:":
@@ -820,10 +928,10 @@ class SQLiteRepository(StorageRepository):
             # 8. Keep >=70pt Sniper journal for `sniper_retention_days` (default 5 days), then prune expired
             c_snp = conn.execute(
                 """
-                DELETE FROM sniper_signals
+                DELETE FROM sniper_signals_v8
                 WHERE created_at < ?
                    OR signal_id NOT IN (
-                       SELECT signal_id FROM sniper_signals
+                       SELECT signal_id FROM sniper_signals_v8
                        ORDER BY created_at DESC
                        LIMIT 2000
                    )
@@ -976,7 +1084,7 @@ class SQLiteRepository(StorageRepository):
                 recent_candidates = conn.execute(
                     """
                     SELECT signal_id, confluence_score, created_at, payload_json
-                    FROM sniper_signals
+                    FROM sniper_signals_v8
                     WHERE symbol = ? AND setup_name = ? AND side = ?
                     ORDER BY created_at DESC
                     LIMIT 8
@@ -1018,7 +1126,7 @@ class SQLiteRepository(StorageRepository):
                         payload["telegram_sent"] = merged_sent
                         conn.execute(
                             """
-                            UPDATE sniper_signals
+                            UPDATE sniper_signals_v8
                             SET timeframe = ?, confluence_score = ?, grade = ?, created_at = ?, payload_json = ?
                             WHERE signal_id = ?
                             """,
@@ -1029,7 +1137,7 @@ class SQLiteRepository(StorageRepository):
                     elif now_sent and not was_sent:
                         prev_payload["telegram_sent"] = True
                         conn.execute(
-                            "UPDATE sniper_signals SET payload_json = ? WHERE signal_id = ?",
+                            "UPDATE sniper_signals_v8 SET payload_json = ? WHERE signal_id = ?",
                             (json.dumps(prev_payload, ensure_ascii=False), prev_id),
                         )
                         conn.commit()
@@ -1037,7 +1145,7 @@ class SQLiteRepository(StorageRepository):
 
             conn.execute(
                 """
-                INSERT INTO sniper_signals (
+                INSERT INTO sniper_signals_v8 (
                     signal_id, symbol, setup_name, side, timeframe,
                     confluence_score, grade, created_at, payload_json
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1071,7 +1179,7 @@ class SQLiteRepository(StorageRepository):
             return False
         with self._lock:
             row = self._get_conn().execute(
-                "SELECT payload_json FROM sniper_signals WHERE signal_id = ?",
+                "SELECT payload_json FROM sniper_signals_v8 WHERE signal_id = ?",
                 (sig_id,),
             ).fetchone()
             if not row:
@@ -1082,6 +1190,22 @@ class SQLiteRepository(StorageRepository):
             except Exception:
                 return False
 
+    def block_conflicting_retries(self, directions) -> None:
+        """Veto unsent tickets across later waves and restarts without changing outcomes."""
+        if not directions:
+            return
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                conn.executemany(
+                    """UPDATE sniper_signals_v8
+                       SET payload_json = json_set(payload_json, '$.retry_blocked', 'DIRECTION_CONFLICT')
+                       WHERE symbol = ? AND side = ? AND created_at >= ?
+                         AND COALESCE(json_extract(payload_json, '$.telegram_sent'), 0) = 0""",
+                    [(symbol, side, cutoff) for symbol, side in directions],
+                )
+
     def mark_sniper_signal_telegram_sent(self, signal_id: str) -> bool:
         """Atomically persist telegram_sent=True after confirmed Telegram Bot API delivery."""
         sig_id = str(signal_id or "").strip()
@@ -1090,7 +1214,7 @@ class SQLiteRepository(StorageRepository):
         with self._lock:
             conn = self._get_conn()
             row = conn.execute(
-                "SELECT payload_json FROM sniper_signals WHERE signal_id = ?",
+                "SELECT payload_json FROM sniper_signals_v8 WHERE signal_id = ?",
                 (sig_id,),
             ).fetchone()
             if not row:
@@ -1105,7 +1229,7 @@ class SQLiteRepository(StorageRepository):
                 return True
             payload["telegram_sent"] = True
             conn.execute(
-                "UPDATE sniper_signals SET payload_json = ? WHERE signal_id = ?",
+                "UPDATE sniper_signals_v8 SET payload_json = ? WHERE signal_id = ?",
                 (json.dumps(payload, ensure_ascii=False), sig_id),
             )
             conn.commit()
@@ -1117,7 +1241,7 @@ class SQLiteRepository(StorageRepository):
         with self._lock:
             conn = self._get_conn()
             cur = conn.execute(
-                "DELETE FROM sniper_signals WHERE created_at < ?",
+                "DELETE FROM sniper_signals_v8 WHERE created_at < ?",
                 (cutoff,),
             )
             conn.commit()
@@ -1130,14 +1254,14 @@ class SQLiteRepository(StorageRepository):
         realized_r: Optional[float] = None,
         resolved_at: Optional[str] = None,
     ) -> bool:
-        """Persist auto-graded TP1/TP2/SL/TIME_EXIT/UNFILLED outcome directly into sniper_signals."""
+        """Persist auto-graded TP1/TP2/SL/TIME_EXIT/UNFILLED outcome directly into sniper_signals_v8."""
         sid = str(signal_id or "").strip()
         if not sid:
             return False
         with self._lock:
             conn = self._get_conn()
             row = conn.execute(
-                "SELECT payload_json FROM sniper_signals WHERE signal_id = ?",
+                "SELECT payload_json FROM sniper_signals_v8 WHERE signal_id = ?",
                 (sid,),
             ).fetchone()
             if row is None:
@@ -1153,7 +1277,7 @@ class SQLiteRepository(StorageRepository):
             if resolved_at:
                 payload["resolved_at"] = str(resolved_at)
             conn.execute(
-                "UPDATE sniper_signals SET payload_json = ? WHERE signal_id = ?",
+                "UPDATE sniper_signals_v8 SET payload_json = ? WHERE signal_id = ?",
                 (json.dumps(payload, ensure_ascii=False), sid),
             )
             self._upsert_permanent_ledger_row(conn, payload)
@@ -1172,7 +1296,7 @@ class SQLiteRepository(StorageRepository):
                 cutoff = (datetime.now(timezone.utc) - timedelta(days=int(max_age_days))).isoformat()
                 rows = conn.execute(
                     """
-                    SELECT payload_json FROM sniper_signals
+                    SELECT payload_json FROM sniper_signals_v8
                     WHERE confluence_score >= ? AND created_at >= ?
                     ORDER BY created_at DESC
                     LIMIT ?
@@ -1182,7 +1306,7 @@ class SQLiteRepository(StorageRepository):
             else:
                 rows = conn.execute(
                     """
-                    SELECT payload_json FROM sniper_signals
+                    SELECT payload_json FROM sniper_signals_v8
                     WHERE confluence_score >= ?
                     ORDER BY created_at DESC
                     LIMIT ?
@@ -1244,7 +1368,7 @@ class SQLiteRepository(StorageRepository):
         resolved_iso = _norm_utc_iso(data.get("resolved_at"), fallback_now=False)
         conn.execute(
             """
-            INSERT INTO sniper_outcomes_ledger (
+            INSERT INTO sniper_outcomes_ledger_v8 (
                 signal_id, symbol, setup_name, timeframe, side, grade, confluence_score,
                 entry_mid, stop_loss, tp1, tp2, tp1_close_pct, suggested_leverage,
                 sl_distance_pct, time_exit_minutes, status, realized_r, estimated_roe_pct,
@@ -1253,18 +1377,18 @@ class SQLiteRepository(StorageRepository):
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(signal_id) DO UPDATE SET
                 grade = excluded.grade,
-                confluence_score = MAX(sniper_outcomes_ledger.confluence_score, excluded.confluence_score),
+                confluence_score = MAX(sniper_outcomes_ledger_v8.confluence_score, excluded.confluence_score),
                 status = CASE
                     WHEN excluded.status != 'PENDING' THEN excluded.status
-                    ELSE sniper_outcomes_ledger.status
+                    ELSE sniper_outcomes_ledger_v8.status
                 END,
-                realized_r = COALESCE(excluded.realized_r, sniper_outcomes_ledger.realized_r),
-                estimated_roe_pct = COALESCE(excluded.estimated_roe_pct, sniper_outcomes_ledger.estimated_roe_pct),
+                realized_r = COALESCE(excluded.realized_r, sniper_outcomes_ledger_v8.realized_r),
+                estimated_roe_pct = COALESCE(excluded.estimated_roe_pct, sniper_outcomes_ledger_v8.estimated_roe_pct),
                 confluent_setups_json = CASE
                     WHEN length(excluded.confluent_setups_json) > 2 THEN excluded.confluent_setups_json
-                    ELSE sniper_outcomes_ledger.confluent_setups_json
+                    ELSE sniper_outcomes_ledger_v8.confluent_setups_json
                 END,
-                resolved_at = COALESCE(excluded.resolved_at, sniper_outcomes_ledger.resolved_at)
+                resolved_at = COALESCE(excluded.resolved_at, sniper_outcomes_ledger_v8.resolved_at)
             """,
             (
                 sig_id,
@@ -1301,8 +1425,8 @@ class SQLiteRepository(StorageRepository):
         removed_led = 0
         with self._lock:
             conn = self._get_conn()
-            # 1. Deduplicate sniper_outcomes_ledger (keep best resolved/highest score row per natural key)
-            led_rows = conn.execute("SELECT * FROM sniper_outcomes_ledger").fetchall()
+            # 1. Deduplicate sniper_outcomes_ledger_v8 (keep best resolved/highest score row per natural key)
+            led_rows = conn.execute("SELECT * FROM sniper_outcomes_ledger_v8").fetchall()
             best_led: Dict[tuple, Dict[str, Any]] = {}
             dup_led_ids: List[str] = []
             for r in led_rows:
@@ -1341,15 +1465,15 @@ class SQLiteRepository(StorageRepository):
                 norm_c = _norm_utc_iso(d.get("created_at"), fallback_now=False)
                 norm_r = _norm_utc_iso(d.get("resolved_at"), fallback_now=False)
                 if norm_c and norm_c != d.get("created_at"):
-                    conn.execute("UPDATE sniper_outcomes_ledger SET created_at = ? WHERE signal_id = ?", (norm_c, sid))
+                    conn.execute("UPDATE sniper_outcomes_ledger_v8 SET created_at = ? WHERE signal_id = ?", (norm_c, sid))
                 if norm_r and norm_r != d.get("resolved_at"):
-                    conn.execute("UPDATE sniper_outcomes_ledger SET resolved_at = ? WHERE signal_id = ?", (norm_r, sid))
+                    conn.execute("UPDATE sniper_outcomes_ledger_v8 SET resolved_at = ? WHERE signal_id = ?", (norm_r, sid))
             for sid in dup_led_ids:
-                conn.execute("DELETE FROM sniper_outcomes_ledger WHERE signal_id = ?", (sid,))
+                conn.execute("DELETE FROM sniper_outcomes_ledger_v8 WHERE signal_id = ?", (sid,))
                 removed_led += 1
 
-            # 2. Deduplicate sniper_signals with the same natural minute key
-            sig_rows = conn.execute("SELECT signal_id, symbol, setup_name, side, confluence_score, created_at, payload_json FROM sniper_signals").fetchall()
+            # 2. Deduplicate sniper_signals_v8 with the same natural minute key
+            sig_rows = conn.execute("SELECT signal_id, symbol, setup_name, side, confluence_score, created_at, payload_json FROM sniper_signals_v8").fetchall()
             best_sig: Dict[tuple, Dict[str, Any]] = {}
             dup_sig_ids: List[str] = []
             for r in sig_rows:
@@ -1374,13 +1498,13 @@ class SQLiteRepository(StorageRepository):
                         if isinstance(p, dict):
                             p["created_at"] = norm_c
                             conn.execute(
-                                "UPDATE sniper_signals SET created_at = ?, payload_json = ? WHERE signal_id = ?",
+                                "UPDATE sniper_signals_v8 SET created_at = ?, payload_json = ? WHERE signal_id = ?",
                                 (norm_c, json.dumps(p, ensure_ascii=False), sid),
                             )
                     except Exception:
-                        conn.execute("UPDATE sniper_signals SET created_at = ? WHERE signal_id = ?", (norm_c, sid))
+                        conn.execute("UPDATE sniper_signals_v8 SET created_at = ? WHERE signal_id = ?", (norm_c, sid))
             for sid in dup_sig_ids:
-                conn.execute("DELETE FROM sniper_signals WHERE signal_id = ?", (sid,))
+                conn.execute("DELETE FROM sniper_signals_v8 WHERE signal_id = ?", (sid,))
                 removed_sig += 1
             conn.commit()
         return {"sniper_signals_deduped": removed_sig, "ledger_deduped": removed_led}
@@ -1396,11 +1520,11 @@ class SQLiteRepository(StorageRepository):
         """Explicit user-requested reset of Sniper Win-Rate ledger (and signal journal so old PENDING rows cannot resurrect)."""
         with self._lock:
             conn = self._get_conn()
-            led_cur = conn.execute("DELETE FROM sniper_outcomes_ledger")
+            led_cur = conn.execute("DELETE FROM sniper_outcomes_ledger_v8")
             deleted_ledger = int(led_cur.rowcount or 0)
             deleted_signals = 0
             if clear_signals_journal:
-                sig_cur = conn.execute("DELETE FROM sniper_signals")
+                sig_cur = conn.execute("DELETE FROM sniper_signals_v8")
                 deleted_signals = int(sig_cur.rowcount or 0)
             conn.commit()
         return {
@@ -1417,7 +1541,7 @@ class SQLiteRepository(StorageRepository):
             conn = self._get_conn()
             rows = conn.execute(
                 """
-                SELECT * FROM sniper_outcomes_ledger
+                SELECT * FROM sniper_outcomes_ledger_v8
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
@@ -1655,6 +1779,8 @@ class SQLiteRepository(StorageRepository):
             "WHALE_WALL_BOUNCE",
             "STAT_BTC_ZSCORE_SNAPBACK",
             "DUAL_RSI_CVD_DIVERGENCE",
+            "MICRO_FLAG",
+            "COMPRESSION_FAKEOUT",
             "NEWS_REACTION_BREAKOUT",
         ]
         seen_names = list(all_setups)

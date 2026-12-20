@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Awaitable, Callable, Dict, List, Optional
 
 import httpx
@@ -14,9 +15,25 @@ from binhphap.core.enums import DefenseSeverity
 from binhphap.storage.repository import StorageRepository
 
 logger = logging.getLogger("binhphap.telegram")
+# HTTPX includes the full request URL in its INFO records. Telegram bot tokens
+# are part of that URL, so keep transport-level request logging disabled.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 CommandCallback = Callable[[], Awaitable[str]]
 ArgCommandCallback = Callable[[List[str]], Awaitable[str]]
+
+
+def _safe_exception_text(exc: Exception, limit: int = 180) -> str:
+    """Keep useful command errors while removing Telegram bot tokens and URL credentials."""
+    text = str(exc)
+    text = re.sub(
+        r"(?i)(https?://api\.telegram\.org/bot)\d{6,15}:[A-Za-z0-9_-]{20,90}",
+        r"\1[REDACTED]",
+        text,
+    )
+    text = re.sub(r"(?<![A-Za-z0-9_])\d{6,15}:[A-Za-z0-9_-]{20,90}(?![A-Za-z0-9_-])", "[REDACTED]", text)
+    return text[:limit]
 
 
 class TelegramController:
@@ -62,7 +79,7 @@ class TelegramController:
                     logger.info("Synced %d Telegram / menu commands via setMyCommands.", len(self._menu_commands))
                 return ok
         except Exception as exc:
-            logger.debug("setMyCommands sync skipped: %s", exc)
+            logger.debug("setMyCommands sync skipped (%s)", type(exc).__name__)
             return False
 
     @property
@@ -236,6 +253,7 @@ class TelegramController:
         text: str,
         category: str = "system",
         chat_id_override: Optional[str] = None,
+        *, reply_to=None, receipt=None,
     ) -> bool:
         target_chat_id = (chat_id_override or "").strip() or self._env.telegram_chat_id
         self._sent_history.append({"category": category, "chat_id": target_chat_id, "text": text})
@@ -249,13 +267,31 @@ class TelegramController:
             "text": text[:4000],
             "disable_web_page_preview": True,
         }
+        if reply_to is not None:
+            payload["reply_parameters"] = {"message_id": reply_to}
         last_exc: Optional[Exception] = None
-        for attempt in range(2):
+        for attempt in range(1 if receipt is not None or reply_to else 2):
             try:
                 async with self._build_http_client(10.0) as client:
                     resp = await client.post(url, json=payload)
                     if resp.status_code == 200:
+                        if receipt is not None:
+                            data = resp.json()
+                            if not data.get("ok"):
+                                return False
+                            receipt["message_id"] = data["result"]["message_id"]
                         return True
+                    if receipt is not None:
+                        if resp.status_code == 429:
+                            try:
+                                ra = float((resp.json().get("parameters") or {}).get("retry_after",1.5))
+                            except Exception:
+                                ra = 1.5
+                            receipt["retry_after"] = max(1.0,min(5.0,ra))
+                            receipt["uncertain"] = False
+                        else:
+                            receipt["uncertain"] = resp.status_code>=500
+                        return False
                     if resp.status_code == 429 and attempt == 0:
                         retry_after = 1.5
                         try:
@@ -273,18 +309,23 @@ class TelegramController:
                 return True
             except Exception as exc:
                 last_exc = exc
+                if receipt is not None:
+                    receipt["uncertain"] = True
+                    return False
                 if attempt == 0 and isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
                     await asyncio.sleep(1.0)
                     continue
                 break
 
-        logger.warning("Failed sending Telegram message: %s", last_exc)
+        # HTTP exceptions can stringify to a request URL containing the bot token.
+        safe_error = type(last_exc).__name__ if last_exc else "Telegram send failed"
+        logger.warning("Failed sending Telegram message (%s)", safe_error)
         self._repo.add_audit_log(
             AuditLogEntry(
                 level="WARNING",
                 component="telegram",
                 event_type="SEND_FAILED",
-                message=str(last_exc or "Telegram send failed"),
+                message=safe_error,
             )
         )
         return False
@@ -315,8 +356,8 @@ class TelegramController:
             try:
                 return await arg_cb(args)
             except Exception as exc:
-                logger.warning("Telegram command /%s failed: %s", cmd, exc)
-                return f"⚠️ Lệnh /{cmd} gặp lỗi tạm thời: {str(exc)[:180]}"
+                logger.warning("Telegram command /%s failed (%s)", cmd, type(exc).__name__)
+                return f"⚠️ Lệnh /{cmd} gặp lỗi tạm thời: {_safe_exception_text(exc)}"
 
         callback = self._commands.get(cmd)
         if callback is None:
@@ -328,8 +369,8 @@ class TelegramController:
         try:
             return await callback()
         except Exception as exc:
-            logger.warning("Telegram command /%s failed: %s", cmd, exc)
-            return f"⚠️ Lệnh /{cmd} gặp lỗi tạm thời: {str(exc)[:180]}"
+            logger.warning("Telegram command /%s failed (%s)", cmd, type(exc).__name__)
+            return f"⚠️ Lệnh /{cmd} gặp lỗi tạm thời: {_safe_exception_text(exc)}"
 
     def start_polling(self) -> None:
         if not self.is_configured or self._poll_task is not None:
@@ -373,5 +414,5 @@ class TelegramController:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.debug("Telegram poll retry after error: %s", exc)
+                    logger.debug("Telegram poll retry after error (%s)", type(exc).__name__)
                     await asyncio.sleep(3.0)

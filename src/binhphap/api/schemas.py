@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Annotated, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -48,9 +48,16 @@ class SettingsUpdateRequest(BaseModel):
     telegram_sniper_chat_id: Optional[str] = Field(default=None, max_length=64)
     telegram_allowed_user_ids: Optional[str] = Field(default=None, max_length=256)
     sniper_alerts_enabled: Optional[bool] = None
+    sniper_default_taker_bps: Optional[float] = Field(default=None, gt=0, lt=100, allow_inf_nan=False, strict=True)
+    sniper_web_fees_bps: Optional[Dict[
+        Annotated[str, Field(pattern=r"^[A-Z0-9]{1,25}/USDT$")],
+        Annotated[float, Field(ge=0, lt=100, allow_inf_nan=False, strict=True)]
+    ]] = Field(default=None, max_length=500)
+    sniper_risk_usd: Optional[float] = Field(default=None, ge=10, le=20)
+    sniper_telegram_min_score: Optional[float] = Field(default=None, ge=0, le=100)
     sniper_symbols: Optional[str] = Field(default=None, max_length=512)
     sniper_max_alerts_per_hour: Optional[int] = Field(default=None, ge=0, le=500)
-    sniper_symbol_cooldown_seconds: Optional[int] = Field(default=None, ge=60, le=3600)
+    sniper_symbol_cooldown_seconds: Optional[int] = Field(default=None, ge=0, le=3600)
 
     # Block 2: Exchange API Keys (optional; Withdraw MUST be OFF)
     mexc_api_key: Optional[str] = Field(default=None, max_length=256)

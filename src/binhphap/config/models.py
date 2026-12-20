@@ -135,12 +135,18 @@ class ArbitrageStrategyConfig(BaseModel):
 class RegimeDetectorConfig(BaseModel):
     adx_period: int = 14
     adx_trending_threshold: float = 23.0
+    adx_strong_trend_threshold: float = 30.0
     adx_ranging_threshold: float = 18.0
     atr_period: int = 14
+    compression_atr_pct: float = 0.45
     high_volatility_atr_pct: float = 2.5
 
 
 class DirectionalTrendConfig(BaseModel):
+    retest_enabled: bool = True
+    flag_enabled: bool = True
+    donchian_max_extension_atr: float = Field(default=3.0, gt=0)
+    cost_buffer_bps: float = Field(default=5.0, ge=0)
     enabled: bool = True
     htf_timeframe: str = "1h"
     ltf_timeframe: str = "15m"
@@ -148,8 +154,21 @@ class DirectionalTrendConfig(BaseModel):
     htf_ema_slow: int = 55
     htf_ema_macro: int = 200
     ltf_donchian_period: int = 48
+    pullback_enabled: bool = True
+    pullback_ema_period: int = 21
+    pullback_rsi_period: int = 14
+    pullback_rsi_long_min: float = 42.0
+    pullback_rsi_long_max: float = 68.0
+    pullback_rsi_short_min: float = 32.0
+    pullback_rsi_short_max: float = 58.0
+    pullback_max_ema_distance_atr: float = 0.35
+    pullback_min_volume_ratio: float = 1.0
+    pullback_min_body_ratio: float = 0.35
     supertrend_period: int = 10
     supertrend_multiplier: float = 3.0
+    supertrend_reentry_enabled: bool = True
+    supertrend_min_volume_ratio: float = 1.1
+    supertrend_min_body_ratio: float = 0.35
     volume_ma_period: int = 20
     min_volume_ratio: float = 1.4
     min_body_ratio: float = 0.50
@@ -192,6 +211,13 @@ class MakerScalpConfig(BaseModel):
 
 
 class MeanReversionConfig(BaseModel):
+    sfp_enabled: bool = True
+    squeeze_enabled: bool = True
+    fakeout_enabled: bool = True
+    squeeze_width_atr: float = Field(default=3.0, gt=0)
+    squeeze_volume_ratio: float = Field(default=1.5, gt=0)
+    squeeze_rr: float = Field(default=2.2, gt=0)
+    cost_buffer_bps: float = Field(default=5.0, ge=0)
     enabled: bool = True
     htf_timeframe: str = "1h"
     ltf_timeframe: str = "15m"

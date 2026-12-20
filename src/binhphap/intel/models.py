@@ -57,6 +57,7 @@ class PolymarketMacroOdds(BaseModel):
 class NewsShieldDecision(BaseModel):
     """Advisory news and macro context attached to a trade or signal."""
 
+    sniper_level: str = "CLEAR"
     allow_trade: bool = True
     risk_level: str = "CLEAR"  # 'CLEAR' | 'CAUTION' | 'BLACKOUT' | 'CRITICAL_BLOCK'
     size_cap_multiplier: float = Field(default=1.0, ge=0.0, le=1.0)

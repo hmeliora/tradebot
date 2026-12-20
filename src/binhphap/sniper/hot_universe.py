@@ -144,7 +144,7 @@ def select_hot_money_candidates(
         if news_shield is not None:
             dec_l = news_shield.evaluate_trade_safety(sym, "LONG")
             dec_s = news_shield.evaluate_trade_safety(sym, "SHORT")
-            if (not dec_l.allow_trade) or (not dec_s.allow_trade):
+            if any(not d.allow_trade or d.sniper_level == "HARD_BLOCK" for d in (dec_l, dec_s)):
                 continue
 
         hot_score = (

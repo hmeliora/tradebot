@@ -125,17 +125,16 @@ async def test_retry_path_cannot_bypass_entry_gate(tmp_path, monkeypatch):
         monkeypatch.setattr(sniper, "evaluate_a_plus_sniper_wave", AsyncMock(return_value=APlusWaveResult()))
         platform._validate_sniper_entry = AsyncMock(return_value={"allowed": False, "reason": "expired"})
         platform.telegram.send_message = AsyncMock(return_value=True)
-        await platform.run_manual_sniper_scan_once(prefer_live=True, dispatch_telegram=True)
+        await platform._run_manual_sniper_scan_impl(prefer_live=True, dispatch_telegram=True)
         platform._validate_sniper_entry.assert_awaited_once()
         platform.telegram.send_message.assert_not_awaited()
     finally:
         platform.repo.close()
 
 @pytest.mark.parametrize("minimum", [50, 75, 100])
-def test_minimum_leverage_blocks_signal_below_required(minimum):
+def test_obsolete_leverage_floor_is_ignored(minimum):
     result = check_entry(sig(), book(), 0.0002, NOW, min_leverage=minimum)
-    assert not result["allowed"]
-    assert "thấp hơn mức yêu cầu" in result["reason"]
+    assert result["allowed"]
 
 
 def test_unverified_timestamp_and_expensive_fees():
@@ -397,3 +396,144 @@ def test_cross_applies_signed_due_funding_and_counts_it(cross_wallet, side, expe
     assert cross_wallet.state["balance"] == pytest.approx(99.2 + expected_cashflow)
     assert cross_wallet.state["total_deposited_usd"] + cross_wallet.state["total_net_pnl_usd"] == pytest.approx(cross_wallet.state["balance"])
     assert CrossPaper(cross_wallet.repo).state["position"]["funding_net_usd"] == pytest.approx(expected_cashflow)
+
+
+@pytest.mark.parametrize("fee,equity", [(0, 5), (.0005, 3.97)])
+def test_v8_short_margin_at_stop(fee, equity):
+    short = sig(side="SHORT", stop_loss=106, invalidation_price=106, tp1=98,
+                max_chase_price=99.9, suggested_notional_usd=1000,
+                suggested_leverage=50, margin_mode="CROSS", account_equity_usd=65)
+    result = check_entry(short, book(), fee, NOW)
+    assert not result["allowed"]
+    assert result["estimated_maintenance_at_sl_usd"] == 5.30
+    assert result["estimated_equity_after_sl_usd"] == equity
+    assert result["estimated_fees_through_sl_usd"] == pytest.approx(fee * 2060)
+
+
+def test_v8_lower_leverage_and_depth_impact():
+    long = sig(stop_loss=94, tp1=102, suggested_notional_usd=1000,
+               suggested_leverage=20, margin_mode="CROSS", account_equity_usd=64.8)
+    clean = check_entry(long, book(), 0, NOW, min_leverage=50)
+    assert clean["allowed"] and clean["estimated_maintenance_at_sl_usd"] == 4.7
+    thin = book(asks=[OrderBookLevel(price=100.01, amount=1), OrderBookLevel(price=100.04, amount=100)])
+    impacted = check_entry(long, thin, 0, NOW)
+    assert impacted["estimated_slippage_usd"] > .1
+    assert not impacted["cross_equity_cushion_ok"]
+
+
+def test_v8_thin_tail_cannot_liquidate(cross_wallet):
+    from binhphap.sniper.cross_paper import MAX_OPEN_POSITIONS
+    assert MAX_OPEN_POSITIONS == 1
+    assert cross_wallet.enter(sig(), 100, 0, NOW - timedelta(seconds=5))
+    assert not cross_wallet.enter(sig(signal_id="another"), 100, 0, NOW)
+    thin = book(bids=[OrderBookLevel(price=99.99, amount=1), OrderBookLevel(price=80, amount=1)])
+    assert cross_wallet.update(thin, NOW, mark_price=100, mark_timestamp=NOW) == "MARKET_DATA_UNAVAILABLE"
+    assert not cross_wallet.state["position"].get("exit_reason")
+    assert cross_wallet.state["closed"] == 0
+
+
+@pytest.fixture
+def v8_platform(tmp_path):
+    from binhphap.config.settings import AppConfig, EnvSettings
+    platform = TradingPlatform(AppConfig.load(env=EnvSettings(
+        _env_file=None, DATABASE_PATH=str(tmp_path / "v8.db"),
+        TELEGRAM_ENABLED=False, AI_ENABLED=False, LIVE_TRADING_ENABLED=False,
+    )), enable_background_tasks=False)
+    platform.sniper_enabled = True
+    platform.telegram.send_message = AsyncMock(return_value=True)
+    platform.hot_money.get_active_universe = lambda base: []
+    platform.hub.fetch_ohlcv = AsyncMock(return_value=([], False))
+    platform._fetch_fresh_l2_summary = AsyncMock(return_value={})
+    platform._validate_sniper_entry = AsyncMock(return_value={"allowed": True, "cost_bps": 0})
+    try:
+        yield platform
+    finally:
+        platform.repo.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("score,allowed", [(96, []), (85, ["LONG"])])
+async def test_v8_conflict_manual_and_retry(v8_platform, monkeypatch, score, allowed):
+    import binhphap.sniper as sniper
+    from binhphap.sniper.detector import select_a_plus_sniper_wave
+    p = v8_platform
+    long = sig(confluence_score=98)
+    short = sig(side="SHORT", setup_name="OTHER", confluence_score=score)
+    wave = select_a_plus_sniper_wave([long, short])
+    assert [s.side for s in wave.approved_signals] == allowed
+    assert all(s.grade == "REJECTED" for s in wave.rejected_signals)
+    if not allowed:
+        assert sorted(s.confluence_score for s in wave.rejected_signals) == [86, 88]
+    p.repo.save_sniper_signal(short.model_dump(mode="json"))
+    monkeypatch.setattr(sniper, "evaluate_a_plus_sniper_wave", AsyncMock(return_value=wave))
+    result = await p._run_manual_sniper_scan_impl()
+    assert [r["side"] for r in result] == allowed
+    assert p.telegram.send_message.await_count == len(allowed)
+    assert not p.repo.is_sniper_signal_telegram_sent(short.signal_id)
+    assert next(c for c in p.repo.list_sniper_signals() if c["side"] == "SHORT")["retry_blocked"] == "DIRECTION_CONFLICT"
+    monkeypatch.setattr(sniper, "evaluate_a_plus_sniper_wave", AsyncMock(return_value=type(wave)()))
+    await p._run_manual_sniper_scan_impl()
+    assert p.telegram.send_message.await_count == len(allowed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", [False, True])
+async def test_v8_synthetic_isolation(v8_platform, live):
+    p = v8_platform
+    pending = sig()
+    p.repo.save_sniper_signal(pending.model_dump(mode="json"))
+    p.sniper_tracker.record_signal(pending)
+    before = p.repo.list_permanent_outcomes()
+    p.hot_money.get_active_universe = lambda base: [pending.symbol]
+    bar = Candle(timestamp=NOW, open=100, high=110, low=90, close=100, volume=1)
+    p.hub.fetch_ohlcv.side_effect = [([bar], False), ([bar], True)]
+    assert await p._run_manual_sniper_scan_impl(prefer_live=live) == []
+    assert p.repo.list_permanent_outcomes() == before
+    assert p.sniper_tracker.get_outcome(pending.signal_id).status == "PENDING"
+    assert not p._counter_watches
+    p.telegram.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_v8_scan_isolates_error(v8_platform, monkeypatch, caplog):
+    import binhphap.sniper as sniper
+    from binhphap.sniper.models import APlusWaveResult
+    p = v8_platform
+    p.hot_money.get_active_universe = lambda base: ["SOL/USDT", "BAD/USDT", "ETH/USDT"]
+
+    async def fetch(exchange, symbol, timeframe, **kwargs):
+        if symbol == "BAD/USDT":
+            raise ValueError("bad feed")
+        return [Candle(timestamp=NOW, open=100, high=101, low=99, close=100, volume=1)], False
+
+    p.hub.fetch_ohlcv = fetch
+    monkeypatch.setattr(sniper, "detect_sniper_setups", lambda **kw: [sig(symbol=kw["symbol"])])
+    wave = AsyncMock(return_value=APlusWaveResult())
+    monkeypatch.setattr(sniper, "evaluate_a_plus_sniper_wave", wave)
+    await p._run_manual_sniper_scan_impl(paper_only=True)
+    assert [s.symbol for s in wave.await_args.args[0]] == ["SOL/USDT", "ETH/USDT"]
+    assert "BAD/USDT" in caplog.text
+
+
+def test_v8_storage_keeps_old_tables_untouched(tmp_path):
+    import sqlite3
+    from binhphap.storage.sqlite_repo import SQLiteRepository
+    path = tmp_path / "baseline.db"
+    names = ("sniper_signals", "sniper_outcomes_ledger", "cross_paper_events")
+    with sqlite3.connect(path) as db:
+        for name in names:
+            db.execute(f"CREATE TABLE {name}(baseline TEXT)")
+            db.execute(f"INSERT INTO {name} VALUES ('v7')")
+    repo = SQLiteRepository(path)
+    repo.initialize()
+    try:
+        assert not repo.list_permanent_outcomes() and repo.cross_latest() is None
+        for bps, source in [(None, "FEE_ASSUMED_FALLBACK"), (0, "COST_BPS_ESTIMATE")]:
+            repo.save_sniper_signal(sig(cost_bps=bps).model_dump(mode="json"))
+            assert repo.list_permanent_outcomes()[0]["cost_source"] == source
+            repo.reset_sniper_report()
+    finally:
+        repo.close()
+    with sqlite3.connect(path) as db:
+        for name in names:
+            assert db.execute(f"SELECT * FROM {name}").fetchall() == [("v7",)]

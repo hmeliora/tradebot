@@ -2382,3 +2382,30 @@ body.standalone-report-mode .report-modal {
     grid-template-columns: 1fr;
   }
 }
+
+#sniper-components { display:grid; gap:6px; margin:10px 0; }
+.score-part { display:grid; grid-template-columns:76px minmax(40px,1fr) 26px; gap:6px; font-size:11px; align-items:center; }
+.score-part meter { width:100%; accent-color:#44d8b5; }
+.score-part span { text-align:right; font-variant-numeric:tabular-nums; }
+.portfolio-item { margin:8px 0; padding:8px; border:1px solid #294354; border-radius:8px; background:#0b1622; }
+.portfolio-item summary { cursor:pointer; font-weight:600; }
+.portfolio-item summary span { float:right; }
+.portfolio-item .gain { color:#56e0b3; }
+.portfolio-item .loss { color:#ff837d; }
+.portfolio-item div { margin-top:6px; color:#b3c8db; }
+.v88-review { margin:10px 0; color:var(--text); font-size:11px; }
+.v88-review summary { cursor:pointer; color:var(--accent); }
+.v88-review input { color:inherit; border:1px solid var(--accent-border); background:var(--accent-soft); padding:5px; margin:8px 0; border-radius:6px; }
+#v88-results div { border-top:1px solid var(--accent-border); padding:6px 0; }
+#sniper-portfolios .portfolio-item { background:var(--accent-soft); color:var(--text); border-color:var(--accent-border); }
+#sniper-portfolios .portfolio-item div { color:inherit; overflow-wrap:anywhere; }
+#cross-wallet { overflow-wrap:anywhere; }
+@media (prefers-reduced-motion: reduce) { .sniper-score-needle { transition:none; } }
+#v88-settings textarea { display:block; width:100%; box-sizing:border-box; border:1px solid #36546c; background:#0c1926; color:#e5efff; padding:8px; border-radius:6px; resize:vertical; }
+#v88-settings input { width:72px; }
+#sniper-v9-phase { padding:8px 10px; border-left:2px solid var(--accent); background:var(--accent-soft); border-radius:4px; font-size:11px; line-height:1.5; color:var(--text-muted); overflow-wrap:anywhere; }
+#sniper-v9-phase strong, .v9-log strong { color:var(--text); }
+.v9-log, #v88-results { max-height:260px; overflow-y:auto; overflow-wrap:anywhere; line-height:1.5; }
+.v9-log article { border-top:1px solid var(--accent-border); padding:7px 0; color:var(--text-muted); }
+.v9-warning, #sniper-portfolios .portfolio-item .v9-warning { color:var(--warn); }
+.sniper-score-value { paint-order:stroke; stroke:var(--surface); stroke-width:3px; stroke-linejoin:round; }

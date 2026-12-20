@@ -56,6 +56,7 @@ class ExecutionRouter:
         self._ai = ai_advisor
         self._learning_gate = learning_gate
         self._mode: ExecutionMode = config.env.execution_mode
+        self._pending_directional = set()
 
     @property
     def mode(self) -> ExecutionMode:
@@ -283,66 +284,77 @@ class ExecutionRouter:
             defense_summary=[signal.reason],
         )
 
-        ai_note = await self._ai.brief_trade_ticket(ticket)
-        if ai_note:
-            ticket.ai_briefing = ai_note
-            ticket.ai_provider = self._config.env.ai_provider
+        key = (signal.symbol, signal.side)
+        opening = execute_paper and self._mode != ExecutionMode.SIGNAL
+        if opening:
+            if key in self._pending_directional or any((p.symbol, p.side) == key for p in open_positions):
+                return None, ticket, "SAME_SIDE_POSITION_OPEN"
+            # Reserve before the first await, including AI and notification latency.
+            self._pending_directional.add(key)
+        try:
+            ai_note = await self._ai.brief_trade_ticket(ticket)
+            if ai_note:
+                ticket.ai_briefing = ai_note
+                ticket.ai_provider = self._config.env.ai_provider
 
-        self._repo.save_ticket(ticket)
-        if broadcast_telegram:
-            await self._telegram.send_ticket(ticket)
+            self._repo.save_ticket(ticket)
+            if broadcast_telegram:
+                await self._telegram.send_ticket(ticket)
 
-        if learning_decision is not None and not learning_decision.allow:
-            self._record_open_telemetry(
-                pos=None,
-                ticket=ticket,
-                source="shadow",
-                regime=signal.regime,
-                decision=learning_decision,
-                council=council,
-                maker_fill_ratio=1.0 if is_maker else 0.0,
-                status="shadow_blocked",
+            if learning_decision is not None and not learning_decision.allow:
+                self._record_open_telemetry(
+                    pos=None,
+                    ticket=ticket,
+                    source="shadow",
+                    regime=signal.regime,
+                    decision=learning_decision,
+                    council=council,
+                    maker_fill_ratio=1.0 if is_maker else 0.0,
+                    status="shadow_blocked",
+                )
+                return None, ticket, "LEARNING_GATE_BLOCKED"
+
+            if self._mode == ExecutionMode.SIGNAL or not execute_paper:
+                return None, ticket, "SIGNAL_DISPATCHED"
+
+            if self._mode == ExecutionMode.LIVE:
+                if self._live is None:
+                    return None, ticket, "LIVE engine unavailable; ticket dispatched to Telegram."
+                pos, live_status = await self._live.execute_directional(signal=signal, ticket=ticket)
+                if pos is not None:
+                    self._record_open_telemetry(
+                        pos=pos,
+                        ticket=ticket,
+                        source="live",
+                        regime=signal.regime,
+                        decision=learning_decision,
+                        council=council,
+                        maker_fill_ratio=1.0 if is_maker else 0.0,
+                    )
+                return pos, ticket, live_status
+
+            effective_dir_notional = notional if (learning_decision is not None and learning_decision.size_multiplier < 0.999) else notional_override_usd
+            pos, paper_ticket, status_msg = self._paper.open_directional_position(
+                signal, notional_override_usd=effective_dir_notional
             )
-            return None, ticket, "LEARNING_GATE_BLOCKED"
-
-        if self._mode == ExecutionMode.SIGNAL or not execute_paper:
-            return None, ticket, "SIGNAL_DISPATCHED"
-
-        if self._mode == ExecutionMode.LIVE:
-            if self._live is None:
-                return None, ticket, "LIVE engine unavailable; ticket dispatched to Telegram."
-            pos, live_status = await self._live.execute_directional(signal=signal, ticket=ticket)
+            if ai_note:
+                paper_ticket.ai_briefing = ai_note
+                paper_ticket.ai_provider = self._config.env.ai_provider
+                self._repo.save_ticket(paper_ticket)
             if pos is not None:
                 self._record_open_telemetry(
                     pos=pos,
-                    ticket=ticket,
-                    source="live",
+                    ticket=paper_ticket,
+                    source="paper",
                     regime=signal.regime,
                     decision=learning_decision,
                     council=council,
                     maker_fill_ratio=1.0 if is_maker else 0.0,
                 )
-            return pos, ticket, live_status
-
-        effective_dir_notional = notional if (learning_decision is not None and learning_decision.size_multiplier < 0.999) else notional_override_usd
-        pos, paper_ticket, status_msg = self._paper.open_directional_position(
-            signal, notional_override_usd=effective_dir_notional
-        )
-        if ai_note:
-            paper_ticket.ai_briefing = ai_note
-            paper_ticket.ai_provider = self._config.env.ai_provider
-            self._repo.save_ticket(paper_ticket)
-        if pos is not None:
-            self._record_open_telemetry(
-                pos=pos,
-                ticket=paper_ticket,
-                source="paper",
-                regime=signal.regime,
-                decision=learning_decision,
-                council=council,
-                maker_fill_ratio=1.0 if is_maker else 0.0,
-            )
-        return pos, paper_ticket, status_msg
+            return pos, paper_ticket, status_msg
+        finally:
+            if opening:
+                self._pending_directional.discard(key)
 
     def _compute_concurrent_same_side(self, side: PositionSide, exclude_position_id: Optional[str] = None) -> int:
         """V3.1 (#008) correlation count across active open positions."""

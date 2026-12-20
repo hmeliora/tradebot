@@ -11,11 +11,13 @@ _SETUP_LABELS = {
     "VWAP_EMA9_PULLBACK": "Hồi VWAP / EMA9 Thuận Sóng",
     "MICRO_FLUSH_RECLAIM": "Rũ Thanh Lý & Chiếm Lại (M1)",
     "FUNDING_COUNTDOWN_REBOUND": "Hồi Sau Chốt Funding 8H (07h/15h/23h)",
-    "VOLATILITY_SQUEEZE_BREAKOUT": "Nén Lò Xo Bung Sóng (Squeeze M5)",
+    "VOLATILITY_SQUEEZE_BREAKOUT": "Phá biên vùng nén",
     "SESSION_ORB_BREAKOUT": "Phá Biên Mở Phiên Âu/Mỹ (ORB M5)",
     "BTC_LEADER_ALT_LAGGARD": "BTC Bứt Phá → Đánh Đuổi Altcoin Trễ Nhịp",
     "CVD_ABSORPTION_REVERSAL": "Cá Mập Hấp Thụ Dòng Tiền Thật (CVD M1)",
     "VWAP_STRUCTURE_BREAKOUT": "Phá Cấu Trúc VWAP + EMA21 (Đầu Sóng 24/7)",
+    "MICRO_FLAG": "Phá cờ thuận xu hướng",
+    "COMPRESSION_FAKEOUT": "Quét giả biên nén",
     "BREAK_AND_RETEST_FLIP": "Phá Cản & Test Lại Đổi Vai S/R (24/7)",
     "FVG_VWAP_MITIGATION": "Lấp Khoảng Trống FVG Hội Tụ VWAP (ICT)",
     "VALUE_AREA_FAILED_AUCTION": "Phá Giả Biên Volume Profile VAH/VAL → POC",
@@ -44,6 +46,8 @@ def format_sniper_telegram_message(signal: SniperSignal) -> str:
     """Format an actionable 2-second manual fast-scalp alert (strictly separated from Auto-Bot)."""
     side_tag = "🟢 LONG" if signal.side.upper() == "LONG" else "🔴 SHORT"
     setup_label = _SETUP_LABELS.get(signal.setup_name, signal.setup_name)
+    if signal.setup_name == "VOLATILITY_SQUEEZE_BREAKOUT" and signal.timeframe == "5m":
+        setup_label = "Nén Lò Xo Bung Sóng (Squeeze M5)"
     sl_sign = "-" if signal.side.upper() == "LONG" else "+"
     tp_sign = "+" if signal.side.upper() == "LONG" else "-"
 

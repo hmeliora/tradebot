@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 
 # Fixed 50× Sniper profile, expressed as price moves derived from target ROE.
@@ -22,7 +22,7 @@ SNIPER_TP_PRICE_MOVE = SNIPER_TP_ROE_PCT / (SNIPER_FIXED_LEVERAGE * 100.0)
 SNIPER_SL_PRICE_MOVE = SNIPER_SL_ROE_PCT / (SNIPER_FIXED_LEVERAGE * 100.0)
 
 # Versioned entry/exit and candle-grading semantics. Older rows remain separate.
-SNIPER_STRATEGY_VERSION = "sniper-roe100-sl300-cross50-score70-v7"
+SNIPER_STRATEGY_VERSION = "sniper-roe100-sl300-cross50-score70-v8.0"
 
 
 def utc_now() -> datetime:
@@ -33,8 +33,17 @@ def new_sniper_id() -> str:
     return f"snp_{uuid4().hex[:12]}"
 
 
-class SniperSignal(BaseModel):
-    """Actionable manual scalp alert formatted for 3-second execution on MEXC Web/App (0% fee).
+class _SniperCosts(BaseModel):
+    cost_bps: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @computed_field
+    @property
+    def cost_source(self) -> str:
+        return "FEE_ASSUMED_FALLBACK" if self.cost_bps is None else "COST_BPS_ESTIMATE"
+
+
+class SniperSignal(_SniperCosts):
+    """Actionable manual scalp alert formatted for 3-second execution on MEXC Web/App (fees configured in Sniper runtime).
 
     Matches Contract #015 strictly; never triggers Paper/Live auto-execution.
     """
@@ -61,7 +70,6 @@ class SniperSignal(BaseModel):
     tp1: float
     tp2: float
 
-    cost_bps: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     ttl_seconds: int = Field(default=120, ge=30, le=600)
     time_exit_minutes: int = Field(default=12, ge=3, le=60)
     suggested_leverage: float = Field(default=10.0, ge=1.0, le=50.0)
@@ -116,7 +124,7 @@ class SniperSignal(BaseModel):
     regime_label: str = "NEUTRAL"
 
 
-class SniperTrackedOutcome(BaseModel):
+class SniperTrackedOutcome(_SniperCosts):
     """Real candle outcome of a previously emitted or shadow-tracked Sniper signal."""
 
     signal_id: str
@@ -137,7 +145,6 @@ class SniperTrackedOutcome(BaseModel):
     sl_distance_pct: float = 0.0
     confluent_setups: List[str] = Field(default_factory=list)
     time_exit_minutes: int = 12
-    cost_bps: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     ttl_seconds: int = Field(default=120, ge=30, le=600)
     created_at: datetime
     status: str = "PENDING"  # 'PENDING' | 'HIT_TP2' | 'HIT_TP1' | 'HIT_SL' | 'TIME_EXIT' | 'UNFILLED'

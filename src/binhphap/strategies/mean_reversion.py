@@ -9,6 +9,7 @@ import pandas as pd
 from binhphap.config.models import MeanReversionConfig, RegimeDetectorConfig
 from binhphap.core.domain import DirectionalSignal
 from binhphap.core.enums import MarketRegime, OrderType, PositionSide, StrategyKind
+from binhphap.strategies.price_action import PriceAction
 from binhphap.strategies.base import BaseDirectionalStrategy, atr, bollinger_bands, ema, rsi
 from binhphap.strategies.regime import detect_market_regime
 
@@ -37,14 +38,13 @@ class MeanReversionStrategy(BaseDirectionalStrategy):
         maker_fee_rate: float,
         taker_fee_rate: float,
     ) -> Optional[DirectionalSignal]:
-        _ = (maker_fee_rate, taker_fee_rate)
         cfg = self._cfg
         min_ltf = max(cfg.bb_period, cfg.rsi_period, 25) + 5
-        if len(df_ltf) < min_ltf or len(df_htf) < max(60, cfg.htf_ema_macro + 5):
+        if not cfg.enabled or len(df_ltf) < min_ltf or len(df_htf) < max(60, cfg.htf_ema_macro + 5):
             return None
 
         regime_snap = detect_market_regime(df_htf, self._regime_cfg)
-        if regime_snap.adx_value > cfg.max_adx_for_range:
+        if regime_snap.regime != MarketRegime.RANGING or regime_snap.adx_value > cfg.max_adx_for_range:
             return None
 
         curr_open = float(df_ltf["open"].iloc[-1])
@@ -55,7 +55,13 @@ class MeanReversionStrategy(BaseDirectionalStrategy):
         prev_low = float(df_ltf["low"].iloc[-2])
         prev_high = float(df_ltf["high"].iloc[-2])
         curr_vol = float(df_ltf["volume"].iloc[-1])
-        curr_atr = float(atr(df_ltf, 14).iloc[-1])
+        volatility = atr(df_ltf, 14).to_numpy(dtype=float)
+        curr_atr = float(volatility[-1])
+        setup = PriceAction.prepare(df_ltf, volatility).evaluate(
+            len(df_ltf)-1, regime_snap.trend_state, regime_snap.adx_value, cfg, exchange, symbol, taker_fee_rate
+        )
+        if setup or regime_snap.trend_state == "volatility_compression":
+            return setup
         if curr_close <= 0.0 or curr_atr <= 0.0 or (curr_atr / curr_close) < cfg.min_atr_pct:
             return None
 

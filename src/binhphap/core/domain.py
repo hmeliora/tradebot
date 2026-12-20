@@ -185,6 +185,7 @@ class ArbitrageOpportunity(BaseModel):
 
 
 class DirectionalSignal(BaseModel):
+    setup_name: Optional[str] = None
     signal_id: str = Field(default_factory=lambda: new_id("sig"))
     exchange: str
     symbol: str

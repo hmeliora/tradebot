@@ -5,6 +5,8 @@ Zero network calls, zero touches to data/binhphap.db. Python 3.9+ compatible.
 
 from __future__ import annotations
 
+import pytest
+
 import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
@@ -1090,7 +1092,7 @@ def test_telegram_slash_commands_menu_and_allowlist(tmp_path) -> None:
                 "news_summary_vi": "Tin sạch",
                 "why_reasons": ["Sóng M15/M5 đồng thuận tăng", "OBI dương +0.28"],
                 "missing_reasons": ["Chưa đủ 80đ chuẩn A+ (mới đạt 68đ)"],
-                "short_reason_vi": "Đạt 68/80đ — chờ đóng nến xác nhận",
+                "short_reason_vi": "Đạt 68/100đ — chờ đóng nến xác nhận",
             }
         ]
 
@@ -1098,7 +1100,7 @@ def test_telegram_slash_commands_menu_and_allowlist(tmp_path) -> None:
         assert start_reply is not None and "/scan" in start_reply and "/pulse" in start_reply
 
         why_reply = asyncio.run(platform.telegram.handle_incoming_command(123456789, "/why@MyTradeBot SOL"))
-        assert why_reply is not None and "SOL/USDT" in why_reply and "68/80đ" in why_reply
+        assert why_reply is not None and "SOL/USDT" in why_reply and "68/100đ" in why_reply
 
         watch_reply = asyncio.run(platform.telegram.handle_incoming_command(123456789, "/watch"))
         assert watch_reply is not None and "SOL/USDT" in watch_reply
@@ -1114,11 +1116,12 @@ def test_telegram_slash_commands_menu_and_allowlist(tmp_path) -> None:
 
         # 4. Callback error is caught cleanly and returns warning instead of silent crash
         async def _boom() -> str:
-            raise RuntimeError("simulated timeout")
+            raise RuntimeError("simulated timeout https://api.telegram.org/bot123456:AAAAAAAAAAAAAAAAAAAA/sendMessage")
 
         platform.telegram.register_command("boom", _boom)
         err_reply = asyncio.run(platform.telegram.handle_incoming_command(123456789, "/boom"))
         assert err_reply is not None and "⚠️" in err_reply and "simulated timeout" in err_reply
+        assert "123456:AAAAAAAAAAAAAAAAAAAA" not in err_reply and "[REDACTED]" in err_reply
     finally:
         platform.repo.close()
 
@@ -2118,7 +2121,7 @@ def test_sniper_all_70_plus_signals_sent_to_telegram_without_caps_and_no_duplica
         snp_pkg.evaluate_a_plus_sniper_wave = _fake_eval  # type: ignore[assignment]
         try:
             # Wave 1: 7 delivered immediately (all 8 tried, AVAX simulated 1 transient blip -> stays telegram_sent=False)
-            res1 = asyncio.run(plat.run_manual_sniper_scan_once(prefer_live=False, dispatch_telegram=True))
+            res1 = asyncio.run(plat._run_manual_sniper_scan_impl(prefer_live=True, dispatch_telegram=True))
             assert len(res1) == 8  # LINK (REJECTED) & ARB (65pt) excluded!
             assert len(sent_texts) == 7  # exceeds old cap of 6/hr AND old cap of 2/wave!
             assert any("SUI/USDT" in t for t in sent_texts)
@@ -2133,13 +2136,13 @@ def test_sniper_all_70_plus_signals_sent_to_telegram_without_caps_and_no_duplica
 
             # Wave 2 (same signals 1 minute later): ZERO duplicates for the 7 sent cards, AND AVAX catches up cleanly!
             sent_texts.clear()
-            asyncio.run(plat.run_manual_sniper_scan_once(prefer_live=False, dispatch_telegram=True))
+            asyncio.run(plat._run_manual_sniper_scan_impl(prefer_live=True, dispatch_telegram=True))
             assert len(sent_texts) == 1
             assert "AVAX/USDT" in sent_texts[0]
 
             # Wave 3: ALL 8/8 already delivered -> ZERO messages sent!
             sent_texts.clear()
-            asyncio.run(plat.run_manual_sniper_scan_once(prefer_live=False, dispatch_telegram=True))
+            asyncio.run(plat._run_manual_sniper_scan_impl(prefer_live=True, dispatch_telegram=True))
             assert len(sent_texts) == 0
 
             cards_after_3 = {c["symbol"]: c for c in plat.repo.list_sniper_signals(min_score=70.0, limit=20)}

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from decimal import Decimal, InvalidOperation
 import math
 import time
 from datetime import datetime, timezone
@@ -47,6 +49,7 @@ class CCXTExchangeAdapter(ExchangeAdapter):
         self._funding_hist_cache: Dict[str, Tuple[float, List[float]]] = {}
         self._funding_hist_ttl_seconds: float = 1800.0
         self._contract_risk_refresh_at: float = 0.0
+        self._contract_refresh_lock = None
 
     @property
     def has_credentials(self) -> bool:
@@ -141,14 +144,21 @@ class CCXTExchangeAdapter(ExchangeAdapter):
             return None
         client = self._get_client(MarketType.FUTURES)
         ccxt_symbol = self._format_symbol(symbol, MarketType.FUTURES)
-        now = time.monotonic()
         try:
-            has_markets = bool(getattr(client, "markets", None))
-            if not has_markets or now - self._contract_risk_refresh_at >= 300.0:
-                await client.load_markets(reload=has_markets)
-                self._contract_risk_refresh_at = time.monotonic()
+            # A single load_markets refresh serves the entire parallel scan.
+            if self._contract_refresh_lock is None:
+                self._contract_refresh_lock = asyncio.Lock()
+            async with self._contract_refresh_lock:
+                has_markets = bool(getattr(client, "markets", None))
+                if not has_markets or not self._contract_risk_refresh_at or time.monotonic() - self._contract_risk_refresh_at >= 300.0:
+                    await client.load_markets(reload=has_markets)
+                    self._contract_risk_refresh_at = time.monotonic()
             market = client.market(ccxt_symbol)
             info = market.get("info") or {}
+            if (market.get("inverse") or market.get("linear") is False or market.get("active") is False
+                    or market.get("swap") is False or market.get("settle", "USDT") != "USDT"
+                    or market.get("symbol", ccxt_symbol) != ccxt_symbol):
+                return None
             vals = {
                 "maintenance_margin_rate": float(info["maintenanceMarginRate"]),
                 "risk_base_volume": float(info.get("riskBaseVol") or 0.0),
@@ -157,13 +167,18 @@ class CCXTExchangeAdapter(ExchangeAdapter):
                 "contract_size": float(market.get("contractSize") or info["contractSize"]),
                 "max_leverage": float(info.get("maxLeverage") or 0.0),
             }
+            unit = Decimal(str(vals["contract_size"]))
+            vals.update(tick_size=float(info.get("priceUnit") or 0),
+                        step_size=float(unit*Decimal(str(info.get("volUnit") or 0))),
+                        min_qty=float(unit*Decimal(str(info.get("minVol") or 0))),
+                        min_notional=float((market.get("limits", {}).get("cost") or {}).get("min") or 0))
             if (not all(math.isfinite(value) and value >= 0 for value in vals.values())
                     or vals["maintenance_margin_rate"] >= 1 or vals["contract_size"] <= 0):
                 return None
             vals["risk_limit_type"] = info.get("riskLimitType") or ["BY_VOLUME"]
             vals["source"] = "mexc_contract_detail"
             return vals
-        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        except (KeyError, TypeError, ValueError, AttributeError, InvalidOperation) as exc:
             logger.debug("MEXC contract risk parameters unavailable [%s]: %s", symbol, type(exc).__name__)
             return None
 
@@ -186,6 +201,13 @@ class CCXTExchangeAdapter(ExchangeAdapter):
                         await client.load_markets()
                     except Exception:
                         pass
+                if self._name.lower() == "mexc":
+                    market = (getattr(client,"markets",None) or {}).get(ccxt_symbol)
+                    if not market or market.get("inverse") or market.get("active") is False:
+                        return None
+                    size = float(market.get("contractSize") or 0)
+                    if not math.isfinite(size) or size <= 0:
+                        return None
                 contract_size = self._extract_futures_contract_size(client, ccxt_symbol)
 
             bids = [
@@ -222,7 +244,11 @@ class CCXTExchangeAdapter(ExchangeAdapter):
         ccxt_symbol = self._format_symbol(symbol, MarketType.FUTURES)
         try:
             raw = await client.fetch_funding_rate(ccxt_symbol)
-            rate = float(raw.get("fundingRate") or 0.0)
+            if raw.get("fundingRate") in (None, ""):
+                return None
+            rate = float(raw["fundingRate"])
+            if not math.isfinite(rate):
+                return None
             next_ts_ms = raw.get("fundingTimestamp") or raw.get("nextFundingTimestamp")
             next_dt = (
                 datetime.fromtimestamp(float(next_ts_ms) / 1000.0, tz=timezone.utc)

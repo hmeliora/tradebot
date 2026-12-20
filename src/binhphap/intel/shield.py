@@ -367,13 +367,15 @@ class NewsMacroShield:
                     f"Polymarket '{pm.market_question[:45]}' giật {pm.delta_15m_pct:+.1f}%"
                 )
 
-        # News remains advisory: keep the warning but never lock entry or cut size.
+        # Sniper has its own veto. Keep the advisory API for unrelated consumers.
+        sniper_level = "HARD_BLOCK" if not allow_trade else "WARN" if risk_level=="CAUTION" else "CLEAR"
+        if any(item.category in ("HACK_EXPLOIT", "DELIST") for item in active_alerts):
+            sniper_level = "HARD_BLOCK"
         if not allow_trade:
             allow_trade = True
             risk_level = "CAUTION"
             size_cap = 1.0
-        elif risk_level == "CAUTION":
-            size_cap = 1.0
+
 
         # Build concise 1-line Vietnamese summary for Telegram / Web HUD
         first_reason = block_reasons[0] if block_reasons else "Có cảnh báo tin tức biến động mạnh"
@@ -389,6 +391,7 @@ class NewsMacroShield:
             summary_vi = "✅ Tin tức sạch (Không có CPI/FOMC hay tin sốc)"
 
         return NewsShieldDecision(
+            sniper_level=sniper_level,
             allow_trade=allow_trade,
             risk_level=risk_level,
             size_cap_multiplier=round(size_cap, 3),

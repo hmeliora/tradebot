@@ -89,9 +89,33 @@ def test_cross_paper_switch_is_private_and_persistent(tmp_path):
     path = "/api/sniper/cross-paper"
     with _create_test_client(tmp_path) as client:
         state = client.get(path).json()
-        assert state["balance"] == 100 and not state["enabled"]
+        assert state["balance"] == 1000 and not state["enabled"]
+        assert [w["equity"] for w in state["wallets"]] == [1000,1000,1000]
         assert client.post(path, json={"enabled": True}).status_code in (401, 403)
         response = client.post(path, headers={"X-API-Token": "secret-test-token"}, json={"enabled": True})
         assert response.json()["enabled"]
     with _create_test_client(tmp_path) as client:
         assert client.get("/api/sniper/latest").json()["cross_paper"]["enabled"]
+
+
+def test_sniper_fees_round_trip_and_replay_auth(tmp_path):
+    headers = {"X-API-Token": "secret-test-token"}
+    with _create_test_client(tmp_path) as client:
+        platform = client.app.state.platform
+        platform.env_file_path = tmp_path/"test.env"
+        url = "/api/settings/update"
+        values = {"sniper_default_taker_bps":4.5,"sniper_web_fees_bps":{"SOL/USDT":0,"BTC/USDT":2.5},
+                  "sniper_risk_usd":12,"sniper_telegram_min_score":79}
+        assert client.post(url,json=values,headers=headers).status_code==200
+        assert EnvSettings(_env_file=platform.env_file_path).sniper_web_fees_bps==values["sniper_web_fees_bps"]
+        assert client.get("/api/sniper/cross-paper").json()["threshold"]==79
+        assert client.get("/api/sniper/cross-paper").json()["default_taker_bps"]==4.5
+        assert EnvSettings(_env_file=platform.env_file_path).sniper_default_taker_bps==4.5
+        for bad in (0,-1,100):
+            assert client.post(url,json={"sniper_default_taker_bps":bad},headers=headers).status_code==422
+        for fees in ({"SOL/USDT":-1},{"BTC":0},{"SOL/USDT":100}):
+            assert client.post(url,json={"sniper_web_fees_bps":fees},headers=headers).status_code==422
+        audit = "/api/sniper/v8/evaluation?cutoff=0"
+        assert client.get(audit).status_code in (401,403)
+        assert client.get(audit,headers=headers).json()["status"]=="INSUFFICIENT_DATA"
+        assert client.get("/api/sniper/v8/replay?snapshot_id=unknown",headers=headers).status_code==404

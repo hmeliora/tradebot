@@ -70,39 +70,42 @@ def check_entry(signal: SniperSignal, book: Optional[OrderBookSnapshot],
         return reject("Giá entry không hợp lệ")
     required = 5 * abs(midpoint - signal.stop_loss) / midpoint
     leverage = signal.suggested_leverage
-    result.update(min_leverage=min_leverage, suggested_leverage=leverage,
+    result.update(min_leverage=1, suggested_leverage=leverage,
                   margin_mode=signal.margin_mode.upper())
-    if not math.isfinite(leverage) or leverage < 1 or min_leverage < 1:
+    if not math.isfinite(leverage) or leverage < 1:
         return reject("Đòn bẩy không hợp lệ")
-    if leverage < min_leverage:
-        return reject(f"Size chỉ cho phép {leverage:g}×, thấp hơn mức yêu cầu {min_leverage}×")
+    entry = estimate_vwap_execution(book, OrderSide.BUY if long else OrderSide.SELL, signal.suggested_notional_usd)
+    exit_est = estimate_vwap_execution(book, OrderSide.SELL if long else OrderSide.BUY, signal.suggested_notional_usd)
+    if (not entry.sufficient_depth or not exit_est.sufficient_depth
+            or min(entry.filled_notional_usd, exit_est.filled_notional_usd) + 1e-8 < signal.suggested_notional_usd):
+        return reject("Không đủ độ sâu sổ lệnh cho size vào/ra")
     if signal.margin_mode.upper() == "CROSS":
         stop_frac = abs(midpoint - signal.stop_loss) / midpoint
         stop_loss_usd = signal.suggested_notional_usd * stop_frac
-        exit_notional_at_sl = signal.suggested_notional_usd * (1.0 - stop_frac)
+        exit_notional_at_sl = signal.suggested_notional_usd * (1.0 - sign * stop_frac)
         fees_through_sl_usd = signal.suggested_notional_usd * taker_fee + exit_notional_at_sl * taker_fee
         maintenance_at_sl_usd = exit_notional_at_sl * maintenance_margin_rate
-        equity_after_sl_usd = signal.account_equity_usd - stop_loss_usd - fees_through_sl_usd
+        # Depth impact relative to each touch, using current depth as an exit proxy.
+        slippage_usd = (entry.slippage_bps * signal.suggested_notional_usd
+                        + exit_est.slippage_bps * exit_notional_at_sl) / 10000
+        equity_after_sl_usd = signal.account_equity_usd - stop_loss_usd - fees_through_sl_usd - slippage_usd
         cross_safe = (
-            leverage == 50.0
-            and signal.account_equity_usd > 0.0
+            leverage <= 50.0
+            and math.isfinite(signal.account_equity_usd)
+            and signal.account_equity_usd >= signal.suggested_notional_usd / leverage + signal.suggested_notional_usd * taker_fee
             and equity_after_sl_usd > maintenance_at_sl_usd
         )
         result.update(
+            estimated_slippage_usd=round(slippage_usd, 4),
             cross_equity_cushion_ok=cross_safe,
             estimated_equity_after_sl_usd=round(equity_after_sl_usd, 2),
             estimated_maintenance_at_sl_usd=round(maintenance_at_sl_usd, 2),
             estimated_fees_through_sl_usd=round(fees_through_sl_usd, 2),
         )
         if not cross_safe:
-            return reject("Cross 50× không đủ equity ước tính để chịu Hard SL và maintenance margin")
+            return reject("Cross vượt trần 50× hoặc không đủ equity ước tính để chịu Hard SL và maintenance margin")
     elif 0.85 / leverage < required:
         return reject(f"{leverage:g}× không đạt vùng đệm 5× SL ({required:.2%})")
-    entry = estimate_vwap_execution(book, OrderSide.BUY if long else OrderSide.SELL, signal.suggested_notional_usd)
-    exit_est = estimate_vwap_execution(book, OrderSide.SELL if long else OrderSide.BUY, signal.suggested_notional_usd)
-    if (not entry.sufficient_depth or not exit_est.sufficient_depth
-            or min(entry.filled_notional_usd, exit_est.filled_notional_usd) + 1e-8 < signal.suggested_notional_usd):
-        return reject("Không đủ độ sâu sổ lệnh cho size vào/ra")
     price = entry.vwap_price
     touch = book.best_ask if long else book.best_bid
     if not (signal.entry_low <= touch <= signal.entry_high and signal.entry_low <= price <= signal.entry_high):

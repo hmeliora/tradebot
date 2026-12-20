@@ -40,11 +40,11 @@ class MakerScalpStrategy(BaseDirectionalStrategy):
         cfg = self._cfg
         min_ltf = max(cfg.ema_pullback_period, cfg.rsi_period, 25) + 5
         min_htf = max(cfg.htf_ema_slow, cfg.htf_ema_macro) + 5
-        if len(df_ltf) < min_ltf or len(df_htf) < min_htf:
+        if not cfg.enabled or len(df_ltf) < min_ltf or len(df_htf) < min_htf:
             return None
 
         regime_snap = detect_market_regime(df_htf, self._regime_cfg)
-        if regime_snap.adx_value < cfg.min_htf_adx:
+        if regime_snap.regime != MarketRegime.TRENDING or regime_snap.adx_value < cfg.min_htf_adx:
             return None
 
         htf_close = df_htf["close"]
@@ -63,7 +63,7 @@ class MakerScalpStrategy(BaseDirectionalStrategy):
             htf_bull = htf_fast > htf_slow and htf_fast > htf_fast_prev
             htf_bear = htf_fast < htf_slow and htf_fast < htf_fast_prev
 
-        if not (htf_bull or htf_bear):
+        if not (htf_bull or htf_bear) or (htf_bull and regime_snap.trend_bias != 1) or (htf_bear and regime_snap.trend_bias != -1):
             return None
 
         curr_open = float(df_ltf["open"].iloc[-1])

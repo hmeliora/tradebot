@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
@@ -436,6 +437,9 @@ class RealtimeMarketStream:
         on_large_liquidation: Optional[LiquidationCallback] = None,
         large_liquidation_usd: float = 500_000.0,
     ) -> None:
+        self.closed_bars = {}
+        self._last_trade_ids = {}
+        self._closed_queue = None
         self._tracked_symbols: Set[str] = {
             normalize_exchange_symbol(s) for s in (tracked_symbols or []) if str(s).strip()
         }
@@ -495,7 +499,7 @@ class RealtimeMarketStream:
             return False
         self._tracked_symbols = normalized
         self._symbols_version += 1
-        if self._running and self._cvd_task is None and self._tracked_symbols:
+        if self._running and self._liq_task is None and self._cvd_task is None and self._tracked_symbols:
             try:
                 self._cvd_task = asyncio.create_task(self._agg_trade_loop(), name="realtime-cvd-aggtrade-ws")
             except RuntimeError:
@@ -724,7 +728,7 @@ class RealtimeMarketStream:
                 "exchange": ev.exchange,
                 "timestamp": _ensure_utc(ev.timestamp).isoformat(),
             }
-            for ev in list(self._liq_events)[-14:][::-1]
+            for ev in list(self._liq_events)[-100:][::-1]
         ]
 
         return {
@@ -927,10 +931,7 @@ class RealtimeMarketStream:
         if self._running:
             return
         self._running = True
-        self._liq_task = asyncio.create_task(self._liquidation_loop(), name="realtime-liquidation-ws")
-        self._ticker_task = asyncio.create_task(self._ticker_loop(), name="realtime-ticker-ws")
-        if self._tracked_symbols:
-            self._cvd_task = asyncio.create_task(self._agg_trade_loop(), name="realtime-cvd-aggtrade-ws")
+        self._liq_task = asyncio.create_task(self._combined_market(), name="binance-market")
         if self._on_tick_batch is not None:
             self._flush_task = asyncio.create_task(self._tick_flush_loop(), name="realtime-tick-flush")
 
@@ -963,6 +964,120 @@ class RealtimeMarketStream:
                 raise
             except Exception as exc:
                 logger.debug("Tick batch callback error: %s", exc)
+
+    @property
+    def closed_queue(self):
+        if self._closed_queue is None:
+            self._closed_queue = asyncio.Queue(maxsize=256)
+        return self._closed_queue
+
+    async def _market_message(self, msg):
+        from binhphap.core.domain import Candle
+        data = msg.get("data", {})
+        if isinstance(data, list):
+            if msg.get("stream") not in ("!miniTicker@arr", "!markPrice@arr@1s"):
+                return
+            now_ms = _utc_now().timestamp() * 1000
+            msg = dict(msg, data=[item for item in data if isinstance(item, dict)
+                       and str(item.get("st", "1")) == "1" and isinstance(item.get("E"), (int, float))
+                       and -1000 <= now_ms-item["E"] <= 15000])
+            for point in parse_binance_ticker_stream_message(msg,self._tracked_symbols or None):
+                prev = self._tickers.get(point.symbol)
+                if (prev is None or point.updated_at >= prev.updated_at) and all(
+                    v is None or math.isfinite(v) for v in (point.mark_price, point.last_price, point.funding_rate_8h)
+                ):
+                    self.ingest_ticker(point)
+            return
+        if not isinstance(data, dict) or str(data.get("st","1")) != "1":
+            return
+        if data.get("e")=="kline":
+            k = data["k"]
+            interval = {"1m":60000,"3m":180000,"5m":300000,"1h":3600000}.get(k.get("i"))
+            if (k.get("x") is not True or not interval or k["t"] % interval
+                    or k.get("s", data["s"]) != data["s"]
+                    or k.get("T", k["t"] + interval - 1) != k["t"] + interval - 1
+                    or k["t"] + interval > _utc_now().timestamp()*1000 + 1000):
+                return
+            sym = normalize_exchange_symbol(data["s"])
+            bar = Candle(timestamp=datetime.fromtimestamp(k["t"]/1000,timezone.utc),
+                         open=float(k["o"]),high=float(k["h"]),low=float(k["l"]),
+                         close=float(k["c"]),volume=float(k["v"]))
+            if (not all(math.isfinite(v) for v in (bar.open,bar.high,bar.low,bar.close,bar.volume))
+                    or bar.low > min(bar.open,bar.close) or bar.high < max(bar.open,bar.close)):
+                return
+            series = self.closed_bars.setdefault((sym,k["i"]),deque(maxlen=600))
+            if not series or series[-1].timestamp<bar.timestamp:
+                series.append(bar)
+                if k["i"]=="1m" and not self.closed_queue.full():
+                    self.closed_queue.put_nowait((sym,k["t"]/1000+60))
+        elif data.get("e")=="aggTrade":
+            trade = parse_binance_agg_trade(data)
+            if (trade and isinstance(data.get("m"),bool) and isinstance(data.get("T"),int)
+                    and -1 <= (_utc_now()-trade.timestamp).total_seconds() <= 60
+                    and math.isfinite(trade.notional_usd)):
+                ident = data.get("a")
+                if isinstance(ident,int):
+                    if ident <= self._last_trade_ids.get(trade.symbol,-1):
+                        return
+                    self._last_trade_ids[trade.symbol] = ident
+                self.ingest_trade(trade)
+        elif data.get("e")=="forceOrder":
+            ev = parse_binance_force_order(data)
+            if (ev and isinstance(data["o"].get("T"),int) and math.isfinite(ev.notional_usd)
+                    and -1 <= (_utc_now()-ev.timestamp).total_seconds() <= 60):
+                self.ingest_liquidation_event(ev)
+                if self._on_large_liquidation and ev.notional_usd>=self.large_liquidation_usd:
+                    await self._on_large_liquidation(ev)
+
+    async def _combined_market(self):
+        import websockets
+        backoff = 1
+        while self._running:
+            version = self._symbols_version
+            symbols = sorted(self._tracked_symbols | {"BTC/USDT"})
+            streams = ["!forceOrder@arr","!miniTicker@arr","!markPrice@arr@1s"]
+            streams.extend(canonical_to_raw_usdt(sym).lower()+"@"+topic for sym in symbols
+                           for topic in ("aggTrade","kline_1m","kline_3m","kline_5m","kline_1h"))
+            try:
+                async with websockets.connect("wss://fstream.binance.com/market/stream",open_timeout=8,
+                                              close_timeout=4,max_size=2**23) as ws:
+                    await ws.send(json.dumps(dict(method="SUBSCRIBE",params=streams,id=1)))
+                    ack_by = asyncio.get_running_loop().time()+10
+                    deadline = asyncio.get_running_loop().time()+23*3600+50*60
+                    while self._running and version==self._symbols_version and asyncio.get_running_loop().time()<deadline:
+                        timeout = 30 if self._connected_cvd else ack_by - asyncio.get_running_loop().time()
+                        if timeout <= 0:
+                            raise asyncio.TimeoutError
+                        raw = await asyncio.wait_for(ws.recv(), timeout)
+                        try:
+                            msg = json.loads(raw)
+                        except (ValueError,TypeError):
+                            continue
+                        if not isinstance(msg,dict):
+                            continue
+                        if "code" in msg or "error" in msg:
+                            raise ValueError("Subscription rejected")
+                        if msg.get("id")==1:
+                            if msg.get("result", False) is not None:
+                                raise ValueError("Invalid subscription acknowledgement")
+                            self._connected_liq = self._connected_cvd = self._connected_ticker = True
+                            self._liq_exchange = self._cvd_exchange = self._ticker_exchange = "binance"
+                            self._cvd_subscribed_symbols = set(symbols)
+                            backoff = 1
+                        elif "data" in msg and self._connected_cvd:
+                            try:
+                                await self._market_message(msg)
+                            except (KeyError,TypeError,ValueError,OverflowError,AttributeError):
+                                logger.debug("Ignoring malformed Binance frame")
+            except Exception as exc:
+                logger.warning("Market stream reconnect: %s",type(exc).__name__)
+            finally:
+                self._connected_liq = self._connected_cvd = self._connected_ticker = False
+                self._cvd_subscribed_symbols.clear()
+                self._trades_by_symbol.clear()
+            if self._running:
+                await asyncio.sleep(backoff)
+            backoff = min(backoff*2,30)
 
     async def _liquidation_loop(self) -> None:
         """Auto-reconnecting Liquidation WS (Binance `!forceOrder@arr` primary, Bybit `allLiquidation` fallback)."""

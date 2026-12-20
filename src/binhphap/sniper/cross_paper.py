@@ -10,6 +10,7 @@ from binhphap.sniper.models import (
     SNIPER_TP_PRICE_MOVE,
 )
 
+MAX_OPEN_POSITIONS = 1
 NOTIONAL = 1000.0
 LEVERAGE = SNIPER_FIXED_LEVERAGE
 MARGIN = NOTIONAL / LEVERAGE
@@ -126,7 +127,7 @@ class CrossPaper:
         return max(MARGIN + NOTIONAL * fee, stop_loss + fees_through_stop + maintenance + 0.01)
 
     def enter(self, signal, price, fee, now, risk_parameters=None, funding_snapshot=None):
-        if self.state["position"] or signal.side not in ("LONG", "SHORT"):
+        if int(bool(self.state["position"])) >= MAX_OPEN_POSITIONS or signal.side not in ("LONG", "SHORT"):
             return False
         if not (math.isfinite(price) and price > 0 and 0 <= fee < 1):
             return False
@@ -258,6 +259,9 @@ class CrossPaper:
         p = self.state["position"]
         if not p:
             return
+        if not book or not book.bids or not book.asks:
+            self.reason = "MARKET_DATA_UNAVAILABLE"
+            return self.reason
         self.reason = "Chờ sổ lệnh mới, chưa định giá được"
         if (not book or not book.timestamp_verified or book.market_type != MarketType.FUTURES
                 or book.exchange != p["exchange"] or book.symbol != p["symbol"]
@@ -290,45 +294,32 @@ class CrossPaper:
             remaining -= take
             if remaining <= p["qty"] * 1e-12:
                 break
-        if remaining > p["qty"] * 1e-12:
-            pending_outcome = p.get("exit_reason")
-            if pending_outcome:
-                self.reason = f"Đã kích hoạt {pending_outcome}, chờ đủ độ sâu để đóng"
-                return
-            best_price = levels[0].price
-            worst_price = levels[-1].price
-            trigger_gross = direction * ((worst_price - p["entry"]) * p["qty"])
-            trigger_exit_fee = worst_price * p["qty"] * p["fee"]
-            trigger_equity = self.state["balance"] + trigger_gross - trigger_exit_fee
-            trigger_maintenance, _ = self._maintenance_requirement(p, worst_price)
-            if trigger_equity <= trigger_maintenance:
-                pending_outcome = "LIQ"
-                trigger_price = worst_price
-            elif direction * (best_price - p["tp"]) >= 0:
-                pending_outcome = "TP"
-                trigger_price = best_price
-            elif direction * (worst_price - p["sl"]) <= 0:
-                pending_outcome = "SL"
-                trigger_price = worst_price
-            else:
-                self.reason = "Thiếu thanh khoản để định giá đủ vị thế"
-                return
-            updated_position = {**p, "exit_reason": pending_outcome,
-                                "exit_trigger_price": trigger_price,
-                                "exit_triggered_at": stamp.isoformat()}
-            if self._commit(f"trigger:{p['signal_id']}:{stamp.isoformat()}", position=updated_position):
-                self.reason = f"Đã kích hoạt {pending_outcome}, chờ đủ độ sâu để đóng"
-            return
-        price = proceeds / p["qty"]
-        gross = direction * (proceeds - NOTIONAL)
-        exit_fee = proceeds * p["fee"]
-        equity = self.state["balance"] + gross - exit_fee
         liquidation_triggered = False
         if mark_fresh:
             mark_gross = direction * ((mark_price - p["entry"]) * p["qty"])
             mark_equity = self.state["balance"] + mark_gross
             maintenance, _ = self._maintenance_requirement(p, mark_price)
             liquidation_triggered = mark_equity <= maintenance
+        if remaining > p["qty"] * 1e-12:
+            # Preserve a confirmed trigger, but never infer liquidation from book impact.
+            self.reason = "MARKET_DATA_UNAVAILABLE"
+            best = levels[0].price
+            outcome = None
+            if liquidation_triggered:
+                outcome = "LIQ"
+            elif direction * (best - p["sl"]) <= 0:
+                outcome = "SL"
+            elif direction * (best - p["tp"]) >= 0:
+                outcome = "TP"
+            if outcome and (not p.get("exit_reason") or (liquidation_triggered and p["exit_reason"] != "LIQ")):
+                updated = dict(p, exit_reason=outcome, exit_trigger_price=mark_price if liquidation_triggered else best,
+                               exit_triggered_at=stamp.isoformat())
+                self._commit(f"trigger:{p['signal_id']}:{stamp.isoformat()}", position=updated)
+            return self.reason
+        price = proceeds / p["qty"]
+        gross = direction * (proceeds - NOTIONAL)
+        exit_fee = proceeds * p["fee"]
+        equity = self.state["balance"] + gross - exit_fee
         if not math.isfinite(equity):
             return
         tp_gross_target = direction * (p["tp"] - p["entry"]) * p["qty"]
@@ -338,10 +329,10 @@ class CrossPaper:
                           mark_price=mark_price if mark_fresh else None,
                           mark_fresh=mark_fresh)
         self.reason = "Theo dõi VWAP thoát"
-        if p.get("exit_reason"):
-            outcome = p["exit_reason"]
-        elif liquidation_triggered:
+        if liquidation_triggered:
             outcome = "LIQ"
+        elif p.get("exit_reason"):
+            outcome = p["exit_reason"]
         elif tp_gross_target > 0 and gross >= tp_gross_target - 1e-9:
             outcome = "TP"
         elif sl_gross_target < 0 and gross <= sl_gross_target + 1e-9:

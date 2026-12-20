@@ -16,11 +16,17 @@ arbitrage_v2:
 regime_detector:
   adx_period: 14
   adx_trending_threshold: 23.0
+  adx_strong_trend_threshold: 30.0
   adx_ranging_threshold: 18.0
   atr_period: 14
+  compression_atr_pct: 0.45
   high_volatility_atr_pct: 2.5
 
 directional_trend:
+  retest_enabled: true
+  flag_enabled: true
+  donchian_max_extension_atr: 3.0
+  cost_buffer_bps: 5.0
   enabled: true
   htf_timeframe: "1h"
   ltf_timeframe: "15m"
@@ -28,8 +34,21 @@ directional_trend:
   htf_ema_slow: 55
   htf_ema_macro: 200
   ltf_donchian_period: 48
+  pullback_enabled: true
+  pullback_ema_period: 21
+  pullback_rsi_period: 14
+  pullback_rsi_long_min: 42.0
+  pullback_rsi_long_max: 68.0
+  pullback_rsi_short_min: 32.0
+  pullback_rsi_short_max: 58.0
+  pullback_max_ema_distance_atr: 0.35
+  pullback_min_volume_ratio: 1.0
+  pullback_min_body_ratio: 0.35
   supertrend_period: 10
   supertrend_multiplier: 3.0
+  supertrend_reentry_enabled: true
+  supertrend_min_volume_ratio: 1.1
+  supertrend_min_body_ratio: 0.35
   volume_ma_period: 20
   min_volume_ratio: 1.4
   min_body_ratio: 0.50
@@ -70,6 +89,13 @@ maker_scalp:
   prefer_maker_orders: true
 
 mean_reversion:
+  sfp_enabled: true
+  squeeze_enabled: true
+  fakeout_enabled: true
+  squeeze_width_atr: 3.0
+  squeeze_volume_ratio: 1.5
+  squeeze_rr: 2.2
+  cost_buffer_bps: 5.0
   enabled: true
   htf_timeframe: "1h"
   ltf_timeframe: "15m"

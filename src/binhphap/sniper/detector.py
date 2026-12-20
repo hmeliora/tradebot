@@ -1,7 +1,7 @@
 """Zero-interference M1/M3/M5 Manual Scalp Sniper V2 ("A+ ONLY — No Edge, No Trade").
 
 Takes ONE M1 candle feed per symbol and resamples locally into M3, M5, M15 (zero extra API calls).
-Implements 16 Quant setups plus a news-confirmed breakout, with a 6-Gate A+ Confluence Grader:
+Implements 19 setups including a news-confirmed breakout, with a 6-Gate A+ Confluence Grader:
 1. SFP_LIQUIDITY_SWEEP (M3/M5)
 2. VWAP_EMA9_PULLBACK (M5 aligned with M15)
 3. MICRO_FLUSH_RECLAIM (M1 panic flush reclaim)
@@ -21,6 +21,7 @@ Defenses built in:
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -28,6 +29,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import numpy as np
 import pandas as pd
 
+from binhphap.config.models import StrategiesConfig
+from binhphap.strategies.price_action import PriceAction
 from binhphap.core.domain import BTCMacroContext, Candle
 from binhphap.exchanges.historical_store import closed_candles
 from binhphap.intel.feeds import AICaller
@@ -43,7 +46,9 @@ from binhphap.sniper.models import (
     SNIPER_TP_ROE_PCT,
 )
 from binhphap.sniper.tracker import SniperHitRateTracker
+from binhphap.sniper.trend import context as trend_state
 from binhphap.sniper.entry_guard import executable_reward
+from binhphap.sniper.countertrend import CounterWatch
 
 
 def _candles_to_df(candles: List[Candle]) -> pd.DataFrame:
@@ -162,6 +167,8 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
 
 # V4.0 Quant Predator: 4 Strictly Orthogonal Strategy Schools (prevents double-counting same-family signals)
 SETUP_SCHOOL_MAP: Dict[str, str] = {
+    "MICRO_FLAG": "STRUCTURE",
+    "COMPRESSION_FAKEOUT": "LIQUIDITY",
     # School 1: Structure & Expansion
     "VWAP_STRUCTURE_BREAKOUT": "STRUCTURE",
     "BREAK_AND_RETEST_FLIP": "STRUCTURE",
@@ -182,6 +189,7 @@ SETUP_SCHOOL_MAP: Dict[str, str] = {
     # School 4: Cross-Asset Statistical Relative Value
     "BTC_LEADER_ALT_LAGGARD": "CROSS_ASSET",
     "STAT_BTC_ZSCORE_SNAPBACK": "CROSS_ASSET",
+    "NEWS_REACTION_BREAKOUT": "EVENT",
 }
 
 
@@ -420,6 +428,7 @@ def grade_sniper_signal(
     pdl_price: Optional[float] = None,
     regime_label: Optional[str] = None,
     min_a_plus_score: float = 80.0,
+    defer_rr: bool = False,
 ) -> SniperSignal:
     """Apply the 6-Gate Autonomous 'A+ ONLY' Confluence Grader (0..100).
 
@@ -489,6 +498,7 @@ def grade_sniper_signal(
             "BTC_LEADER_ALT_LAGGARD",
             "VWAP_EMA9_PULLBACK",
             "VWAP_STRUCTURE_BREAKOUT",
+            "MICRO_FLAG",
             "BREAK_AND_RETEST_FLIP",
             "FVG_VWAP_MITIGATION",
             "NEWS_REACTION_BREAKOUT",
@@ -510,6 +520,7 @@ def grade_sniper_signal(
     eff_pdl = pdl_price if pdl_price is not None else signal.pdl_price
     entry_mid = (signal.entry_low + signal.entry_high) / 2.0
     is_rev_setup = signal.setup_name in (
+        "COMPRESSION_FAKEOUT",
         "SFP_LIQUIDITY_SWEEP",
         "MICRO_FLUSH_RECLAIM",
         "CVD_ABSORPTION_REVERSAL",
@@ -580,12 +591,14 @@ def grade_sniper_signal(
         trend_is_bull = eff_regime == "TRENDING_BULL"
         counter_trend = (trend_is_bull and side == "SHORT") or ((not trend_is_bull) and side == "LONG")
         range_reversion_setups = (
+            "COMPRESSION_FAKEOUT",
             "VALUE_AREA_FAILED_AUCTION",
             "SFP_LIQUIDITY_SWEEP",
             "STAT_BTC_ZSCORE_SNAPBACK",
         )
         trend_aligned_setups = (
             "VWAP_STRUCTURE_BREAKOUT",
+            "MICRO_FLAG",
             "BREAK_AND_RETEST_FLIP",
             "FVG_VWAP_MITIGATION",
             "VWAP_EMA9_PULLBACK",
@@ -606,9 +619,11 @@ def grade_sniper_signal(
         late_trend_setups = (
             "VWAP_EMA9_PULLBACK",
             "VWAP_STRUCTURE_BREAKOUT",
+            "MICRO_FLAG",
             "BREAK_AND_RETEST_FLIP",
         )
         range_edge_setups = (
+            "COMPRESSION_FAKEOUT",
             "VALUE_AREA_FAILED_AUCTION",
             "SFP_LIQUIDITY_SWEEP",
             "WHALE_WALL_BOUNCE",
@@ -667,12 +682,12 @@ def grade_sniper_signal(
             and (0.85 / signal.suggested_leverage) >= 5.0 * (signal.sl_distance_pct / 100.0)
         )
     full_tp1_exit = signal.tp1_close_pct == 100
-    rr_valid = (signal.rr_tp1 >= 0.32) if full_tp1_exit else (
+    rr_valid = (defer_rr or signal.rr_tp1 >= 0.32) if full_tp1_exit else (
         signal.rr_tp2 >= (0.45 if signal.fast_scalp_profile else 1.5)
     )
     if not rr_valid or not liq_safe:
         hard_veto = True
-        failed.append(f"Không đạt chuẩn toán an toàn (R:R 1:{signal.rr_tp2:.2f}, MarginSafe={liq_safe})")
+        failed.append(f"Không đạt chuẩn toán an toàn (R:R 1:{executable_reward(signal):.2f}, MarginSafe={liq_safe})")
     else:
         if full_tp1_exit:
             # Reference-only TP2 must never inflate executable reward scoring.
@@ -685,7 +700,7 @@ def grade_sniper_signal(
             rr_pts += 4.0 if signal.rr_tp1 >= 1.0 else 2.0
         score += rr_pts
         if full_tp1_exit:
-            passed.append(f"Chốt 100% TP1 {signal.rr_tp1:.2f}R · TP2 tham khảo · Cross margin còn trên maintenance tại SL")
+            passed.append(f"Chốt 100% TP1 {signal.rr_tp1:.2f}R · Cross margin còn trên maintenance tại SL")
         else:
             passed.append(f"Chốt nhanh TP1 1:{signal.rr_tp1:.2f} / TP2 1:{signal.rr_tp2:.2f} · Thanh lý xa >=5x SL")
 
@@ -836,9 +851,6 @@ def _build_signal(
     if fast_scalp_profile:
         if rr1 < 0.32:
             return None
-    else:
-        if rr1 < 0.88 or rr2 < 1.5:
-            return None
 
     btc_z = btc_context.btc_15m_zscore if btc_context is not None else 0.0
     btc_shock = btc_context.shock_state if btc_context is not None else "calm"
@@ -902,6 +914,7 @@ def _detect_sfp_sweep(
     mexc_ref_price: Optional[float],
     account_equity_usd: float,
     trend_day_dir: Optional[str] = None,
+    fast_scalp_profile: bool = True,
 ) -> Optional[SniperSignal]:
     """Setup 1: M3/M5 Liquidity Sweep + SFP reclaim inside prior swing level."""
     if len(df_tf) < 22:
@@ -955,6 +968,7 @@ def _detect_sfp_sweep(
             tp2 = max(bar_close + 2.20 * sl_dist, swing_high)
             conf = 0.66 + min(0.14, (vol_ratio - 1.75) * 0.05) + (0.08 if obi > 0.15 else 0.0)
             return _build_signal(
+                fast_scalp_profile=fast_scalp_profile,
                 symbol=symbol,
                 timeframe=timeframe,
                 setup_name="SFP_LIQUIDITY_SWEEP",
@@ -996,6 +1010,7 @@ def _detect_sfp_sweep(
             tp2 = min(bar_close - 2.20 * sl_dist, swing_low)
             conf = 0.66 + min(0.14, (vol_ratio - 1.75) * 0.05) + (0.08 if obi < -0.15 else 0.0)
             return _build_signal(
+                fast_scalp_profile=fast_scalp_profile,
                 symbol=symbol,
                 timeframe=timeframe,
                 setup_name="SFP_LIQUIDITY_SWEEP",
@@ -1031,6 +1046,7 @@ def _detect_vwap_ema9_pullback(
     obi: float,
     mexc_ref_price: Optional[float],
     account_equity_usd: float,
+    fast_scalp_profile: bool = True,
 ) -> Optional[SniperSignal]:
     """Setup 2: M15 Trend-Aligned M5 Pullback to Session VWAP / EMA9."""
     if len(df_m5) < 22 or len(df_m15) < 6:
@@ -1080,6 +1096,7 @@ def _detect_vwap_ema9_pullback(
             tp2 = bar_close + 2.25 * sl_dist
             conf = 0.68 + (0.08 if obi > 0.15 else 0.0) + (0.06 if (btc_context and btc_context.btc_1h_trend_bias == "bullish") else 0.0)
             return _build_signal(
+                fast_scalp_profile=fast_scalp_profile,
                 symbol=symbol,
                 timeframe="5m",
                 setup_name="VWAP_EMA9_PULLBACK",
@@ -1124,6 +1141,7 @@ def _detect_vwap_ema9_pullback(
             tp2 = bar_close - 2.25 * sl_dist
             conf = 0.68 + (0.08 if obi < -0.15 else 0.0) + (0.06 if (btc_context and btc_context.btc_1h_trend_bias == "bearish") else 0.0)
             return _build_signal(
+                fast_scalp_profile=fast_scalp_profile,
                 symbol=symbol,
                 timeframe="5m",
                 setup_name="VWAP_EMA9_PULLBACK",
@@ -1159,6 +1177,7 @@ def _detect_micro_flush_reclaim(
     mexc_ref_price: Optional[float],
     account_equity_usd: float,
     trend_day_dir: Optional[str] = None,
+    fast_scalp_profile: bool = True,
 ) -> Optional[SniperSignal]:
     """Setup 3: M1 panic flush bar immediately reclaimed >= 50% with supportive OBI."""
     if len(df_m1) < 25:
@@ -1210,6 +1229,7 @@ def _detect_micro_flush_reclaim(
             tp2 = rec_close + 2.00 * sl_dist
             conf = 0.65 + min(0.15, (vol_mult - 2.2) * 0.04) + min(0.10, max(0.0, obi) * 0.2)
             return _build_signal(
+                fast_scalp_profile=fast_scalp_profile,
                 symbol=symbol,
                 timeframe="1m",
                 setup_name="MICRO_FLUSH_RECLAIM",
@@ -1250,6 +1270,7 @@ def _detect_micro_flush_reclaim(
             tp2 = rec_close - 2.00 * sl_dist
             conf = 0.65 + min(0.15, (vol_mult - 2.2) * 0.04) + min(0.10, max(0.0, -obi) * 0.2)
             return _build_signal(
+                fast_scalp_profile=fast_scalp_profile,
                 symbol=symbol,
                 timeframe="1m",
                 setup_name="MICRO_FLUSH_RECLAIM",
@@ -1287,6 +1308,7 @@ def _detect_funding_countdown_rebound(
     funding_rate_8h: Optional[float],
     next_funding_time: Optional[datetime] = None,
     funding_interval_hours: Optional[int] = None,
+    fast_scalp_profile: bool = True,
 ) -> Optional[SniperSignal]:
     """Funding rebound inside [T-3m, T+12m], using the venue's actual settlement schedule."""
     if funding_rate_8h is None or abs(funding_rate_8h) < 0.00035 or len(df_m3) < 20:
@@ -1333,6 +1355,7 @@ def _detect_funding_countdown_rebound(
             tp2 = max(cur_vwap + 0.5 * cur_atr, bar_close + 2.10 * sl_dist)
             conf = 0.72 + min(0.12, abs(funding_rate_8h) * 120.0) + (0.06 if obi > 0.15 else 0.0)
             return _build_signal(
+                fast_scalp_profile=fast_scalp_profile,
                 symbol=symbol,
                 timeframe="3m",
                 setup_name="FUNDING_COUNTDOWN_REBOUND",
@@ -1371,6 +1394,7 @@ def _detect_funding_countdown_rebound(
             tp2 = min(cur_vwap - 0.5 * cur_atr, bar_close - 2.10 * sl_dist)
             conf = 0.72 + min(0.12, abs(funding_rate_8h) * 120.0) + (0.06 if obi < -0.15 else 0.0)
             return _build_signal(
+                fast_scalp_profile=fast_scalp_profile,
                 symbol=symbol,
                 timeframe="3m",
                 setup_name="FUNDING_COUNTDOWN_REBOUND",
@@ -1405,6 +1429,7 @@ def _detect_volatility_squeeze_breakout(
     obi: float,
     mexc_ref_price: Optional[float],
     account_equity_usd: float,
+    fast_scalp_profile: bool = True,
 ) -> Optional[SniperSignal]:
     """Setup 5: M5 Volatility Squeeze Breakout (Bollinger Bands coiled inside Keltner Channel -> Volume Expansion)."""
     if len(df_m5) < 22:
@@ -1475,6 +1500,7 @@ def _detect_volatility_squeeze_breakout(
             + (0.05 if (btc_context and btc_context.btc_1h_trend_bias == "bullish") else 0.0)
         )
         return _build_signal(
+            fast_scalp_profile=fast_scalp_profile,
             symbol=symbol,
             timeframe="5m",
             setup_name="VOLATILITY_SQUEEZE_BREAKOUT",
@@ -1519,6 +1545,7 @@ def _detect_volatility_squeeze_breakout(
             + (0.05 if (btc_context and btc_context.btc_1h_trend_bias == "bearish") else 0.0)
         )
         return _build_signal(
+            fast_scalp_profile=fast_scalp_profile,
             symbol=symbol,
             timeframe="5m",
             setup_name="VOLATILITY_SQUEEZE_BREAKOUT",
@@ -1553,6 +1580,7 @@ def _detect_session_orb_breakout(
     obi: float,
     mexc_ref_price: Optional[float],
     account_equity_usd: float,
+    fast_scalp_profile: bool = True,
 ) -> Optional[SniperSignal]:
     """Setup 6: M5 Opening Range Breakout (London Open 08:00 UTC / 15:00 VN & NY Open 13:30 UTC / 20:30 VN)."""
     if len(df_m5) < 18:
@@ -1632,6 +1660,7 @@ def _detect_session_orb_breakout(
             + (0.05 if (btc_context and btc_context.btc_1h_trend_bias == "bullish") else 0.0)
         )
         return _build_signal(
+            fast_scalp_profile=fast_scalp_profile,
             symbol=symbol,
             timeframe="5m",
             setup_name="SESSION_ORB_BREAKOUT",
@@ -1676,6 +1705,7 @@ def _detect_session_orb_breakout(
             + (0.05 if (btc_context and btc_context.btc_1h_trend_bias == "bearish") else 0.0)
         )
         return _build_signal(
+            fast_scalp_profile=fast_scalp_profile,
             symbol=symbol,
             timeframe="5m",
             setup_name="SESSION_ORB_BREAKOUT",
@@ -3125,7 +3155,7 @@ def _detect_news_reaction_breakout(
     fast_scalp_profile: bool = True,
 ) -> Optional[SniperSignal]:
     """Setup #17: trade fresh, directional news only after a confirmed M1 impulse."""
-    if not fast_scalp_profile or news_decision is None or len(df_m1) < 26:
+    if news_decision is None or len(df_m1) < 26:
         return None
 
     now_utc = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
@@ -3319,13 +3349,27 @@ def detect_sniper_setups(
     next_funding_time: Optional[datetime] = None,
     funding_interval_hours: Optional[int] = None,
     liquidation_by_side: Optional[Dict[str, float]] = None,
+    candles_h1: Optional[List[Candle]] = None,
+    strategies: Optional[StrategiesConfig] = None,
+    phase_context: Optional[Dict[str, str]] = None,
+    counter_watch: Optional[CounterWatch] = None,
+    taker_fee: float = 0.0005,
+    decision_time: Optional[datetime] = None,
+    trend_context: Optional[Dict[str, Any]] = None,
+    rejected_signals: Optional[List[SniperSignal]] = None,
+    split_frames: bool = False,
+    independent: bool = False,
+    tp1_only: bool = False,
+    defer_rr: bool = False,
+    news_by_side: Optional[Dict[str, NewsShieldDecision]] = None,
 ) -> List[SniperSignal]:
-    """Detect 16 M1/M3/M5 Quant setups plus news reaction, then grade and fuse S-TIER signals.
+    """Detect 19 M1/M3/M5 setups including news reaction, then grade and fuse S-TIER signals.
 
     100% backward-compatible with Contract #015 when optional V2/V4 parameters are omitted.
     """
-    as_of = datetime.now(timezone.utc)
-    df_m1 = _candles_to_df(closed_candles(candles_m1, "1m", as_of))
+    as_of = decision_time or datetime.now(timezone.utc)
+    minute_bars = closed_candles(candles_m1, "1m", as_of)
+    df_m1 = _candles_to_df(minute_bars)
     if len(df_m1) < 30:
         return []
 
@@ -3334,13 +3378,26 @@ def detect_sniper_setups(
     df_m15, _ = _resample_ohlcv(df_m1, 15, closed_only=True)
     df_btc_m1 = _candles_to_df(closed_candles(btc_candles_m1, "1m", as_of)) if btc_candles_m1 else None
     trend_day_dir = _detect_trend_day_direction(df_m15)
-    regime_label = _classify_m15_regime(df_m15)
+    cutoff = df_m1.iloc[-1]["timestamp"].to_pydatetime() + timedelta(minutes=1)
+    if trend_context and trend_context.get("closed_at") != cutoff.timestamp():
+        return []
+    if not trend_context and len(minute_bars)>=300 and candles_h1 and len(candles_h1)>=57:
+        try:
+            trend_context = trend_state(minute_bars,candles_h1,0)
+        except ValueError:
+            return []
+    # Standalone historical fixtures without H1 retain the original M15-only classifier.
+    if trend_context:
+        regime_label = {"UP":"TRENDING_BULL", "DOWN":"TRENDING_BEAR", "RANGE":"RANGING"}[
+            trend_context["alignment"]["M15"]]
+    else:
+        regime_label = _classify_m15_regime(df_m15)
 
     raw_found: List[SniperSignal] = []
 
     if m3_just_closed:
         sig_sfp_m3 = _detect_sfp_sweep(
-            symbol, df_m3, "3m", btc_context, obi, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir
+            symbol, df_m3, "3m", btc_context, obi, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir, fast_scalp_profile=fast_scalp_profile,
         )
         if sig_sfp_m3 is not None:
             raw_found.append(sig_sfp_m3)
@@ -3348,7 +3405,7 @@ def detect_sniper_setups(
         sig_fund = _detect_funding_countdown_rebound(
             symbol, df_m3, btc_context, obi, mexc_ref_price, account_equity_usd,
             funding_rate_8h=funding_rate_8h, next_funding_time=next_funding_time,
-            funding_interval_hours=funding_interval_hours,
+            funding_interval_hours=funding_interval_hours, fast_scalp_profile=fast_scalp_profile,
         )
         if sig_fund is not None:
             raw_found.append(sig_fund)
@@ -3397,25 +3454,25 @@ def detect_sniper_setups(
 
     if m5_just_closed:
         sig_sfp_m5 = _detect_sfp_sweep(
-            symbol, df_m5, "5m", btc_context, obi, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir
+            symbol, df_m5, "5m", btc_context, obi, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir, fast_scalp_profile=fast_scalp_profile,
         )
         if sig_sfp_m5 is not None:
             raw_found.append(sig_sfp_m5)
 
         sig_pb = _detect_vwap_ema9_pullback(
-            symbol, df_m5, df_m15, btc_context, obi, mexc_ref_price, account_equity_usd
+            symbol, df_m5, df_m15, btc_context, obi, mexc_ref_price, account_equity_usd, fast_scalp_profile=fast_scalp_profile,
         )
         if sig_pb is not None:
             raw_found.append(sig_pb)
 
         sig_sq = _detect_volatility_squeeze_breakout(
-            symbol, df_m5, btc_context, obi, mexc_ref_price, account_equity_usd
+            symbol, df_m5, btc_context, obi, mexc_ref_price, account_equity_usd, fast_scalp_profile=fast_scalp_profile,
         )
         if sig_sq is not None:
             raw_found.append(sig_sq)
 
         sig_orb = _detect_session_orb_breakout(
-            symbol, df_m5, btc_context, obi, mexc_ref_price, account_equity_usd
+            symbol, df_m5, btc_context, obi, mexc_ref_price, account_equity_usd, fast_scalp_profile=fast_scalp_profile,
         )
         if sig_orb is not None:
             raw_found.append(sig_orb)
@@ -3463,7 +3520,7 @@ def detect_sniper_setups(
             raw_found.append(sig_div_m5)
 
     sig_flush = _detect_micro_flush_reclaim(
-        symbol, df_m1, btc_context, obi, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir
+        symbol, df_m1, btc_context, obi, mexc_ref_price, account_equity_usd, trend_day_dir=trend_day_dir, fast_scalp_profile=fast_scalp_profile,
     )
     if sig_flush is not None:
         raw_found.append(sig_flush)
@@ -3520,12 +3577,69 @@ def detect_sniper_setups(
     if sig_news is not None:
         raw_found.append(sig_news)
 
+    # Higher frames provide context only. Every trigger belongs to a freshly closed small bar.
+    # The TP1 simulator checks actual VWAP, padded stop and costs in policy.size.
+    defer_rr = defer_rr and tp1_only and independent and not fast_scalp_profile
+    if not defer_rr and not fast_scalp_profile:
+        raw_found = [s for s in raw_found if s.rr_tp1 >= .88]
+    if strategies is not None:
+        if trend_context:
+            phase = trend_context["frames"]["M5"]["state"]
+            macro_state = trend_context["frames"]["H1"]["state"]
+        else:
+            phase = macro_state = "unavailable"
+        if phase_context is not None:
+            phase_context.update(h1=macro_state, m15=regime_label, m5=phase)
+        # Route the high-frame disagreements to Research later, preserving the candidates.
+        adx_value = trend_context["frames"]["M5"]["adx"] if trend_context else 0.0
+        is_range = phase in ("ranging", "volatility_compression")
+        config = strategies.mean_reversion if is_range else strategies.directional_trend
+        frames = (("1m", df_m1, True), ("3m", df_m3, m3_just_closed), ("5m", df_m5, m5_just_closed))
+        if counter_watch is not None and phase_context is not None:
+            try:
+                counter_watch.scan([(int(tf[:-1]), frame, closed) for tf, frame, closed in frames],
+                                   phase_context, taker_fee)
+            except Exception:
+                logging.getLogger(__name__).exception("Counter watch failed for %s", symbol)
+        for tf, frame, just_closed in frames:
+            if not just_closed or not config.enabled or len(frame) < 23:
+                continue
+            if phase in ("transition", "high_volatility", "unavailable") or macro_state == "high_volatility":
+                continue
+            action = PriceAction.prepare(frame, _atr(frame).to_numpy(dtype=float))
+            candidate = action.evaluate(len(frame)-1, phase, adx_value,
+                                        config.model_copy(update={"ltf_timeframe": tf, "htf_timeframe": "5m"}),
+                                        "mexc", symbol, taker_fee, defer_rr=defer_rr)
+            if candidate is None:
+                continue
+            side = candidate.side.value.upper()
+            sign = 1 if side == "LONG" else -1
+            if any(sig.setup_name == candidate.setup_name and sig.timeframe == tf and sig.side == side for sig in raw_found):
+                continue
+            px = candidate.entry_price
+            pad = min(candidate.atr * 0.1, px * 0.0005, abs(px - candidate.stop_loss) * 0.2)
+            signal = _build_signal(
+                symbol=symbol, timeframe=tf, setup_name=candidate.setup_name, side=side,
+                entry_low=px-pad, entry_high=px+pad, max_chase_price=px+sign*2*pad,
+                stop_loss=candidate.stop_loss, tp1=candidate.take_profit, tp2=candidate.take_profit,
+                ttl_seconds=90, time_exit_minutes=20, confidence_score=candidate.confidence_score,
+                ts=frame.iloc[-1]["timestamp"].to_pydatetime(), btc_context=btc_context, obi=obi,
+                mexc_ref_price=mexc_ref_price, account_equity_usd=account_equity_usd,
+                reasons=[candidate.reason, f"H1 {macro_state} · M15 {regime_label} · M5 {phase}"],
+                fast_scalp_profile=fast_scalp_profile,
+            )
+            if signal is not None and (fast_scalp_profile or defer_rr or signal.rr_tp1 >= .88):
+                raw_found.append(signal)
+
+    raw_found = [sig for sig in raw_found if sig.timeframe in ("1m", "3m", "5m")]
     graded: List[SniperSignal] = []
     for sig in raw_found:
+        if tp1_only:
+            sig = sig.model_copy(update={"tp1_close_pct":100,"tp2_reference_only":True})
         g_sig = grade_sniper_signal(
             sig,
             btc_context=btc_context,
-            news_decision=news_decision,
+            news_decision=(news_by_side or {}).get(sig.side,news_decision),
             hit_rate_tracker=hit_rate_tracker,
             trend_day_dir=trend_day_dir,
             spot_perp_basis_bps=spot_perp_basis_bps,
@@ -3536,15 +3650,26 @@ def detect_sniper_setups(
             pdh_price=pdh_price,
             pdl_price=pdl_price,
             regime_label=regime_label,
+            defer_rr=defer_rr,
             min_a_plus_score=min_a_plus_score,
         )
         # Remove signals rejected by score, setup health, regime or other deterministic grading gates.
         if g_sig.grade == "REJECTED":
+            if rejected_signals is not None:
+                rejected_signals.append(g_sig)
             continue
         graded.append(g_sig)
 
     # V4.0 Tier 1: Fuse multiple orthogonal schools into S-TIER (or penalize direction conflict)
-    fused = fuse_multi_school_signals(graded, min_a_plus_score=min_a_plus_score)
+    if independent:
+        # Keep every entry/stop plan until after venue checks. Only legacy callers
+        # collapse a frame to one representative before risk and execution checks.
+        fused = graded
+    elif split_frames:
+        fused = [sig for tf in ("1m","3m","5m") for sig in fuse_multi_school_signals(
+            [s for s in graded if s.timeframe==tf], min_a_plus_score=min_a_plus_score)]
+    else:
+        fused = fuse_multi_school_signals(graded, min_a_plus_score=min_a_plus_score)
     if strict_a_plus_only:
         fused = [s for s in fused if s.grade in ("S", "A+")]
     return fused
@@ -3572,6 +3697,26 @@ def select_top_sniper_wave(
     return ranked[:max_signals]
 
 
+CONFLICT_GAP = 3.0
+
+
+def blocked_directions(signals):
+    """One winner per symbol, or observe both when scores are within three points."""
+    scores = {}
+    for sig in signals:
+        if sig.grade == "REJECTED" or sig.ai_verdict == "REJECT":
+            continue
+        sides = scores.setdefault(sig.symbol.upper(), {})
+        sides[sig.side] = max(sides.get(sig.side, 0), sig.confluence_score)
+    blocked = set()
+    for symbol, sides in scores.items():
+        if len(sides) > 1:
+            best = max(sides.values())
+            tied = best - min(sides.values()) <= CONFLICT_GAP
+            blocked.update((symbol, side) for side, score in sides.items() if tied or score < best)
+    return blocked
+
+
 def select_a_plus_sniper_wave(
     signals: List[SniperSignal],
     max_signals: int = 2,
@@ -3592,6 +3737,9 @@ def select_a_plus_sniper_wave(
 
     graded_all: List[SniperSignal] = []
     for sig in signals:
+        if sig.grade == "REJECTED" or sig.ai_verdict == "REJECT":
+            rejected_pool.append(sig)
+            continue
         news_dec = (
             news_shield.evaluate_trade_safety(sig.symbol, sig.side, now=now)
             if news_shield is not None
@@ -3616,8 +3764,14 @@ def select_a_plus_sniper_wave(
     # V4.0 Tier 1: Apply Multi-School Fusion before selecting wave
     fused_all = fuse_multi_school_signals(graded_all, min_a_plus_score=min_confluence_score)
 
+    blocked = blocked_directions(fused_all)
     for checked in fused_all:
-        if checked.grade in ("S", "A+") and checked.confluence_score >= min_confluence_score:
+        if (checked.symbol.upper(), checked.side) in blocked:
+            rejected_pool.append(checked.model_copy(update={
+                "grade": "REJECTED",
+                "failed_gates": ["DIRECTION_CONFLICT", *checked.failed_gates],
+            }))
+        elif checked.grade in ("S", "A+") and checked.confluence_score >= min_confluence_score:
             approved_pool.append(checked)
         else:
             rejected_pool.append(checked)

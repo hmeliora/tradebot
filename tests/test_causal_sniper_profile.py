@@ -65,7 +65,8 @@ def test_tp1_closes_all_even_if_tp2_or_later_stop_is_touched(side, beyond_tp2):
         first = candle(ts, low=96 if beyond_tp2 else 97.8, high=100.1, close=97.9)
     result = tracker.evaluate_with_candles(sig.symbol, [first])
     assert len(result) == 1 and result[0].status == "HIT_TP1"
-    assert result[0].realized_r == pytest.approx(1 / 3 - 0.02 / 3, abs=0.0005)
+    assert result[0].realized_r == pytest.approx((2 - 0.02) / 6)
+    assert result[0].cost_source == "FEE_ASSUMED_FALLBACK"
     assert tracker.evaluate_with_candles(sig.symbol, [first, candle(ts + timedelta(minutes=1), low=90, high=110)]) == []
     assert tracker.get_outcome(sig.signal_id).status == "HIT_TP1"
 
@@ -111,8 +112,10 @@ def test_unclosed_candle_and_wrong_exchange_cannot_resolve_signal():
 def test_version_and_ttl_survive_restart_without_merging_old_strategy(tmp_path):
     repo = SQLiteRepository(tmp_path / "profile.db")
     repo.initialize()
-    sig = signal()
-    old = sig.model_copy(update={"signal_id": "old", "strategy_version": "legacy", "tp1_close_pct": 70})
+    # Use the detector's structural TP1 (101) for the active profile, keep legacy at 102.
+    fixed = signal()
+    sig = fixed.model_copy(update={"tp1":101, "stop_loss":98, "tp2":103, "tp1_close_pct":50})
+    old = fixed.model_copy(update={"signal_id": "old", "strategy_version": "legacy", "tp1_close_pct": 70})
     repo.save_sniper_signal(old.model_dump(mode="json"))
     repo.save_sniper_signal(sig.model_dump(mode="json"))
     assert repo.deduplicate_sniper_records() == {"sniper_signals_deduped": 0, "ledger_deduped": 0}
@@ -125,9 +128,9 @@ def test_version_and_ttl_survive_restart_without_merging_old_strategy(tmp_path):
         tracker = SniperHitRateTracker()
         tracker.restore_from_journal(rows)
         restored = tracker.get_outcome(sig.signal_id)
-        assert (restored.ttl_seconds, restored.tp1_close_pct, restored.exchange) == (90, 100, "mexc")
+        assert (restored.ttl_seconds, restored.tp1_close_pct, restored.exchange) == (90, 50, "mexc")
         assert restored.strategy_version == SNIPER_STRATEGY_VERSION
-        result = tracker.evaluate_with_candles(sig.symbol, [candle(sig.created_at, high=101.1)])
+        result = tracker.evaluate_with_candles(sig.symbol, [candle(sig.created_at, high=101.1), candle(sig.created_at + timedelta(minutes=1), low=99.8, high=100.4)])
         new_result = next(r for r in result if r.signal_id == sig.signal_id)
         repo.save_permanent_outcome(new_result.model_dump(mode="json"))
         report = repo.build_permanent_winrate_report()
@@ -143,7 +146,8 @@ def test_new_profile_health_does_not_learn_from_legacy_losses():
     for i in range(3):
         old = signal().model_copy(update={"signal_id": str(i), "strategy_version": "legacy"})
         tracker.record_signal(old)
-        tracker.evaluate_with_candles(old.symbol, [candle(old.created_at, low=96, high=104)])
+        result = tracker.evaluate_with_candles(old.symbol, [candle(old.created_at, low=93, high=101)])
+        assert result[0].status == "HIT_SL"
     assert not tracker.is_setup_healthy(old.setup_name, "legacy")[0]
     assert tracker.is_setup_healthy(old.setup_name, SNIPER_STRATEGY_VERSION)[0]
 

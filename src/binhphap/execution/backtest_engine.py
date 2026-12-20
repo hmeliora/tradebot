@@ -20,6 +20,7 @@ from binhphap.core.domain import (
 )
 from binhphap.core.enums import MarketRegime, OrderType, PositionSide, StrategyKind
 from binhphap.exchanges.historical_store import timeframe_to_ms
+from binhphap.strategies.price_action import PriceAction
 from binhphap.strategies.base import (
     BaseDirectionalStrategy,
     adx,
@@ -28,6 +29,7 @@ from binhphap.strategies.base import (
     candles_to_dataframe,
     ema,
     rsi,
+    supertrend_direction,
 )
 from binhphap.strategies.directional_trend import DirectionalTrendStrategy
 from binhphap.strategies.maker_scalp import MakerScalpStrategy
@@ -77,11 +79,12 @@ class _FastCausalEvaluator:
         self._ltf_vol = df_ltf["volume"].to_numpy(dtype=float)
         self._ltf_atr = atr(df_ltf, 14).to_numpy(dtype=float)
 
+        self._price_action = PriceAction.prepare(df_ltf, self._ltf_atr)
         if isinstance(strategy, DirectionalTrendStrategy):
             cfg = strategy._cfg
             self._kind = "trend"
             self._cfg = cfg
-            self._min_ltf = max(cfg.ltf_donchian_period, cfg.volume_ma_period, 25) + 5
+            self._min_ltf = max(cfg.ltf_donchian_period, cfg.volume_ma_period, cfg.pullback_ema_period, cfg.pullback_rsi_period, 25) + 5
             self._min_htf = max(cfg.htf_ema_slow, cfg.htf_ema_macro) + 5
             self._htf_fast = ema(htf_close_s, cfg.htf_ema_fast).to_numpy(dtype=float)
             self._htf_slow = ema(htf_close_s, cfg.htf_ema_slow).to_numpy(dtype=float)
@@ -107,6 +110,11 @@ class _FastCausalEvaluator:
                 .mean()
                 .to_numpy(dtype=float)
             )
+            self._pullback_ema = ema(ltf_close_s, cfg.pullback_ema_period).to_numpy(dtype=float)
+            self._pullback_rsi = rsi(ltf_close_s, cfg.pullback_rsi_period).to_numpy(dtype=float)
+            self._supertrend_dir = supertrend_direction(
+                df_ltf, cfg.supertrend_period, cfg.supertrend_multiplier
+            ).to_numpy(dtype=int)
         elif isinstance(strategy, MakerScalpStrategy):
             cfg = strategy._cfg
             self._kind = "scalp"
@@ -150,7 +158,7 @@ class _FastCausalEvaluator:
 
     def _regime_at(self, htf_idx: int) -> tuple:
         if htf_idx < self._min_regime_bars:
-            return MarketRegime.UNKNOWN, 0.0
+            return MarketRegime.UNKNOWN, 0.0, 0, "unknown", "transition"
         h = htf_idx - 1
         adx_val = float(self._htf_adx[h])
         atr_val = float(self._htf_atr[h])
@@ -158,24 +166,46 @@ class _FastCausalEvaluator:
         atr_pct = (atr_val / close_val) * 100.0 if close_val > 0.0 else 0.0
         ema_fast = float(self._htf_ema21[h])
         ema_slow = float(self._htf_ema55[h])
+        slope_idx = max(0, h - 5)
+        fast_slope = (ema_fast - float(self._htf_ema21[slope_idx])) / max(1e-9, close_val) * 100.0
+        slow_slope = (ema_slow - float(self._htf_ema55[slope_idx])) / max(1e-9, close_val) * 100.0
+        separation_pct = abs(ema_fast - ema_slow) / close_val * 100.0 if close_val > 0.0 else 0.0
+        aligned_up = ema_fast > ema_slow and fast_slope > 0.0 and slow_slope > 0.0
+        aligned_down = ema_fast < ema_slow and fast_slope < 0.0 and slow_slope < 0.0
+        trend_bias = 1 if aligned_up else (-1 if aligned_down else 0)
 
         cfg = self._regime_cfg
         if atr_pct >= cfg.high_volatility_atr_pct:
             regime = MarketRegime.HIGH_VOLATILITY
-        elif adx_val >= cfg.adx_trending_threshold:
+        elif adx_val >= cfg.adx_trending_threshold and trend_bias != 0 and separation_pct >= 0.10:
             regime = MarketRegime.TRENDING
-        elif adx_val <= cfg.adx_ranging_threshold:
+        elif adx_val <= cfg.adx_ranging_threshold and separation_pct < 0.35:
             regime = MarketRegime.RANGING
         else:
-            sep_pct = abs(ema_fast - ema_slow) / close_val * 100.0 if close_val > 0.0 else 0.0
-            regime = MarketRegime.TRENDING if sep_pct >= 0.4 else MarketRegime.RANGING
-        return regime, round(adx_val, 2)
+            regime = MarketRegime.UNKNOWN
+        trend_strength = (
+            "strong" if regime == MarketRegime.TRENDING and adx_val >= cfg.adx_strong_trend_threshold
+            else ("developing" if regime == MarketRegime.TRENDING else "unknown")
+        )
+        if regime == MarketRegime.HIGH_VOLATILITY:
+            trend_state = "high_volatility"
+        elif regime == MarketRegime.TRENDING and trend_bias > 0:
+            trend_state = f"{trend_strength}_uptrend"
+        elif regime == MarketRegime.TRENDING and trend_bias < 0:
+            trend_state = f"{trend_strength}_downtrend"
+        elif regime == MarketRegime.RANGING and atr_pct <= cfg.compression_atr_pct:
+            trend_state = "volatility_compression"
+        elif regime == MarketRegime.RANGING:
+            trend_state = "ranging"
+        else:
+            trend_state = "transition"
+        return regime, round(adx_val, 2), trend_bias, trend_strength, trend_state
 
     def evaluate_at(self, i: int, htf_idx: int) -> Optional[DirectionalSignal]:
-        if i + 1 < self._min_ltf or htf_idx < self._min_htf or i < 2:
+        if not self._cfg.enabled or i + 1 < self._min_ltf or htf_idx < self._min_htf or i < 2:
             return None
 
-        regime, adx_val = self._regime_at(htf_idx)
+        regime, adx_val, trend_bias, trend_strength, _trend_state = self._regime_at(htf_idx)
         h = htf_idx - 1
         curr_open = float(self._ltf_open[i])
         curr_high = float(self._ltf_high[i])
@@ -190,7 +220,7 @@ class _FastCausalEvaluator:
 
         if self._kind == "trend":
             cfg = self._cfg
-            if adx_val < cfg.min_htf_adx:
+            if regime != MarketRegime.TRENDING or adx_val < cfg.min_htf_adx:
                 return None
             dh = float(self._donchian_high[i])
             dl = float(self._donchian_low[i])
@@ -198,11 +228,7 @@ class _FastCausalEvaluator:
             if math.isnan(dh) or math.isnan(dl) or math.isnan(vma) or vma <= 0.0:
                 return None
             vol_ratio = curr_vol / vma
-            if vol_ratio < cfg.min_volume_ratio:
-                return None
             body_ratio = abs(curr_close - curr_open) / bar_range
-            if body_ratio < cfg.min_body_ratio:
-                return None
 
             htf_fast = float(self._htf_fast[h])
             htf_slow = float(self._htf_slow[h])
@@ -215,8 +241,17 @@ class _FastCausalEvaluator:
                 htf_bull = htf_fast > htf_slow
                 htf_bear = htf_fast < htf_slow
 
+            if not (htf_bull or htf_bear) or (htf_bull and trend_bias != 1) or (htf_bear and trend_bias != -1):
+                return None
+
+            setup = self._price_action.evaluate(
+                i, _trend_state, adx_val, cfg, self._exchange, self._symbol, self._taker_fee
+            )
+            if setup:
+                return setup
+            extension_ok = abs(curr_close - self._pullback_ema[i]) <= cfg.donchian_max_extension_atr * curr_atr
             macro_tag = f">{cfg.htf_ema_macro}" if use_macro else ""
-            if htf_bull and curr_close > dh and curr_close > curr_open:
+            if trend_strength == "strong" and extension_ok and vol_ratio >= cfg.min_volume_ratio and body_ratio >= cfg.min_body_ratio and htf_bull and curr_close > dh and curr_close > curr_open:
                 sl = curr_close - cfg.atr_stop_multiplier * curr_atr
                 tp = curr_close + (curr_close - sl) * cfg.risk_reward_target
                 return DirectionalSignal(
@@ -239,7 +274,7 @@ class _FastCausalEvaluator:
                         f"+ M15 Donchian({cfg.ltf_donchian_period}) breakout (Body {body_ratio:.0%}, Vol {vol_ratio:.2f}x)."
                     ),
                 )
-            if htf_bear and curr_close < dl and curr_close < curr_open:
+            if trend_strength == "strong" and extension_ok and vol_ratio >= cfg.min_volume_ratio and body_ratio >= cfg.min_body_ratio and htf_bear and curr_close < dl and curr_close < curr_open:
                 sl = curr_close + cfg.atr_stop_multiplier * curr_atr
                 tp = curr_close - (sl - curr_close) * cfg.risk_reward_target
                 return DirectionalSignal(
@@ -262,11 +297,84 @@ class _FastCausalEvaluator:
                         f"+ M15 Donchian({cfg.ltf_donchian_period}) breakdown (Body {body_ratio:.0%}, Vol {vol_ratio:.2f}x)."
                     ),
                 )
+            ema_now = float(self._pullback_ema[i])
+            ema_prev = float(self._pullback_ema[i - 1])
+            rsi_now = float(self._pullback_rsi[i])
+            pullback_quality = (
+                trend_strength == "developing"
+                and cfg.pullback_enabled
+                and vol_ratio >= cfg.pullback_min_volume_ratio
+                and body_ratio >= cfg.pullback_min_body_ratio
+                and abs(curr_close - ema_now) <= curr_atr * cfg.pullback_max_ema_distance_atr
+            )
+            if (
+                pullback_quality and htf_bull and curr_low <= ema_now + curr_atr * cfg.pullback_max_ema_distance_atr
+                and self._ltf_close[i - 1] <= ema_prev and curr_close > ema_now and curr_close > curr_open
+                and cfg.pullback_rsi_long_min <= rsi_now <= cfg.pullback_rsi_long_max
+            ):
+                sl = min(curr_low - 0.15 * curr_atr, curr_close - cfg.atr_stop_multiplier * curr_atr)
+                tp = curr_close + (curr_close - sl) * cfg.risk_reward_target
+                return DirectionalSignal(
+                    exchange=self._exchange, symbol=self._symbol, strategy_kind=StrategyKind.DIRECTIONAL_TREND,
+                    timeframe=cfg.ltf_timeframe, htf_timeframe=cfg.htf_timeframe, regime=MarketRegime.TRENDING,
+                    side=PositionSide.LONG, order_type=OrderType.MARKET, entry_price=round(curr_close, 8),
+                    stop_loss=round(max(1e-9, sl), 8), take_profit=round(tp, 8), atr=round(curr_atr, 8),
+                    adx=adx_val,
+                    confidence_score=min(0.91, round(0.70 + min(0.16, (adx_val - 22.0) / 100.0), 3)),
+                    reason=(f"H1 Bull trend + M15 EMA{cfg.pullback_ema_period} Pullback-Reclaim LONG "
+                            f"(RSI={rsi_now:.1f}, ADX={adx_val:.1f}, Vol {vol_ratio:.2f}x)."),
+                )
+            if (
+                pullback_quality and htf_bear and curr_high >= ema_now - curr_atr * cfg.pullback_max_ema_distance_atr
+                and self._ltf_close[i - 1] >= ema_prev and curr_close < ema_now and curr_close < curr_open
+                and cfg.pullback_rsi_short_min <= rsi_now <= cfg.pullback_rsi_short_max
+            ):
+                sl = max(curr_high + 0.15 * curr_atr, curr_close + cfg.atr_stop_multiplier * curr_atr)
+                tp = curr_close - (sl - curr_close) * cfg.risk_reward_target
+                return DirectionalSignal(
+                    exchange=self._exchange, symbol=self._symbol, strategy_kind=StrategyKind.DIRECTIONAL_TREND,
+                    timeframe=cfg.ltf_timeframe, htf_timeframe=cfg.htf_timeframe, regime=MarketRegime.TRENDING,
+                    side=PositionSide.SHORT, order_type=OrderType.MARKET, entry_price=round(curr_close, 8),
+                    stop_loss=round(sl, 8), take_profit=round(max(1e-9, tp), 8), atr=round(curr_atr, 8),
+                    adx=adx_val,
+                    confidence_score=min(0.91, round(0.70 + min(0.16, (adx_val - 22.0) / 100.0), 3)),
+                    reason=(f"H1 Bear trend + M15 EMA{cfg.pullback_ema_period} Pullback-Reclaim SHORT "
+                            f"(RSI={rsi_now:.1f}, ADX={adx_val:.1f}, Vol {vol_ratio:.2f}x)."),
+                )
+            st_prev = int(self._supertrend_dir[i - 1])
+            st_now = int(self._supertrend_dir[i])
+            st_quality = (
+                cfg.supertrend_reentry_enabled
+                and vol_ratio >= cfg.supertrend_min_volume_ratio
+                and body_ratio >= cfg.supertrend_min_body_ratio
+            )
+            if st_quality and htf_bull and st_prev < 0 < st_now and curr_close > curr_open:
+                sl = curr_close - cfg.atr_stop_multiplier * curr_atr
+                tp = curr_close + (curr_close - sl) * cfg.risk_reward_target
+                return DirectionalSignal(
+                    exchange=self._exchange, symbol=self._symbol, strategy_kind=StrategyKind.DIRECTIONAL_TREND,
+                    timeframe=cfg.ltf_timeframe, htf_timeframe=cfg.htf_timeframe, regime=MarketRegime.TRENDING,
+                    side=PositionSide.LONG, order_type=OrderType.MARKET, entry_price=round(curr_close, 8),
+                    stop_loss=round(max(1e-9, sl), 8), take_profit=round(tp, 8), atr=round(curr_atr, 8),
+                    adx=adx_val, confidence_score=0.74,
+                    reason=f"H1 Bull trend + M15 Supertrend re-entry LONG (ADX={adx_val:.1f}, Vol {vol_ratio:.2f}x).",
+                )
+            if st_quality and htf_bear and st_prev > 0 > st_now and curr_close < curr_open:
+                sl = curr_close + cfg.atr_stop_multiplier * curr_atr
+                tp = curr_close - (sl - curr_close) * cfg.risk_reward_target
+                return DirectionalSignal(
+                    exchange=self._exchange, symbol=self._symbol, strategy_kind=StrategyKind.DIRECTIONAL_TREND,
+                    timeframe=cfg.ltf_timeframe, htf_timeframe=cfg.htf_timeframe, regime=MarketRegime.TRENDING,
+                    side=PositionSide.SHORT, order_type=OrderType.MARKET, entry_price=round(curr_close, 8),
+                    stop_loss=round(sl, 8), take_profit=round(max(1e-9, tp), 8), atr=round(curr_atr, 8),
+                    adx=adx_val, confidence_score=0.74,
+                    reason=f"H1 Bear trend + M15 Supertrend re-entry SHORT (ADX={adx_val:.1f}, Vol {vol_ratio:.2f}x).",
+                )
             return None
 
         if self._kind == "scalp":
             cfg = self._cfg
-            if adx_val < cfg.min_htf_adx:
+            if regime != MarketRegime.TRENDING or adx_val < cfg.min_htf_adx:
                 return None
             atr_pct = curr_atr / curr_close
             effective_fee = self._maker_fee if cfg.prefer_maker_orders else self._taker_fee
@@ -291,7 +399,7 @@ class _FastCausalEvaluator:
             else:
                 htf_bull = htf_fast > htf_slow and htf_fast > htf_fast_prev
                 htf_bear = htf_fast < htf_slow and htf_fast < htf_fast_prev
-            if not (htf_bull or htf_bear):
+            if not (htf_bull or htf_bear) or (htf_bull and trend_bias != 1) or (htf_bear and trend_bias != -1):
                 return None
 
             ema_pb = float(self._ema_pb[i])
@@ -364,7 +472,14 @@ class _FastCausalEvaluator:
 
         # MeanReversionStrategy V2
         cfg = self._cfg
-        if adx_val > cfg.max_adx_for_range or (curr_atr / curr_close) < cfg.min_atr_pct:
+        if regime != MarketRegime.RANGING or adx_val > cfg.max_adx_for_range:
+            return None
+        setup = self._price_action.evaluate(
+            i, _trend_state, adx_val, cfg, self._exchange, self._symbol, self._taker_fee
+        )
+        if setup or _trend_state == "volatility_compression":
+            return setup
+        if (curr_atr / curr_close) < cfg.min_atr_pct:
             return None
         vma = float(self._vol_ma[i])
         if math.isnan(vma) or vma <= 0.0:

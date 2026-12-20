@@ -231,6 +231,9 @@ def test_replay_auto_run_one_night_returns_entry_tp_sl(tmp_path: Path) -> None:
         ALLOW_SYNTHETIC_FALLBACK=False,
     )
     config = AppConfig.load(root_dir=root, env=env)
+    # The monotonic fixture runs far beyond EMA21. Exercise replay serialization
+    # with a wider limit without loosening the production anti-chase filter.
+    config.strategies.directional_trend.donchian_max_extension_atr = 10.0
     app = create_app(config=config, enable_background_tasks=False)
 
     # Pre-seed local cache with 25 days of deterministic bars (so H1 EMA200 warmup is satisfied)
