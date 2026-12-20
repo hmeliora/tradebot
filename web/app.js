@@ -176,6 +176,9 @@ const state = {
   orderflowTapeScope: localStorage.getItem("tpm_of_scope") === "symbol" ? "symbol" : "all",
   orderflowTapeHistory: false,
   orderflowHistoryEvents: [],
+  orderflowHistoryLoadedKey: "",
+  orderflowHistoryRequestedKey: "",
+  orderflowHistoryFetchSeq: 0,
   latestOrderflow: null,
   tvIndSeries: null,
   tvLevelLines: [],
@@ -4174,9 +4177,19 @@ function renderOrderflowStrip(data) {
 
   clear(tapeHost);
   if (state.orderflowTapeHistory) {
+    const historyKey = scopeSym ? String(data.symbol || "").toUpperCase() : "*";
+    if (historyKey && state.orderflowHistoryLoadedKey !== historyKey && state.orderflowHistoryRequestedKey !== historyKey) {
+      refreshOrderflowHistory(scopeSym ? data.symbol : null);
+    }
     const events = Array.isArray(state.orderflowHistoryEvents) ? state.orderflowHistoryEvents : [];
     if (!events.length) {
-      tapeHost.appendChild(el("div", "of-empty", "Chưa có sự kiện lưu trong 24 giờ qua."));
+      tapeHost.appendChild(el(
+        "div",
+        "of-empty",
+        state.orderflowHistoryRequestedKey === historyKey
+          ? "Đang tải lịch sử orderflow..."
+          : "Chưa có sự kiện lưu trong 24 giờ qua."
+      ));
       return;
     }
     events.slice(0, 100).forEach((event) => {
@@ -4186,6 +4199,7 @@ function renderOrderflowStrip(data) {
       const symbol = String(event.symbol || "");
       const ts = new Date(String(event.captured_at || ""));
       const dateTxt = Number.isNaN(ts.getTime()) ? "—" : ts.toLocaleString("vi-VN", { hour12: false });
+      const timeTxt = Number.isNaN(ts.getTime()) ? "—" : ts.toLocaleTimeString("vi-VN", { hour12: false });
       const tier = String(event.payload?.tier || "WHALE");
       const fills = Number(event.payload?.fills_count || 1);
       const action = isBuy ? "MÚC" : "XẢ";
@@ -4199,9 +4213,10 @@ function renderOrderflowStrip(data) {
       const row = document.createElement("button");
       row.type = "button";
       row.className = `of-tape-row ${isLiq ? "tape-liq" : tier.includes("MEGA") ? "tape-mega" : ""}`.trim();
+      row.title = `${dateTxt} · ${event.exchange || ""} · ${symbol}`;
       row.appendChild(el("span", isLiq ? "warn" : isBuy ? "pos" : "neg", `${badge} ${symbol.replace("/USDT", "")}`));
       const right = el("span", "", `$${(Number(event.notional_usd || 0) / 1000).toFixed(0)}K @ ${fmtPx(event.price)}`);
-      right.appendChild(el("span", "of-age", dateTxt));
+      right.appendChild(el("span", "of-age", timeTxt));
       row.appendChild(right);
       row.addEventListener("click", () => {
         if (!symbol) return;
@@ -4325,18 +4340,28 @@ async function refreshOrderflowStrip(symbolOverride = null) {
   } catch (_) { }
 }
 
-async function refreshOrderflowHistory() {
+async function refreshOrderflowHistory(symbolOverride = null) {
   const params = new URLSearchParams({ limit: "100" });
+  const symbol = state.orderflowTapeScope === "symbol" ? (symbolOverride || activeOrderflowSymbol()) : null;
+  const historyKey = symbol ? String(symbol).toUpperCase() : "*";
+  const seq = ++state.orderflowHistoryFetchSeq;
+  if (state.orderflowHistoryLoadedKey !== historyKey) state.orderflowHistoryEvents = [];
+  state.orderflowHistoryRequestedKey = historyKey;
   if (state.orderflowTapeScope === "symbol") {
-    const symbol = activeOrderflowSymbol();
     if (symbol) params.set("symbol", symbol);
   }
   try {
     const data = await apiFetch(`/api/market/orderflow/history?${params.toString()}`);
+    if (seq !== state.orderflowHistoryFetchSeq) return;
     state.orderflowHistoryEvents = Array.isArray(data.events) ? data.events : [];
+    state.orderflowHistoryLoadedKey = historyKey;
+    state.orderflowHistoryRequestedKey = "";
     if (state.latestOrderflow) renderOrderflowStrip(state.latestOrderflow);
   } catch (_) {
+    if (seq !== state.orderflowHistoryFetchSeq) return;
     state.orderflowHistoryEvents = [];
+    state.orderflowHistoryLoadedKey = historyKey;
+    state.orderflowHistoryRequestedKey = "";
     if (state.latestOrderflow) renderOrderflowStrip(state.latestOrderflow);
   }
 }
