@@ -38,15 +38,15 @@ def candle(ts, low=99.9, high=100.1, close=100, opened=100):
     return Candle(timestamp=ts, open=opened, high=high, low=low, close=close, volume=100)
 
 
-@pytest.mark.parametrize("side,sl,tp", [("LONG", 97.0, 101.0), ("SHORT", 103.0, 99.0)])
+@pytest.mark.parametrize("side,sl,tp", [("LONG", 94.0, 102.0), ("SHORT", 106.0, 98.0)])
 def test_roe_targets_full_exit_and_reference_only_message(side, sl, tp):
     sig = signal(side)
     assert sig.stop_loss == pytest.approx(sl)
     assert sig.tp1 == pytest.approx(tp)
-    assert sig.sl_distance_pct == 3.0 and sig.tp1_distance_pct == 1.0
+    assert sig.sl_distance_pct == 6.0 and sig.tp1_distance_pct == 2.0
     assert sig.tp1_close_pct == 100 and sig.tp2_reference_only
     assert sig.suggested_leverage == 50.0 and sig.margin_mode == "CROSS"
-    assert sig.expected_tp1_roe_pct == 50.0 and sig.expected_sl_roe_pct == 150.0
+    assert sig.expected_tp1_roe_pct == 100.0 and sig.expected_sl_roe_pct == 300.0
     msg = format_sniper_telegram_message(sig)
     assert "chốt 100%, đóng hết" in msg and "chỉ tham khảo" in msg
     assert "Kéo SL hòa vốn" not in msg and "chốt 0%" not in msg
@@ -60,9 +60,9 @@ def test_tp1_closes_all_even_if_tp2_or_later_stop_is_touched(side, beyond_tp2):
     tracker.record_signal(sig)
     ts = sig.created_at
     if side == "LONG":
-        first = candle(ts, low=99.9, high=104 if beyond_tp2 else 101.2, close=101.1)
+        first = candle(ts, low=99.9, high=104 if beyond_tp2 else 102.2, close=102.1)
     else:
-        first = candle(ts, low=96 if beyond_tp2 else 98.8, high=100.1, close=98.9)
+        first = candle(ts, low=96 if beyond_tp2 else 97.8, high=100.1, close=97.9)
     result = tracker.evaluate_with_candles(sig.symbol, [first])
     assert len(result) == 1 and result[0].status == "HIT_TP1"
     assert result[0].realized_r == pytest.approx(1 / 3 - 0.02 / 3, abs=0.0005)
@@ -74,7 +74,7 @@ def test_same_bar_stop_wins_over_tp_and_expired_entry_cannot_be_a_win():
     sig = signal()
     tracker = SniperHitRateTracker()
     tracker.record_signal(sig)
-    both = candle(sig.created_at, low=96, high=104)
+    both = candle(sig.created_at, low=93, high=104)
     assert tracker.evaluate_with_candles(sig.symbol, [both])[0].status == "HIT_SL"
 
     tracker = SniperHitRateTracker()

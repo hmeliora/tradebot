@@ -14,8 +14,15 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 
-# Versioned entry/exit and candle-grading semantics. Older rows remain 'legacy'.
-SNIPER_STRATEGY_VERSION = "sniper-roe50-sl150-cross50-score70-v6"
+# Fixed 50× Sniper profile, expressed as price moves derived from target ROE.
+SNIPER_FIXED_LEVERAGE = 50
+SNIPER_TP_ROE_PCT = 100.0
+SNIPER_SL_ROE_PCT = 300.0
+SNIPER_TP_PRICE_MOVE = SNIPER_TP_ROE_PCT / (SNIPER_FIXED_LEVERAGE * 100.0)
+SNIPER_SL_PRICE_MOVE = SNIPER_SL_ROE_PCT / (SNIPER_FIXED_LEVERAGE * 100.0)
+
+# Versioned entry/exit and candle-grading semantics. Older rows remain separate.
+SNIPER_STRATEGY_VERSION = "sniper-roe100-sl300-cross50-score70-v7"
 
 
 def utc_now() -> datetime:

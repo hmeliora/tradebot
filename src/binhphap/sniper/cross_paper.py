@@ -3,9 +3,16 @@ from datetime import datetime, timedelta, timezone
 import math
 
 from binhphap.core.enums import MarketType
+from binhphap.sniper.models import (
+    SNIPER_FIXED_LEVERAGE,
+    SNIPER_SL_PRICE_MOVE,
+    SNIPER_SL_ROE_PCT,
+    SNIPER_TP_PRICE_MOVE,
+    SNIPER_TP_ROE_PCT,
+)
 
 NOTIONAL = 1000.0
-LEVERAGE = 50
+LEVERAGE = SNIPER_FIXED_LEVERAGE
 MARGIN = NOTIONAL / LEVERAGE
 MAINTENANCE = 0.005  # Simulation assumption, not a venue-specific risk tier.
 
@@ -116,7 +123,8 @@ class CrossPaper:
         }
         position = dict(signal_id=signal.signal_id, exchange=signal.exchange, symbol=signal.symbol,
                         setup=signal.setup_name, side=signal.side, entry=price, qty=NOTIONAL / price,
-                        tp=price * (1 + direction * .01), sl=price * (1 - direction * .03),
+                        tp=price * (1 + direction * SNIPER_TP_PRICE_MOVE),
+                        sl=price * (1 - direction * SNIPER_SL_PRICE_MOVE),
                         fee=fee, opened=now.isoformat(), risk_parameters=risk_parameters,
                         funding_rate=float(getattr(funding_snapshot, "funding_rate", 0.0) or 0.0),
                         funding_interval_hours=int(getattr(funding_snapshot, "interval_hours", 8) or 8),
@@ -308,9 +316,9 @@ class CrossPaper:
             outcome = p["exit_reason"]
         elif liquidation_triggered:
             outcome = "LIQ"
-        elif gross >= MARGIN * .50 - 1e-9:
+        elif gross >= MARGIN * (SNIPER_TP_ROE_PCT / 100.0) - 1e-9:
             outcome = "TP"
-        elif gross <= -MARGIN * 1.50 + 1e-9:
+        elif gross <= -MARGIN * (SNIPER_SL_ROE_PCT / 100.0) + 1e-9:
             outcome = "SL"
         else:
             return

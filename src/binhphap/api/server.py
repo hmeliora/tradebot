@@ -88,7 +88,7 @@ from binhphap.notifications.cooldown import AlertCooldownGuard
 from binhphap.notifications.telegram_bot import TelegramController
 from binhphap.risk.manager import RiskManager
 from binhphap.sniper import DynamicHotMoneyTracker, SniperHitRateTracker
-from binhphap.sniper.models import SniperSignal
+from binhphap.sniper.models import SNIPER_TP_PRICE_MOVE, SniperSignal
 from binhphap.sniper.cross_paper import CrossPaper, LEVERAGE, NOTIONAL
 from binhphap.sniper.entry_guard import check_entry, executable_reward
 from binhphap.storage.sqlite_repo import SQLiteRepository
@@ -437,7 +437,7 @@ class TradingPlatform:
                     estimated_balance += 100.0
                 candidate = signal.model_copy(update={
                     "suggested_notional_usd": NOTIONAL,
-                    "tp1": mid * (1.01 if signal.side == "LONG" else .99),
+                    "tp1": mid * (1.0 + SNIPER_TP_PRICE_MOVE if signal.side == "LONG" else 1.0 - SNIPER_TP_PRICE_MOVE),
                     "account_equity_usd": estimated_balance,
                 })
                 return {**check_entry(candidate, book, fee, maintenance_margin_rate=maintenance_margin_rate), "fee": fee}

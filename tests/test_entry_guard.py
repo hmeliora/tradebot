@@ -177,7 +177,7 @@ def exit_book(price, side="LONG", amount=100):
 
 
 @pytest.mark.parametrize("side,price,outcome", [
-    ("LONG", 101, "TP"), ("SHORT", 99, "TP"), ("LONG", 97, "SL"), ("SHORT", 103, "SL"),
+    ("LONG", 102, "TP"), ("SHORT", 98, "TP"), ("LONG", 94, "SL"), ("SHORT", 106, "SL"),
     ("LONG", 90.5, "LIQ"), ("SHORT", 109.5, "LIQ"),
 ])
 def test_cross_fill_recovery_cost_and_settlement(cross_wallet, side, price, outcome):
@@ -206,9 +206,9 @@ def test_cross_fill_recovery_cost_and_settlement(cross_wallet, side, price, outc
 
 def test_cross_exit_uses_exact_base_depth(cross_wallet):
     cross_wallet.enter(sig(), 100, .0008, NOW - timedelta(seconds=2))
-    cross_wallet.update(book(bids=[OrderBookLevel(price=102, amount=5), OrderBookLevel(price=100, amount=5)],
-                             asks=[OrderBookLevel(price=103, amount=30)]), NOW)
-    assert cross_wallet.state["last"]["exit"] == 101
+    cross_wallet.update(book(bids=[OrderBookLevel(price=104, amount=5), OrderBookLevel(price=100, amount=5)],
+                             asks=[OrderBookLevel(price=105, amount=30)]), NOW)
+    assert cross_wallet.state["last"]["exit"] == 102
 
 
 @pytest.mark.asyncio
@@ -245,30 +245,30 @@ async def test_cross_approved_only_and_real_depth(cross_wallet):
     adapter.fetch_orderbook.return_value = book(timestamp=now)
     await platform._cross_enter([signal])
     assert cross_wallet.state["position"]["entry"] == pytest.approx(100.01)
-    assert cross_wallet.state["position"]["tp"] == pytest.approx(100.01 * 1.01)
+    assert cross_wallet.state["position"]["tp"] == pytest.approx(100.01 * 1.02)
     assert signal.tp1 == 100.5 and signal.suggested_notional_usd == 500
 
 
 def test_cross_totals_reconcile_while_open_after_refill(cross_wallet):
     from binhphap.sniper.cross_paper import CrossPaper
 
-    # Simulate three fully closed stop-outs, leaving less than the next margin requirement.
-    for i in range(3):
+    # Two 6% stop-outs exhaust the wallet; the next entry refills before opening.
+    for i in range(2):
         stamp = NOW + timedelta(minutes=i)
         signal = sig(signal_id=f"refill-loss-{i}", created_at=stamp - timedelta(minutes=1))
         assert cross_wallet.enter(signal, 100, .0008, stamp - timedelta(seconds=5))
-        cross_wallet.update(exit_book(97).model_copy(update={"timestamp": stamp}), stamp)
+        cross_wallet.update(exit_book(94).model_copy(update={"timestamp": stamp}), stamp)
         assert cross_wallet.state["last"]["outcome"] == "SL"
 
     assert cross_wallet.state["balance"] < 20.8
     before_net = cross_wallet.state["total_net_pnl_usd"]
     before_deposited = cross_wallet.state["total_deposited_usd"]
-    signal = sig(signal_id="after-refill", created_at=NOW + timedelta(minutes=3) - timedelta(seconds=4))
-    assert cross_wallet.enter(signal, 100, .0008, NOW + timedelta(minutes=3))
+    signal = sig(signal_id="after-refill", created_at=NOW + timedelta(minutes=2) - timedelta(seconds=4))
+    assert cross_wallet.enter(signal, 100, .0008, NOW + timedelta(minutes=2))
     assert cross_wallet.state["refills"] == 1
     assert cross_wallet.state["total_deposited_usd"] == before_deposited + 100
     assert cross_wallet.state["total_net_pnl_usd"] == pytest.approx(before_net - .8)
-    assert cross_wallet.state["total_fees_usd"] == pytest.approx(3 * 1.576 + .8)
+    assert cross_wallet.state["total_fees_usd"] == pytest.approx(2 * 1.552 + .8)
     assert cross_wallet.state["total_deposited_usd"] + cross_wallet.state["total_net_pnl_usd"] == pytest.approx(cross_wallet.state["balance"])
 
     restored = CrossPaper(cross_wallet.repo)
@@ -280,10 +280,10 @@ def test_cross_profit_totals_and_cash_reconcile(cross_wallet):
     signal = sig(signal_id="profit-total")
     assert cross_wallet.enter(signal, 100, .0008, NOW - timedelta(seconds=4))
     assert cross_wallet.state["total_net_pnl_usd"] == pytest.approx(-.8)
-    cross_wallet.update(exit_book(101), NOW)
-    assert cross_wallet.state["last"]["net"] == pytest.approx(8.392)
-    assert cross_wallet.state["total_net_pnl_usd"] == pytest.approx(8.392)
-    assert cross_wallet.state["total_fees_usd"] == pytest.approx(1.608)
+    cross_wallet.update(exit_book(102), NOW)
+    assert cross_wallet.state["last"]["net"] == pytest.approx(18.384)
+    assert cross_wallet.state["total_net_pnl_usd"] == pytest.approx(18.384)
+    assert cross_wallet.state["total_fees_usd"] == pytest.approx(1.616)
     assert cross_wallet.state["total_deposited_usd"] + cross_wallet.state["total_net_pnl_usd"] == pytest.approx(cross_wallet.state["balance"])
 
 
@@ -301,8 +301,8 @@ def test_cross_gap_liquidation_caps_wallet_and_records_shortfall(cross_wallet):
 def test_cross_persists_exit_trigger_when_book_is_too_thin(cross_wallet):
     signal = sig(signal_id="thin-stop")
     assert cross_wallet.enter(signal, 100, .0008, NOW - timedelta(seconds=3))
-    thin_stop = book(timestamp=NOW, bids=[OrderBookLevel(price=96, amount=1)],
-                     asks=[OrderBookLevel(price=96.01, amount=1)])
+    thin_stop = book(timestamp=NOW, bids=[OrderBookLevel(price=93.9, amount=1)],
+                     asks=[OrderBookLevel(price=93.91, amount=1)])
     cross_wallet.update(thin_stop, NOW)
     assert cross_wallet.state["position"]["exit_reason"] == "SL"
     assert cross_wallet.state["position"]["qty"] == 10

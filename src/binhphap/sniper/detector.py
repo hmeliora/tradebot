@@ -32,7 +32,15 @@ from binhphap.exchanges.historical_store import closed_candles
 from binhphap.intel.feeds import AICaller
 from binhphap.intel.models import NewsShieldDecision
 from binhphap.intel.shield import NewsMacroShield, run_ai_devils_advocate
-from binhphap.sniper.models import APlusWaveResult, SniperSignal, SNIPER_STRATEGY_VERSION
+from binhphap.sniper.models import (
+    APlusWaveResult,
+    SniperSignal,
+    SNIPER_SL_PRICE_MOVE,
+    SNIPER_SL_ROE_PCT,
+    SNIPER_STRATEGY_VERSION,
+    SNIPER_TP_PRICE_MOVE,
+    SNIPER_TP_ROE_PCT,
+)
 from binhphap.sniper.tracker import SniperHitRateTracker
 from binhphap.sniper.entry_guard import executable_reward
 
@@ -783,7 +791,7 @@ def _build_signal(
     margin_mode = "CROSS" if fast_scalp_profile else "ISOLATED"
     eff_sl = stop_loss
     if fast_scalp_profile and entry_mid > 0.0:
-        eff_sl = entry_mid * (1.0 - sign * 0.03)
+        eff_sl = entry_mid * (1.0 - sign * SNIPER_SL_PRICE_MOVE)
 
     sizing = _compute_safe_leverage_and_sizing(
         entry_mid=entry_mid,
@@ -809,7 +817,7 @@ def _build_signal(
     tf_minutes = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60}.get(tf_lower, 5)
     if fast_scalp_profile:
         tp1_close_pct = 100
-        eff_tp1 = entry_mid * (1.0 + sign * 0.01)
+        eff_tp1 = entry_mid * (1.0 + sign * SNIPER_TP_PRICE_MOVE)
         # A target behind TP1 has no further-upside meaning; display TP1 instead.
         eff_tp2 = max(tp2, eff_tp1) if sign > 0 else min(tp2, eff_tp1)
         if tf_minutes <= 1:
@@ -872,7 +880,10 @@ def _build_signal(
         btc_shock_state=btc_shock,
         obi=round(obi, 4),
         session_label=_session_label(ts),
-        reasons=list(reasons) + (["Cross 50×: TP1 +50% ROE (giá ±1%) chốt 100% · Hard SL −150% ROE (giá ∓3%) · TP2 chỉ tham khảo"] if fast_scalp_profile else []),
+        reasons=list(reasons) + ([
+            f"Cross 50×: TP1 +{SNIPER_TP_ROE_PCT:.0f}% ROE (giá ±{SNIPER_TP_PRICE_MOVE * 100:.0f}%) chốt 100% · "
+            f"Hard SL −{SNIPER_SL_ROE_PCT:.0f}% ROE (giá ∓{SNIPER_SL_PRICE_MOVE * 100:.0f}%) · TP2 chỉ tham khảo"
+        ] if fast_scalp_profile else []),
         tp1_close_pct=tp1_close_pct,
         tp2_reference_only=fast_scalp_profile,
         expected_tp1_roe_pct=round(tp1_dist_pct * safe_lev, 1),

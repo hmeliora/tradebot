@@ -4639,7 +4639,7 @@ function renderWinrateReport(data) {
   if ($("rep-updated-at")) {
     const active = (data.by_version || []).find((v) => v.strategy_version === data.active_strategy_version);
     const activeN = Number(active?.evaluated || 0);
-    $("rep-updated-at").textContent = `${daysLbl} · TP +50% ROE / SL −150% ROE @ Cross 50×: ${activeN} kèo đã chấm, ${Number(active?.avg_r || 0).toFixed(3)}R/kèo · Cập nhật ${fmtVnClock(data.generated_at)} VN`;
+    $("rep-updated-at").textContent = `${daysLbl} · TP +100% ROE / SL −300% ROE @ Cross 50×: ${activeN} kèo đã chấm, ${Number(active?.avg_r || 0).toFixed(3)}R/kèo · Cập nhật ${fmtVnClock(data.generated_at)} VN`;
   }
 
   // 1. 6 Hero KPI Cards
@@ -5216,16 +5216,36 @@ function renderSniperSignalContext(scanItem, symbol, macroResp = state.macro) {
   if (symbolEl) symbolEl.textContent = `TÍN HIỆU GIAO DỊCH · ${symbol || "ĐANG CHỜ QUÉT"}`;
 
   const scoreValue = $("sniper-score-value");
-  const scoreArc = $("sniper-score-arc");
+  const scoreNeedle = $("sniper-score-needle");
   const scoreStatus = $("sniper-score-status");
   const scoreReason = $("sniper-score-reason");
   const hasScan = Boolean(scanItem);
   const score = hasScan ? Math.max(0, Math.min(100, Number(scanItem.best_score || 0))) : 0;
-  if (scoreValue) scoreValue.textContent = hasScan ? String(Math.round(score)) : "—";
-  if (scoreArc) {
-    scoreArc.setAttribute("stroke-dasharray", `${(score / 100) * 239} 239`);
-    scoreArc.classList.toggle("is-ready", hasScan && score >= 70);
-    scoreArc.classList.toggle("is-empty", !hasScan);
+  if (scoreValue) {
+    if (scoreValue._scoreFrame) cancelAnimationFrame(scoreValue._scoreFrame);
+    const target = Math.round(score);
+    const from = hasScan ? Number(scoreValue.dataset.score || 0) : 0;
+    if (!hasScan) {
+      scoreValue.dataset.score = "0";
+      scoreValue.textContent = "—";
+    }
+    else {
+      const started = performance.now();
+      const animateCount = (now) => {
+        const progress = Math.min(1, (now - started) / 420);
+        const eased = 1 - Math.pow(1 - progress, 3);
+        const shown = Math.round(from + (target - from) * eased);
+        scoreValue.textContent = String(shown);
+        scoreValue.dataset.score = String(shown);
+        if (progress < 1) scoreValue._scoreFrame = requestAnimationFrame(animateCount);
+        else scoreValue._scoreFrame = 0;
+      };
+      scoreValue._scoreFrame = requestAnimationFrame(animateCount);
+    }
+  }
+  if (scoreNeedle) {
+    scoreNeedle.style.transform = `rotate(${hasScan ? -90 + score * 1.8 : -90}deg)`;
+    scoreNeedle.style.opacity = hasScan ? "1" : ".56";
   }
 
   const action = String(scanItem?.decision_action || "").toUpperCase();

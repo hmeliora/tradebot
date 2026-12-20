@@ -2150,8 +2150,8 @@ def test_sniper_all_70_plus_signals_sent_to_telegram_without_caps_and_no_duplica
         plat.repo.close()
 
 
-def test_sniper_fixed_roe50_sl150_full_exit_uses_cross_50x() -> None:
-    """Verify TP +50% ROE / SL -150% ROE, full TP1 exit and cross equity cushion."""
+def test_sniper_fixed_roe100_sl300_full_exit_uses_cross_50x() -> None:
+    """Verify TP +100% ROE / SL -300% ROE, full TP1 exit and cross equity cushion."""
     from binhphap.sniper.detector import _build_signal, grade_sniper_signal
 
     ts = datetime(2026, 12, 20, 3, 0, tzinfo=timezone.utc)
@@ -2175,19 +2175,19 @@ def test_sniper_fixed_roe50_sl150_full_exit_uses_cross_50x() -> None:
         obi=0.25,
         mexc_ref_price=100.0,
         account_equity_usd=1000.0,
-        reasons=["test fixed TP +50% ROE / SL -150% ROE at 50x"],
+        reasons=["test fixed TP +100% ROE / SL -300% ROE at 50x"],
     )
     assert sig_alt is not None
-    assert abs(sig_alt.sl_distance_pct - 3.00) < 0.01
-    assert abs(sig_alt.tp1_distance_pct - 1.00) < 0.01
+    assert abs(sig_alt.sl_distance_pct - 6.00) < 0.01
+    assert abs(sig_alt.tp1_distance_pct - 2.00) < 0.01
     assert abs(sig_alt.rr_tp1 - 1 / 3) <= 0.01
     assert sig_alt.tp1_close_pct == 100
     assert sig_alt.tp2_reference_only is True
-    assert sig_alt.tp2 == 101.0
+    assert sig_alt.tp2 == 102.0
     assert sig_alt.margin_mode == "CROSS"
     assert sig_alt.suggested_leverage == 50.0
-    assert sig_alt.expected_tp1_roe_pct == 50.0
-    assert sig_alt.expected_sl_roe_pct == 150.0
+    assert sig_alt.expected_tp1_roe_pct == 100.0
+    assert sig_alt.expected_sl_roe_pct == 300.0
     assert sig_alt.account_equity_usd - sig_alt.suggested_notional_usd * sig_alt.sl_distance_pct / 100.0 > sig_alt.suggested_notional_usd * 0.005
 
     graded = grade_sniper_signal(
