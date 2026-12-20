@@ -252,8 +252,9 @@ async def test_cross_approved_only_and_real_depth(cross_wallet):
 def test_cross_totals_reconcile_while_open_after_refill(cross_wallet):
     from binhphap.sniper.cross_paper import CrossPaper
 
-    # Two 6% stop-outs exhaust the wallet; the next entry refills before opening.
-    for i in range(2):
+    # The first stop lowers equity below the 6% stop buffer; refills preserve
+    # that buffer and eventually leave the next entry needing another refill.
+    for i in range(3):
         stamp = NOW + timedelta(minutes=i)
         signal = sig(signal_id=f"refill-loss-{i}", created_at=stamp - timedelta(minutes=1))
         assert cross_wallet.enter(signal, 100, .0008, stamp - timedelta(seconds=5))
@@ -263,12 +264,12 @@ def test_cross_totals_reconcile_while_open_after_refill(cross_wallet):
     assert cross_wallet.state["balance"] < 20.8
     before_net = cross_wallet.state["total_net_pnl_usd"]
     before_deposited = cross_wallet.state["total_deposited_usd"]
-    signal = sig(signal_id="after-refill", created_at=NOW + timedelta(minutes=2) - timedelta(seconds=4))
-    assert cross_wallet.enter(signal, 100, .0008, NOW + timedelta(minutes=2))
-    assert cross_wallet.state["refills"] == 1
+    signal = sig(signal_id="after-refill", created_at=NOW + timedelta(minutes=3) - timedelta(seconds=4))
+    assert cross_wallet.enter(signal, 100, .0008, NOW + timedelta(minutes=3))
+    assert cross_wallet.state["refills"] == 2
     assert cross_wallet.state["total_deposited_usd"] == before_deposited + 100
     assert cross_wallet.state["total_net_pnl_usd"] == pytest.approx(before_net - .8)
-    assert cross_wallet.state["total_fees_usd"] == pytest.approx(2 * 1.552 + .8)
+    assert cross_wallet.state["total_fees_usd"] == pytest.approx(3 * 1.552 + .8)
     assert cross_wallet.state["total_deposited_usd"] + cross_wallet.state["total_net_pnl_usd"] == pytest.approx(cross_wallet.state["balance"])
 
     restored = CrossPaper(cross_wallet.repo)

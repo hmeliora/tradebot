@@ -89,7 +89,7 @@ from binhphap.notifications.telegram_bot import TelegramController
 from binhphap.risk.manager import RiskManager
 from binhphap.sniper import DynamicHotMoneyTracker, SniperHitRateTracker
 from binhphap.sniper.models import SNIPER_TP_PRICE_MOVE, SniperSignal
-from binhphap.sniper.cross_paper import CrossPaper, LEVERAGE, NOTIONAL
+from binhphap.sniper.cross_paper import CrossPaper, NOTIONAL
 from binhphap.sniper.entry_guard import check_entry, executable_reward
 from binhphap.storage.sqlite_repo import SQLiteRepository
 from binhphap.strategies.arbitrage_v2 import SmartArbitrageV2Engine
@@ -433,7 +433,10 @@ class TradingPlatform:
                 # Only the simulated execution uses the larger depth and different target.
                 mid = (signal.entry_low + signal.entry_high) / 2
                 estimated_balance = self.cross.state["balance"]
-                if estimated_balance < MARGIN + NOTIONAL * fee:
+                minimum_balance = self.cross.minimum_balance_for_stop(
+                    mid, fee, signal.side, risk_parameters
+                )
+                if estimated_balance < minimum_balance:
                     estimated_balance += 100.0
                 candidate = signal.model_copy(update={
                     "suggested_notional_usd": NOTIONAL,
@@ -1912,11 +1915,6 @@ class TradingPlatform:
             if not risk_parameters:
                 self.cross.reason = "Không có MMR/bậc rủi ro mới từ hợp đồng MEXC"
                 continue
-            if risk_parameters.get("source") == "mexc_contract_detail":
-                max_leverage = float(risk_parameters.get("max_leverage") or 0.0)
-                if max_leverage < LEVERAGE:
-                    self.cross.reason = f"MEXC chỉ cho tối đa {max_leverage:g}×; bỏ entry mô phỏng {LEVERAGE}×"
-                    continue
             funding_snapshot = await asyncio.wait_for(adapter.fetch_funding(signal.symbol), timeout=2.0)
             if not funding_snapshot or not funding_snapshot.next_funding_time:
                 self.cross.reason = "Thiếu rate/lịch funding MEXC mới; bỏ qua entry giả lập"

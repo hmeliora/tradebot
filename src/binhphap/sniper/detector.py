@@ -383,8 +383,10 @@ def _compute_safe_leverage_and_sizing(
     if entry_mid <= 0.0 or stop_loss <= 0.0:
         return None
     sl_frac = abs(entry_mid - stop_loss) / entry_mid
-    # Reject ultra-tight noise SL (<0.12%) or overly wide SL (>4.50% for legacy Isolated signals).
-    if sl_frac < 0.0012 or sl_frac > 0.0450:
+    # Reject ultra-tight noise SL (<0.12%). Preserve the legacy Isolated ceiling;
+    # Cross Sniper permits its fixed 6% stop and rejects wider accidental values.
+    max_sl_frac = SNIPER_SL_PRICE_MOVE if str(margin_mode).upper() == "CROSS" else 0.0450
+    if sl_frac < 0.0012 or sl_frac > max_sl_frac + 1e-9:
         return None
 
     if str(margin_mode).upper() == "CROSS":

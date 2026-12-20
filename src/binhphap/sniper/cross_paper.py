@@ -6,9 +6,8 @@ from binhphap.core.enums import MarketType
 from binhphap.sniper.models import (
     SNIPER_FIXED_LEVERAGE,
     SNIPER_SL_PRICE_MOVE,
-    SNIPER_SL_ROE_PCT,
+    SNIPER_STRATEGY_VERSION,
     SNIPER_TP_PRICE_MOVE,
-    SNIPER_TP_ROE_PCT,
 )
 
 NOTIONAL = 1000.0
@@ -104,15 +103,32 @@ class CrossPaper:
                 deduction += increment_volume * unit_value * (rate - prior_rate)
         return max(0.0, notional * rate - deduction), rate
 
+    @classmethod
+    def minimum_balance_for_stop(cls, price, fee, side, risk_parameters=None):
+        """Balance needed before entry to survive the configured stop and close fees."""
+        if (side not in ("LONG", "SHORT") or not math.isfinite(price) or price <= 0
+                or not math.isfinite(fee) or not 0 <= fee < 1):
+            return math.inf
+        direction = 1 if side == "LONG" else -1
+        stop_price = price * (1 - direction * SNIPER_SL_PRICE_MOVE)
+        position = {
+            "qty": NOTIONAL / price,
+            "risk_parameters": risk_parameters or {
+                "maintenance_margin_rate": MAINTENANCE, "risk_increment_mmr": 0.0,
+                "risk_base_volume": 0.0, "risk_increment_volume": 0.0,
+                "contract_size": 1.0, "risk_limit_type": ["BY_VALUE"],
+            },
+        }
+        maintenance, _ = cls._maintenance_requirement(position, stop_price)
+        stop_loss = NOTIONAL * SNIPER_SL_PRICE_MOVE
+        exit_notional = stop_price * position["qty"]
+        fees_through_stop = NOTIONAL * fee + exit_notional * fee
+        return max(MARGIN + NOTIONAL * fee, stop_loss + fees_through_stop + maintenance + 0.01)
+
     def enter(self, signal, price, fee, now, risk_parameters=None, funding_snapshot=None):
         if self.state["position"] or signal.side not in ("LONG", "SHORT"):
             return False
         if not (math.isfinite(price) and price > 0 and 0 <= fee < 1):
-            return False
-        refill = 100.0 if self.state["balance"] < MARGIN + NOTIONAL * fee else 0.0
-        balance = self.state["balance"] + refill - NOTIONAL * fee
-        if balance < MARGIN:
-            self.reason = "Không đủ ký quỹ sau khi nạp lại giả lập"
             return False
         direction = 1 if signal.side == "LONG" else -1
         risk_parameters = risk_parameters or {
@@ -121,7 +137,15 @@ class CrossPaper:
             "contract_size": 1.0, "risk_limit_type": ["BY_VALUE"],
             "source": "unit_test_fallback",
         }
+        minimum_balance = self.minimum_balance_for_stop(price, fee, signal.side, risk_parameters)
+        refill = 100.0 if self.state["balance"] < minimum_balance else 0.0
+        balance = self.state["balance"] + refill - NOTIONAL * fee
+        required_after_open = max(MARGIN, minimum_balance - NOTIONAL * fee)
+        if balance + 1e-9 < required_after_open:
+            self.reason = "Không đủ equity Cross sau nạp lại để chịu Hard SL và maintenance margin"
+            return False
         position = dict(signal_id=signal.signal_id, exchange=signal.exchange, symbol=signal.symbol,
+                        strategy_version=getattr(signal, "strategy_version", SNIPER_STRATEGY_VERSION),
                         setup=signal.setup_name, side=signal.side, entry=price, qty=NOTIONAL / price,
                         tp=price * (1 + direction * SNIPER_TP_PRICE_MOVE),
                         sl=price * (1 - direction * SNIPER_SL_PRICE_MOVE),
@@ -276,7 +300,7 @@ class CrossPaper:
             trigger_gross = direction * ((worst_price - p["entry"]) * p["qty"])
             trigger_exit_fee = worst_price * p["qty"] * p["fee"]
             trigger_equity = self.state["balance"] + trigger_gross - trigger_exit_fee
-            trigger_maintenance = worst_price * p["qty"] * MAINTENANCE
+            trigger_maintenance, _ = self._maintenance_requirement(p, worst_price)
             if trigger_equity <= trigger_maintenance:
                 pending_outcome = "LIQ"
                 trigger_price = worst_price
@@ -307,6 +331,8 @@ class CrossPaper:
             liquidation_triggered = mark_equity <= maintenance
         if not math.isfinite(equity):
             return
+        tp_gross_target = direction * (p["tp"] - p["entry"]) * p["qty"]
+        sl_gross_target = direction * (p["sl"] - p["entry"]) * p["qty"]
         self.quote = dict(timestamp=stamp.isoformat(), price=price, equity=equity,
                           roe=gross / MARGIN * 100, net=gross - exit_fee - NOTIONAL * p["fee"],
                           mark_price=mark_price if mark_fresh else None,
@@ -316,9 +342,9 @@ class CrossPaper:
             outcome = p["exit_reason"]
         elif liquidation_triggered:
             outcome = "LIQ"
-        elif gross >= MARGIN * (SNIPER_TP_ROE_PCT / 100.0) - 1e-9:
+        elif tp_gross_target > 0 and gross >= tp_gross_target - 1e-9:
             outcome = "TP"
-        elif gross <= -MARGIN * (SNIPER_SL_ROE_PCT / 100.0) + 1e-9:
+        elif sl_gross_target < 0 and gross <= sl_gross_target + 1e-9:
             outcome = "SL"
         else:
             return
@@ -354,5 +380,7 @@ class CrossPaper:
                         total_fees_usd=self.state["total_fees_usd"] + exit_fee,
                         setups=setups, peak=peak,
                         max_drawdown_pct=max(self.state["max_drawdown_pct"], (peak - balance) / peak * 100)):
-            refill_threshold = MARGIN + NOTIONAL * p["fee"]
+            refill_threshold = self.minimum_balance_for_stop(
+                p["entry"], p["fee"], p["side"], p.get("risk_parameters")
+            )
             self.reason = outcome + (" · Sẽ tự nạp 100 USDT khi có tín hiệu hợp lệ" if balance < refill_threshold else " · Chờ tín hiệu mới")
