@@ -62,7 +62,8 @@ def ticket(plan, at):
     btc = {"calm":"🟢 BTC  Chưa ghi nhận sốc giá", "dump_shock":"🔴 BTC  Giảm đột ngột",
            "pump_shock":"🔴 BTC  Tăng đột ngột"}.get(info["btc"],"⚪ BTC  Chưa rõ")
     lines += ["", "🧭 Pha thị trường  "+PHASES.get(info["phase"],"Chưa xác định"), btc,
-              "🟢 Tin tức  Chưa có cảnh báo" if plan["news"]=="CLEAR" else "🟡 Tin tức  Có cảnh báo",
+              "🟢 Tin tức  Chưa có cảnh báo" if plan["news"]=="CLEAR" else (
+                  "🟡 Tin tức  Dữ liệu gián đoạn hoặc quá 15 phút" if plan.get("news_fresh") is False else "🟡 Tin tức  Có cảnh báo"),
               sep, "🧠 LÝ DO PHÁT TÍN HIỆU", ""]
     check = plan.get("target_check")
     if check:

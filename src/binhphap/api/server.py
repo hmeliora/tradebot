@@ -2295,7 +2295,7 @@ class TradingPlatform:
         return (
             f"📡 TRADE PRO MAX STATUS\n"
             f"Mode: {self.router.mode.value.upper()} | Paused: {st.paused} | KillSwitch: {st.kill_switch_active}\n"
-            f"Sniper >{self.config.env.sniper_telegram_min_score:g}đ: {'ON' if self.sniper_enabled else 'OFF'} (đã gửi {self.sniper_cooldown.sent_last_hour()} tin/1h) | AI: {ai_txt}\n"
+            f"Sniper ≥{self.config.env.sniper_telegram_min_score:g}đ: {'ON' if self.sniper_enabled else 'OFF'} (đã gửi {self.sniper_cooldown.sent_last_hour()} tin/1h) | AI: {ai_txt}\n"
             f"Equity: ${st.equity_usd:,.2f} | Daily PnL: ${st.daily_pnl_usd:+,.2f} ({st.daily_loss_pct:.2f}% loss) | HWM: {st.drawdown_tier.upper()}\n"
             f"Open Positions: {st.open_positions_count} | Exposure: ${st.total_exposure_usd:,.2f}\n"
             f"WS Live: {'OK' if rt.connected_ticker else 'RECONNECT'} ({rt.ticker_exchange}) | Cháy 60s: ${rt.global_60s_liq_usd:,.0f}\n"
@@ -2552,7 +2552,7 @@ class TradingPlatform:
             self.sniper_enabled = True
             return (
                 "MANUAL SCALP SNIPER: ON (100% doc lap voi Auto-Bot).\n"
-                f"Cap quet: {len(self.config.env.sniper_symbol_list)} | Điểm > {self.config.env.sniper_telegram_min_score:g} · Giãn cách {self.config.env.sniper_symbol_cooldown_seconds}s"
+                f"Cap quet: {len(self.config.env.sniper_symbol_list)} | Điểm ≥ {self.config.env.sniper_telegram_min_score:g} · Giãn cách {self.config.env.sniper_symbol_cooldown_seconds}s"
             )
         if sub == "off":
             self.sniper_enabled = False

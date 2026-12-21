@@ -590,7 +590,7 @@ function viSniperOutcome(status, realizedR) {
     ? ` (${Number(realizedR) >= 0 ? "+" : ""}${Number(realizedR).toFixed(2)}R)`
     : "";
   if (st === "CLOSED") return { text: "Mô phỏng đã đóng" + rTxt, cls: Number(realizedR) > 0 ? "pill-pass" : "pill-veto" };
-  const lifecycle = {SIGNAL_EXPIRED:"Phiếu đã hết thời gian vào", SIGNAL_TOO_LATE:"Phiếu đã hết thời gian vào", RATE_LIMITED:"Chạm giới hạn đã cấu hình", FAILED:"Gửi thất bại", UNKNOWN:"Chưa rõ đã gửi", NOT_SENT:"Chưa gửi", SENT:"Đã gửi · chờ giá", APPROVED:"Đã duyệt", ENTRY_AVAILABLE:"Có giá vào",
+  const lifecycle = {SIGNAL_EXPIRED:"Phiếu đã hết thời gian vào", SIGNAL_TOO_LATE:"Trễ hạn nến (bản cũ)", RATE_LIMITED:"Chạm giới hạn đã cấu hình", FAILED:"Gửi thất bại", UNKNOWN:"Chưa rõ đã gửi", NOT_SENT:"Chưa gửi", SENT:"Đã gửi · chờ giá", APPROVED:"Đã duyệt", ENTRY_AVAILABLE:"Có giá vào",
     SIMULATED_FILLED:"Đã khớp mô phỏng", REJECTED:"Bị chặn", MISSED_ENTRY:"Lỡ giá vào", INVALIDATED:"Mất hiệu lực",
     DATA_GAP:"Gián đoạn dữ liệu", AMBIGUOUS:"Kết quả chưa xác định"};
   if (lifecycle[st]) return {text:lifecycle[st], cls:"pill-warn"};
@@ -2833,7 +2833,7 @@ class AgentNeuralMeshEngine {
           score: Math.min(0.99, Math.max(0.15, curScore / 100)),
           weight: 1.0,
           role: "Cổng kiểm tra điểm hội tụ, điều kiện entry và chuẩn A+",
-          shortTask: binaryBit === 1 ? `BIT [1] ${curScore.toFixed(0)}đ` : curScore > (state.sniper?.cross_paper?.threshold ?? 70) ? `BIT [~] ${curScore.toFixed(0)}đ` : `BIT [0] ${curScore.toFixed(0)}đ`,
+          shortTask: binaryBit === 1 ? `BIT [1] ${curScore.toFixed(0)}đ` : curScore >= (state.sniper?.cross_paper?.threshold ?? 70) ? `BIT [~] ${curScore.toFixed(0)}đ` : `BIT [0] ${curScore.toFixed(0)}đ`,
           reason: curItem?.short_reason_vi || "Chờ dữ liệu để kiểm tra điều kiện phát phiếu.",
         },
         {
@@ -5383,7 +5383,7 @@ function renderSniperSignalContext(scanItem, symbol, macroResp = state.macro) {
     else if (action.includes("ĐỦ CHUẨN A")) statusText = "ENTRY ĐẠT · HẠNG A";
     else if (action.includes("CHỜ ENTRY") || action.includes("CHỜ XÁC NHẬN ENTRY")) statusText = "CHỜ XÁC NHẬN ENTRY";
     else if (action.includes("KHÔNG ĐẶT")) statusText = "ĐANG BỊ LỌC · CHƯA ĐỦ ĐIỀU KIỆN";
-    else if (score > (state.sniper?.cross_paper?.threshold ?? 70)) statusText = "CHỜ KIỂM TRA GIÁ";
+    else if (score >= (state.sniper?.cross_paper?.threshold ?? 70)) statusText = "CHỜ KIỂM TRA GIÁ";
     else if (score >= 50) statusText = "ĐANG CHỜ THÊM XÁC NHẬN";
     else statusText = "CHƯA CÓ SETUP ĐẠT NGƯỠNG";
   }
@@ -6081,8 +6081,11 @@ function renderDirectionalDeck() {
 // ISOLATED MANUAL M1-M5 SCALP SNIPER DECK (TAB 06 · ZERO AUTO-BOT COUPLING)
 // ============================================================================
 function viSniperCode(code) {
+  if (String(code).startsWith("Algorithm · ")) return "Algorithm · " + viSniperCode(code.slice(12));
   const labels = {
-    SIGNAL_EXPIRED:"Phiếu đã hết thời gian vào", SIGNAL_TOO_LATE:"Phiếu đã hết thời gian vào", SCAN_TIMEOUT:"Lượt quét quá thời gian chờ", RISK_LOCK:"Tạm khóa rủi ro", BELOW_THRESHOLD:"Chưa đủ điểm", SUSPENDED:"Tạm dừng", RECOVERY:"Đang phục hồi",
+    SIGNAL_EXPIRED:"Phiếu đã hết thời gian vào", SIGNAL_TOO_LATE:"Trễ hạn nến (bản cũ)", SCAN_TIMEOUT:"Lượt quét quá thời gian chờ", RISK_LOCK:"Tạm khóa rủi ro", BELOW_THRESHOLD:"Chưa đủ điểm", SUSPENDED:"Tạm dừng", RECOVERY:"Đang phục hồi",
+    SYMBOL_BUSY:"Đã có lệnh cùng cặp", PORTFOLIO_LIMIT:"Hết ngân sách rủi ro", CLUSTER_LIMIT:"Đạt giới hạn nhóm cùng hướng",
+    SETUP_CHANGED:"Tín hiệu không còn khi quét lại", INVALIDATED:"Setup đã mất hiệu lực",
     BID_SPOOF:"Nghi rút tường mua", ASK_SPOOF:"Nghi rút tường bán", BULL_TRAP:"Bẫy tăng", BEAR_TRAP:"Bẫy giảm",
     FAKE_VOLUME:"Khối lượng bất thường", EXHAUSTION_LONG:"Lực mua kiệt dần", EXHAUSTION_SHORT:"Lực bán kiệt dần",
     FOMO_LONG:"Rủi ro mua đuổi", FOMO_SHORT:"Rủi ro bán đuổi",
@@ -6160,6 +6163,39 @@ function renderPaperHistory(wallet) {
   }
 }
 
+function renderSniperDiagnostics(stats) {
+  const reasons = $("sniper-reason-stats"), trades = $("sniper-trade-stats");
+  if (!stats || !reasons || !trades || reasons.dataset.at === String(stats.at)) return;
+  reasons.dataset.at = String(stats.at);
+  clear(reasons);
+  for (const r of stats.reasons) {
+    reasons.appendChild(el("article", "", viSniperCode(r.reason) + " · " + [r.h1,r.h6,r.h24].join(" / ")));
+  }
+  if (!stats.reasons.length) reasons.textContent = "Chưa ghi nhận phiếu bị loại trong 24 giờ.";
+  const opened = new Set([...trades.querySelectorAll("details[open]")].map(d => d.dataset.group));
+  clear(trades);
+  for (const wallet of ["Algorithm","Telegram","Research"]) {
+    for (const kind of ["score","setup"]) {
+      const rows = stats.groups.filter(g => g.wallet === wallet && g.kind === kind);
+      const section = el("details","v88-review");
+      section.dataset.group = wallet + kind;
+      section.open = opened.has(section.dataset.group);
+      section.appendChild(el("summary","",wallet + (kind === "score" ? " · Nhóm điểm" : " · Chiến lược")));
+      const body = el("div","v9-log");
+      for (const g of rows.sort((a,b) => kind === "score" ? a.label.localeCompare(b.label) : b.n-a.n)) {
+        const row = el("article");
+        row.appendChild(el("strong","",g.label + " · " + g.wins + "/" + g.n + " thắng (" + (100*g.wins/g.n).toFixed(1) + "%)"));
+        row.appendChild(el("div",g.net >= 0 ? "gain" : "loss","Ròng " + g.net.toFixed(2) +
+          " · TB/lệnh " + (g.net/g.n).toFixed(2) + " · Sụt giảm tối đa " + g.drawdown.toFixed(2)));
+        body.appendChild(row);
+      }
+      if (!rows.length) body.textContent = "Chưa có lệnh đủ dữ liệu.";
+      section.appendChild(body);
+      trades.appendChild(section);
+    }
+  }
+}
+
 function renderCrossPaper(wallet) {
   if (!wallet || !$("cross-wallet")) return;
   const money = n => Number(n).toFixed(2);
@@ -6200,12 +6236,16 @@ function renderCrossPaper(wallet) {
   if (perf?.recent?.length) {
     const times = perf.recent.map(r => r.finished_ms).sort((a,b) => a-b);
     const p95 = times[Math.ceil(.95*times.length)-1];
-    const late = ["1m","3m","5m"].map(tf => tf + " " + (perf.counts["late_"+tf] || 0));
     $("sniper-latency").textContent += " · P95 quét " + times.length + " lượt gần nhất " +
-      (p95/1000).toFixed(2) + "s · Trễ từ khi bật dịch vụ " + late.join(" / ");
+      (p95/1000).toFixed(2) + "s · Quét quá giờ " + (perf.counts.SCAN_TIMEOUT || 0) +
+      " · Thử lại entry " + (perf.counts.retry_MISSED_ENTRY || 0) +
+      " · Tải lại sổ lệnh " + ((perf.counts.scan_depth_retry || 0) + (perf.counts.paper_depth_retry || 0) + (perf.counts.retry_STALE_QUOTE || 0));
   }
+  $("sniper-news-warning").textContent = wallet.news_fresh === false
+    ? "Tin tức gián đoạn hoặc quá 15 phút · Đang dùng cảnh báo cho dữ liệu thiếu." : "";
+  renderSniperDiagnostics(wallet.diagnostics);
   const th = document.querySelector(".sniper-context-threshold");
-  if (th) th.textContent = ">" + wallet.threshold + " · PHIẾU TAY";
+  if (th) th.textContent = "≥" + wallet.threshold + " · PHIẾU TAY";
 }
 
 function renderSniperAutonomousStatus(sn = state.sniper) {
@@ -6213,7 +6253,7 @@ function renderSniperAutonomousStatus(sn = state.sniper) {
   if (summaryEl && sn) {
     summaryEl.textContent = sn.cached ? "Đang xem bản lưu ngoại tuyến" : !sn.enabled ? "Đã tắt phát phiếu tự động" :
       !sn.cross_paper?.default_taker_bps && !sn.cross_paper?.fee_pairs?.length ? "Đang chờ biểu phí MEXC Web/App" :
-      "Gửi phiếu hợp lệ trên " + sn.cross_paper.threshold + " điểm" +
+      "Gửi phiếu hợp lệ từ " + sn.cross_paper.threshold + " điểm" +
       (sn.cross_paper.hourly_limit === 0 ? " · Không giới hạn số phiếu mỗi giờ" : "") +
       (sn.cross_paper.symbol_cooldown === 0 ? " · Chỉ lọc phiếu trùng" : "");
   }
@@ -6377,7 +6417,7 @@ function renderSniperDeck() {
     .filter(
       (item) => {
         const score = Number(item.best_score || 0);
-        return ((score >= 50 && score <= (state.sniper?.cross_paper?.threshold ?? 70)) || item.decision_action === "QUAN SÁT") &&
+        return ((score >= 50 && score < (state.sniper?.cross_paper?.threshold ?? 70)) || item.decision_action === "QUAN SÁT") &&
         !signals.some((s) => s.symbol === item.symbol)
       }
     )
@@ -6786,7 +6826,7 @@ function updateKineticOverlay() {
       },
       {
         agent_name: "EXECUTOR",
-        vote: curScore > (state.sniper?.cross_paper?.threshold ?? 70) ? "YES" : "CAUTION",
+        vote: curScore >= (state.sniper?.cross_paper?.threshold ?? 70) ? "YES" : "CAUTION",
         reason: "Kiểm tra giá MEXC và phí trước khi gửi. AI phản biện sau.",
       },
     ].forEach((v) => appendAgentChip(strip, v, weights));

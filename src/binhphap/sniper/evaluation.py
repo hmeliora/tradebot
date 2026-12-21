@@ -71,6 +71,8 @@ def _reproduce(snapshot):
     if v10:
         from . import fusion
         selection = snapshot["selection"]
+        if "retry_keys" in selection:
+            raw = [sig for sig in raw if fusion.key(sig) in selection["retry_keys"]]
         market = dict(snapshot, symbol=args["symbol"], context=ctx, detected=selection["detected"],
                       levels=selection["levels"])
         if (market["levels"][expected["side"]] != snapshot["news"] or

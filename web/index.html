@@ -603,7 +603,7 @@
           <span id="sn-detail-lev" class="lux-pill mono">BẨY AN TOÀN</span>
         </div>
         <div id="sniper-detail-body" class="col-scroll padded">
-          <div class="empty-msg">Gửi từng kèo hợp lệ vượt ngưỡng Telegram. Ví Algorithm xét từ 80 điểm.</div>
+          <div class="empty-msg">Telegram và ví Algorithm cùng xét từ ngưỡng điểm đã cài.</div>
         </div>
       </article>
 
@@ -621,6 +621,16 @@
             <div id="cross-wallet">Đang tải ví…</div>
             <div id="sniper-portfolios"></div>
             <div id="sniper-latency"></div>
+            <div id="sniper-news-warning" class="v9-warning"></div>
+            <details class="v88-review">
+              <summary>Vì sao bỏ lệnh · 1 giờ / 6 giờ / 24 giờ</summary>
+              <div id="sniper-reason-stats" class="v9-log"></div>
+            </details>
+            <details class="v88-review">
+              <summary>Hiệu quả theo điểm và chiến lược</summary>
+              <p>Tất cả lệnh mô phỏng đã đóng có đủ dữ liệu. Lãi ròng, trung bình mỗi lệnh và sụt giảm tối đa tính bằng USDT theo thứ tự đóng lệnh trong từng nhóm.</p>
+              <div id="sniper-trade-stats"></div>
+            </details>
             <details class="v88-review">
               <summary id="v9-reject-count">Nhật ký loại phiếu</summary>
               <div class="v9-log" id="v9-rejected"></div>
@@ -636,7 +646,7 @@
               <p>3,2 bps = 0,032% mỗi chiều. Sniper tính phí cả lúc vào và thoát. Có thể nhập phí riêng từng cặp bên dưới, mỗi cặp một dòng. Cặp chưa khai báo dùng mức giả định.</p>
               <textarea id="v88-fees" rows="5" aria-label="Phí theo cặp" placeholder="SOL/USDT = …"></textarea>
               <label>Rủi ro mỗi lệnh (10–20 USDT) <input id="v88-risk" type="number" min="10" max="20" step="0.1"></label>
-              <label>Telegram chỉ gửi khi điểm lớn hơn <input id="v88-threshold" type="number" min="0" max="100" step="0.1"></label>
+              <label>Điểm tối thiểu cho Telegram và Algorithm <input id="v88-threshold" type="number" min="0" max="100" step="0.1"></label>
               <button type="button" id="v88-save" class="lux-btn-sm" disabled>Lưu cấu hình</button>
               <div id="v88-config-note" aria-live="polite"></div>
             </details>
@@ -991,7 +1001,7 @@
     </div>
   </section>
 
-  <script type="module" src="/static/app.js?v=90"></script>
+  <script type="module" src="/static/app.js?v=91"></script>
 </body>
 
 </html>
