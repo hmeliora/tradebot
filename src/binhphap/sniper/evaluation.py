@@ -104,11 +104,12 @@ def audit(db, cutoff):
     ai, veto, missed = [],[],0
     clusters = set()
     late = unavailable = invalid = 0
-    for body, verdict, requested, completed in db.execute("""SELECT p.body,a.verdict,a.requested,a.completed FROM paper_trades p
-        LEFT JOIN sniper_ai a ON p.id=a.id WHERE p.state='CLOSED' AND p.wallet='Telegram'
+    for body, verdict, requested, completed in db.execute("""SELECT json_set(p.body,'$.sent_at',json_extract(c.payload,'$.sent_at')),a.verdict,a.requested,a.completed FROM paper_trades p
+        LEFT JOIN sniper_cards c ON c.id=p.id
+        LEFT JOIN sniper_ai a ON p.id=a.id WHERE p.state='CLOSED' AND p.wallet='Algorithm'
         AND json_extract(p.body,'$.event_time')>=? ORDER BY json_extract(p.body,'$.resolved_at'),p.id""",(cutoff,)):
         p = json.loads(body)
-        timeline = [p.get(k) for k in ("event_time","sent_at","first_executable_at","simulated_filled_at","resolved_at")]
+        timeline = [p.get(k) for k in ("event_time","ready_at","first_executable_at","simulated_filled_at","resolved_at")]
         r = p.get("realized_r")
         if (p.get("post_fill_gap") or p.get("funding_gap") or not all(isinstance(x,(float,int)) and math.isfinite(x) for x in timeline+[r])
                 or timeline!=sorted(timeline) or timeline[1]>=timeline[2] or not p.get("signal_cluster_id")):
@@ -117,7 +118,7 @@ def audit(db, cutoff):
         versions["v8"].append(r)
         clusters.add(p["signal_cluster_id"])
         if (verdict not in ("APPROVE","CAUTION","REJECT") or requested is None
-                or completed is None or not p["sent_at"]<=requested<=completed):
+                or completed is None or not p.get("sent_at") or not p["sent_at"]<=requested<=completed):
             unavailable += 1
         elif completed>p["first_executable_at"]:
             late += 1
@@ -170,7 +171,7 @@ def walk_forward(db, cutoff):
     week = 7*86400
     rows = []
     for row in db.execute("""SELECT body FROM paper_trades
-           WHERE wallet='Research' AND state='CLOSED'
+           WHERE wallet='Algorithm' AND state='CLOSED'
            AND json_extract(body,'$.event_time')>=?
            ORDER BY json_extract(body,'$.resolved_at'),id""", (cutoff,)):
         trade = json.loads(row[0])
@@ -214,14 +215,20 @@ def walk_forward(db, cutoff):
                               eligible=sum(ok for _,ok in candidates),
                               total_r=sum(r for r,ok in candidates if ok),baseline_r=sum(r for r,_ in candidates)))
     status = "DESCRIPTIVE_ONLY" if len(folds)>=3 and len(seen)>=30 else "INSUFFICIENT_DATA"
-    return dict(status=status,folds=folds,test_clusters=len(seen),wallet="Research",version="9.0")
+    return dict(status=status,folds=folds,test_clusters=len(seen),wallet="Algorithm",version="9.0")
 
 
 def latency(db):
     buckets = defaultdict(list)
-    for row in db.execute("""SELECT body FROM paper_trades WHERE wallet='Telegram' ORDER BY rowid DESC LIMIT 1000"""):
-        p = json.loads(row[0])
-        buckets[p["timeframe"]].append(round(1000*(p["sent_at"]-p["event_time"])))
+    for tf,sent,created in db.execute("""SELECT json_extract(payload,'$.timeframe'),
+            json_extract(payload,'$.sent_at'),json_extract(payload,'$.created_at')
+            FROM sniper_cards WHERE json_extract(payload,'$.telegram_sent')=1 ORDER BY rowid DESC LIMIT 1000"""):
+        if sent and created:
+            try:
+                start = datetime.fromisoformat(created.replace("Z","+00:00")).timestamp()
+                buckets[tf].append(round(1000*(sent-start)))
+            except (ValueError,TypeError,AttributeError,OverflowError):
+                continue
     return {tf:dict(n=len(seq),p95_ms=sorted(seq)[math.ceil(len(seq)*.95)-1]) for tf,seq in buckets.items()}
 
 
@@ -230,7 +237,7 @@ def combination_report(db, cutoff):
     week = 7*86400
     groups = defaultdict(list)
     seen = set()
-    for (body,) in db.execute("""SELECT body FROM paper_trades WHERE wallet='Research'
+    for (body,) in db.execute("""SELECT body FROM paper_trades WHERE wallet='Algorithm'
             AND state='CLOSED' AND json_extract(body,'$.version') IN ('10.0','10.1')
             AND json_extract(body,'$.event_time')>=?
             ORDER BY json_extract(body,'$.event_time'),id""", (cutoff,)):
@@ -277,4 +284,4 @@ def combination_report(db, cutoff):
         output.append(dict(name=name,side=side,phase=phase,observed=len(rows),folds=folds,
                            status="DESCRIPTIVE_ONLY" if enough else "INSUFFICIENT_DATA",
                            test=stats(out),solo=stats(solo)))
-    return dict(version="10.1",wallet="Research",rows=output)
+    return dict(version="10.1",wallet="Algorithm",rows=output)

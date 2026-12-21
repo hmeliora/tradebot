@@ -13,7 +13,7 @@ from .cross_paper import CrossPaper
 from .exposure import same_exposure
 from .policy import meets_rr
 
-WALLETS = ("Algorithm", "Telegram", "Research")
+WALLETS = ("Algorithm",)
 TIMES = ("detected_at", "approved_at", "entry_checked_at", "sent_at",
          "first_executable_at", "simulated_filled_at", "resolved_at")
 PENDING = ("APPROVED", "SENT", "ENTRY_AVAILABLE")
@@ -224,8 +224,8 @@ class Portfolio:
         return state
 
     def stage(self, wallet, plan, now, sent=None):
-        if wallet not in WALLETS or (wallet == "Telegram" and (not sent or sent > now)):
-            raise ValueError("missing delivery")
+        if wallet not in WALLETS:
+            raise ValueError("inactive wallet")
         with self.atomic():
             if self.get(wallet,plan["id"]):
                 return False

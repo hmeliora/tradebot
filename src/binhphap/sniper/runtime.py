@@ -507,8 +507,6 @@ class SniperRuntime:
                 id=identity,market_snapshot_id=identity,market_event_id=cluster,signal_cluster_id=cluster+":"+sig.side,
                 detected_at=detected,approved_at=approved,entry_checked_at=approved,score=score,components=components,
                 quote_at=min(src["stamp"],book["stamp"]),news=news_levels[sig.side],news_fresh=bool(news_fresh),paper="ON" if a.cross_enabled else "OFF",health=health,event_time=event)
-            if not preview_only:
-                self.store.stage("Research",plan,approved)
             safe = self.safe()
             active = match is not None and sig.grade!="SHADOW" and safe and decision["status"]=="ACTIVE" and health["state"] not in ("SHADOW","SUSPENDED","RECOVERY")
             eligible = active and score>=self.env.sniper_telegram_min_score
@@ -524,7 +522,7 @@ class SniperRuntime:
                 self.batch.append(plan)
                 if len(self.batch)==1:
                     self.spawn(self.rank())
-            if not eligible or paper_only:
+            if not eligible:
                 continue
             grade = "S" if score>=90 and sig.confluent_schools_count>=2 else "A+" if score>=80 else "A" if score>=68 else "B"
             plan.update(current_price=target.best_ask if sig.side=="LONG" else target.best_bid,
@@ -532,7 +530,7 @@ class SniperRuntime:
                         display=dict(grade=grade,alignment=ctx["alignment"],phase=ctx.get("phase"),
                                      btc=btc_context.shock_state,cvd=cvd.get("cvd_60s_usd",0),spread=book["spread_bps"]))
             preview = ticket(plan,approved)
-            card = dict(data,fusion=match,target_check=target_check,context=ctx,components=components,health=health,confluence_score=score,signal_id=identity,exchange="mexc",strategy_version="10.1",telegram_preview=preview,
+            card = dict(data,paper_enabled=bool(a.cross_enabled),fusion=match,target_check=target_check,context=ctx,components=components,health=health,confluence_score=score,signal_id=identity,exchange="mexc",strategy_version="10.1",telegram_preview=preview,
                 stop_loss=plan["stop"],tp1=plan["tp1"],tp2=plan["tp2"],tp1_close_pct=100,tp2_reference_only=True,
                 show_tp2=plan["show_tp2"],grade=grade,net_rr=plan["net_rr"],min_net_rr=MIN_NET_RR,exit_policy="TP1_FULL",
                 tp1_distance_pct=abs(plan["tp1"]/plan["entry_estimate"]-1)*100,
@@ -544,7 +542,7 @@ class SniperRuntime:
                 cost_source=fee_source,fee_rate=fee,estimated_roundtrip_fee_usd=2*fee*plan["qty"]*plan["entry_estimate"],margin_mode="CROSS",telegram_sent=False,entry_price=plan["entry_estimate"])
             if not preview_only:
                 self.store.db.execute("INSERT OR IGNORE INTO sniper_cards VALUES(?,?,?)",(identity,approved,encode(card)))
-                if dispatch and a.sniper_enabled and self.safe():
+                if dispatch and not paper_only and a.sniper_enabled and self.safe():
                     if timing.get("scheduled"):
                         self.spawn(self.queue_publication(plan,card))
                     else:
@@ -730,7 +728,6 @@ class SniperRuntime:
                     break
             if delivered:
                 sent = utc()
-                self.store.stage("Telegram",plan,sent,sent)
                 card.update(telegram_sent=True,sent_at=sent,delivery="SENT",telegram_latency_ms=round(1000*(sent-start)))
                 self.app.sniper_cooldown.record_sent("sniper:"+symbol)
                 if self.app.ai.is_available and receipt.get("message_id"):
@@ -774,6 +771,9 @@ class SniperRuntime:
                 continue
             if self.store.stage("Algorithm",plan,utc()):
                 selected.append(plan)
+        if batch:
+            self.stats_cache = None
+            self.spawn(self.app.broadcast_ws(dict(type="sniper_update",paper_state="RANKED")))
 
     async def debate(self,key,message_id):
         row = None
@@ -797,7 +797,7 @@ class SniperRuntime:
         rows = self.store.db.execute("""SELECT json_extract(body,'$.signal_cluster_id'),
             json_extract(body,'$.realized_r'),json_extract(body,'$.conditions'),
             json_extract(body,'$.symbol'),json_extract(body,'$.net_rr'),json_extract(body,'$.min_net_rr')
-            FROM paper_trades WHERE wallet='Research' AND state='CLOSED'
+            FROM paper_trades WHERE wallet='Algorithm' AND state='CLOSED'
             AND NOT coalesce(json_extract(body,'$.funding_gap'),0)
             AND NOT coalesce(json_extract(body,'$.post_fill_gap'),0)
             AND json_extract(body,'$.version') IN ('9.0','10.0','10.1') AND json_extract(body,'$.exit_policy')='TP1_FULL'
@@ -888,11 +888,13 @@ class SniperRuntime:
         for p in group:
             qty = p.get("remaining",p["qty"])
             try:
-                if p["state"]!="SIMULATED_FILLED" and p["wallet"]!="Research" and (
-                    not self.safe() or (p["wallet"]=="Algorithm" and not self.app.cross_enabled)
+                if p["state"]!="SIMULATED_FILLED" and (p["wallet"] not in WALLETS or
+                    not self.safe() or not self.app.cross_enabled
                     or self.app.intel_shield.evaluate_trade_safety(sym,p["side"]).sniper_level=="HARD_BLOCK"):
                     with self.store.atomic():
-                        self.store._save(p,"INVALIDATED",utc(),reason="RISK_LOCK")
+                        self.store._save(p,"INVALIDATED",utc(),reason="RISK_LOCK" if p["wallet"] in WALLETS else "WALLET_RETIRED")
+                    if p["wallet"] in WALLETS:
+                        self.spawn(self.app.broadcast_ws(dict(type="sniper_update",signal_id=p["id"],paper_state="INVALIDATED")))
                     continue
                 missing = not had_schedule or (due is not None and self.funding.get(sym)==due and utc()-due[0]>8)
                 if due and (not mark or not book or book["stamp"]<due[0] or utc()-due[0]>8 or utc()-book["stamp"]>3):
@@ -907,21 +909,48 @@ class SniperRuntime:
                     book and vwap(book["asks"],qty),book and vwap(book["bids"],qty),mark,
                     funding=due if due and utc()-due[0]<=8 else None,
                     exit_levels=book and book["bids" if p["side"]=="LONG" else "asks"])
+                if p["wallet"]=="Algorithm" and outcome and outcome not in (p["state"],"MARKET_DATA_UNAVAILABLE"):
+                    self.stats_cache = None
+                    self.spawn(self.app.broadcast_ws(dict(type="sniper_update",signal_id=p["id"],paper_state=outcome)))
                 if outcome == "SIMULATED_FILLED" and sym not in self.funding and p["state"]!="SIMULATED_FILLED":
                     self.store.db.execute("UPDATE paper_trades SET body=json_set(body,'$.funding_gap',1) WHERE wallet=? AND id=?",
                                           (p["wallet"],p["id"]))
             except Exception:
                 log.exception("Paper settlement failed %s",p["id"])
 
-    def cards(self):
-        rows = self.store.db.execute("""SELECT c.payload,p.state,json_extract(p.body,'$.realized_r'),
-            json_extract(p.body,'$.post_fill_gap'),json_extract(p.body,'$.funding_gap') FROM sniper_cards c
-            LEFT JOIN paper_trades p ON p.id=c.id AND p.wallet='Telegram' ORDER BY c.at DESC LIMIT 200""")
+    def cards(self, signal_id=None):
+        # Telegram delivery is independent of simulated execution.
+        sql = """SELECT c.payload,p.body,r.reason FROM sniper_cards c
+            LEFT JOIN paper_trades p ON p.id=c.id AND p.wallet='Algorithm'
+            LEFT JOIN sniper_rejections r ON r.id=c.id"""
+        if signal_id is not None:
+            sql += " WHERE c.id=?"
+        rows = self.store.db.execute(sql+" ORDER BY c.at DESC LIMIT 200",
+                                     (signal_id,) if signal_id is not None else ())
         cards = []
-        for payload,state,r,gap,funding_gap in rows:
+        for payload,body,reason in rows:
             card = json.loads(payload)
-            card.update(outcome_status="AMBIGUOUS" if state=="CLOSED" and (gap or funding_gap) else state or card.get("delivery","NOT_SENT"),
-                        post_fill_gap=bool(gap), funding_gap=bool(funding_gap), realized_r=None if gap or funding_gap else r)
+            trade = json.loads(body) if body else {}
+            if trade:
+                card.update(outcome_status=trade["state"],exit_reason=trade.get("outcome"),
+                            fill_price=trade.get("entry"),exit_price=trade.get("exit"),
+                            net_usdt=trade.get("net") if trade["state"]=="CLOSED" else None,
+                            fees_usdt=trade.get("fees"),filled_at=trade.get("simulated_filled_at"),
+                            resolved_at=trade.get("resolved_at"),realized_r=trade.get("realized_r"),
+                            post_fill_gap=bool(trade.get("post_fill_gap")),funding_gap=bool(trade.get("funding_gap")),
+                            suggested_leverage=trade["leverage_setting"],stop_loss=trade["stop"],
+                            tp1=trade["tp1"],tp2=trade["tp2"],entry_low=trade["low"],entry_high=trade["high"],
+                            max_chase_price=trade["chase"],entry_price=trade.get("entry") or trade["entry_estimate"])
+            else:
+                card.update(outcome_status="REJECTED" if reason else "SIGNAL_ONLY",
+                            paper_reason=reason)
+            entry = card.get("entry_price")
+            if entry:
+                for name,price in (("sl","stop_loss"),("tp1","tp1"),("tp2","tp2")):
+                    if card.get(price):
+                        distance = abs(card[price]/entry-1)*100
+                        card[name+"_distance_pct"] = distance
+                        card["expected_"+name+"_roe_pct"] = distance*card["suggested_leverage"]
             cards.append(card)
         return cards
 
@@ -955,7 +984,7 @@ class SniperRuntime:
         rows = self.store.db.execute("""
             SELECT wallet,json_extract(body,'$.setup'),json_extract(body,'$.score'),
                    json_extract(body,'$.net')
-            FROM paper_trades WHERE state='CLOSED'
+            FROM paper_trades WHERE wallet='Algorithm' AND state='CLOSED'
               AND NOT coalesce(json_extract(body,'$.post_fill_gap'),0)
               AND NOT coalesce(json_extract(body,'$.funding_gap'),0)
             ORDER BY json_extract(body,'$.resolved_at'),id""")
@@ -978,12 +1007,8 @@ class SniperRuntime:
     def dashboard(self):
         wallets = [self.store.summary(w) for w in WALLETS]
         rejected = [dict(row) for row in self.store.db.execute(
-            """SELECT r.id,r.at,r.symbol,r.reason,r.setup,r.timeframe,r.side,r.score,
-                    CASE WHEN p.state='CLOSED' AND NOT coalesce(json_extract(p.body,'$.post_fill_gap'),0)
-                         AND NOT coalesce(json_extract(p.body,'$.funding_gap'),0)
-                         THEN json_extract(p.body,'$.realized_r') END AS shadow_r
-               FROM sniper_rejections r LEFT JOIN paper_trades p ON p.id=r.id AND p.wallet='Research'
-               ORDER BY r.at DESC LIMIT 50""")]
+            """SELECT id,at,symbol,reason,setup,timeframe,side,score
+               FROM sniper_rejections ORDER BY at DESC LIMIT 50""")]
         for item in rejected:
             if item["reason"] not in ("NET_RR_OR_MARGIN","NET_RR_LOW","MAINTENANCE_LIMIT"):
                 continue
@@ -991,10 +1016,10 @@ class SniperRuntime:
             if details:
                 item["details"] = details
         recent = []
-        for row in self.store.db.execute("""SELECT body FROM paper_trades WHERE state='CLOSED'
+        for row in self.store.db.execute("""SELECT body FROM paper_trades WHERE wallet='Algorithm' AND state='CLOSED'
               ORDER BY json_extract(body,'$.resolved_at') DESC LIMIT 50"""):
             trade = json.loads(row[0])
-            recent.append({key:trade.get(key) for key in ("wallet","symbol","setup","post_fill_gap","funding_gap",
+            recent.append({key:trade.get(key) for key in ("id","entry","exit","net","wallet","symbol","setup","post_fill_gap","funding_gap",
                 "mfe_r","mae_r","outcome","realized_r","resolved_at","side","timeframe","conditions")})
         for wallet in wallets:
             for item in wallet["positions"]:

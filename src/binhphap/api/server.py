@@ -3181,6 +3181,13 @@ def create_app(
         result = await asyncio.to_thread(reproduce,snapshot)
         return {"decision":result,"matches":result==snapshot["decision"]}
 
+    @app.get("/api/sniper/signal")
+    async def sniper_signal(signal_id: str):
+        cards = platform.sniper_v8.cards(signal_id)
+        if not cards:
+            raise HTTPException(status_code=404, detail="Signal not found")
+        return cards[0]
+
     @app.get("/api/sniper/latest")
     async def get_sniper_latest() -> Dict[str, object]:
         try:
@@ -3190,7 +3197,7 @@ def create_app(
             mod_available = False
         sniper_days = max(1, int(platform.config.env.sniper_journal_retention_days))
         dashboard = await cross_status()
-        coins = next(w["coins"] for w in dashboard["wallets"] if w["wallet"]=="Telegram")
+        coins = next(w["coins"] for w in dashboard["wallets"] if w["wallet"]=="Algorithm")
         total = sum(c["n"] for c in coins)
         wins = sum(c["wins"] for c in coins)
         return {
@@ -3205,7 +3212,7 @@ def create_app(
             "max_alerts_per_hour": platform.config.env.sniper_max_alerts_per_hour,
             "last_scan": platform.last_sniper_scan.isoformat() if platform.last_sniper_scan else None,
             "abstention_summary_vi": platform.last_sniper_abstention_vi,
-            "scorecard": {"version":"10.1","wallet":"Telegram","evaluated_count":total,
+            "scorecard": {"version":"10.1","wallet":"Algorithm","evaluated_count":total,
                           "overall_win_rate_pct":100*wins/total if total else None},
             "recent_scan_log": platform.recent_sniper_scan_log[:24],
             "signals": platform.sniper_v8.cards(),
