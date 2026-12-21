@@ -1,4 +1,4 @@
-"""Multi-venue Sniper. All fills are simulations on read-only market data."""
+"""Multi-venue Sniper. Read-only market analysis and alerts."""
 import asyncio
 from collections import defaultdict, deque
 from datetime import datetime, timezone
@@ -15,13 +15,12 @@ from .ticket import ticket, extension_possible
 from .fast_feed import FastFeed, WINDOW, closing_frames
 import os
 from .research import phase_candidates
-from .conditioning import conditioned_health, conditions, external_traps, risk_band
-from .exposure import exposure, same_exposure
+from .conditioning import conditions, external_traps
 from binhphap.sniper.countertrend import CounterWatch
 from binhphap.sniper.detector import detect_sniper_setups
 from . import fusion
-from binhphap.sniper.portfolio import Portfolio, WALLETS, utc, encode
-from binhphap.sniper.policy import MIN_NET_RR, context, replay, vwap
+from binhphap.sniper.portfolio import SignalStore, utc, encode
+from binhphap.sniper.policy import MIN_NET_RR, context, replay
 
 log = logging.getLogger(__name__)
 MAX_SCAN_SECONDS = 60
@@ -37,7 +36,7 @@ def risk_messages(decision):
         messages.append(f"R:R trước chi phí {d['gross_rr']:.3f}R · Lãi ròng tại TP1 {d['reward']:.2f} USDT · Rủi ro tại SL {d['risk']:.2f} USDT")
         messages.append(f"Phí dự kiến khi chốt TP1 {d['fees_tp']:.3f} USDT · Dự phòng tác động giá {d['impact']:.3f} USDT")
     if d["maintenance"] + d["risk"] >= d["equity"]:
-        messages.append(f"Ký quỹ duy trì tại SL và rủi ro cần {d['maintenance']+d['risk']:.2f} USDT, vốn mô phỏng {d['equity']} USDT")
+        messages.append(f"Ký quỹ duy trì tại SL và rủi ro cần {d['maintenance']+d['risk']:.2f} USDT, vốn tham chiếu {d['equity']} USDT")
     messages.extend("Chỉ theo dõi · "+reason for reason in decision["route_reasons"])
     return messages
 
@@ -60,7 +59,7 @@ def levels(book, symbol, venue, now):
 class SniperRuntime:
     def __init__(self, platform):
         self.app = platform
-        self.store = Portfolio(platform.config.resolved_db_path)
+        self.store = SignalStore(platform.config.resolved_db_path)
         self.cache = {}
         self.rings = defaultdict(lambda:deque(maxlen=12))
         self.locks = defaultdict(asyncio.Lock)
@@ -71,22 +70,17 @@ class SniperRuntime:
         self.counts = defaultdict(int)
         self.btc_cache = {}
         self.btc_jobs = {}
-        self.batch = []
         self.telegram_batch = []
         self.watch = {}
         self.risk_details = {}
         self.stats_cache = None
         self.store.db.execute("CREATE INDEX IF NOT EXISTS snapshot_event_time ON sniper_snapshots(event_time)")
-        self.store.db.execute("CREATE TABLE IF NOT EXISTS sniper_funding(symbol TEXT PRIMARY KEY,due REAL,rate REAL)")
         self.store.db.execute("""CREATE TABLE IF NOT EXISTS sniper_rejections(
             id TEXT PRIMARY KEY, at REAL, symbol TEXT, reason TEXT, setup TEXT,
             timeframe TEXT, side TEXT, score REAL)""")
         self.store.db.execute("CREATE INDEX IF NOT EXISTS rejection_time ON sniper_rejections(at)")
         self.store.db.execute("""CREATE TABLE IF NOT EXISTS sniper_confirmations(
             symbol TEXT, event REAL, setup TEXT, side TEXT, PRIMARY KEY(symbol,event,setup,side))""")
-        self.quote_jobs = {}
-        self.funding_jobs = {}
-        self.funding = {sym:(due,rate) for sym,due,rate in self.store.db.execute("SELECT * FROM sniper_funding")}
 
     @property
     def env(self):
@@ -148,10 +142,10 @@ class SniperRuntime:
         self.store.db.execute("INSERT OR IGNORE INTO sniper_rejections VALUES(?,?,?,?,?,?,?,?)",
             (identity, utc(), sig.symbol, reason, sig.setup_name, sig.timeframe, sig.side, sig.confluence_score))
 
-    async def scan(self,symbols,dispatch,paper_only=False,end=None):
+    async def scan(self,symbols,dispatch,end=None):
         scheduled = end is not None
         end = end or int(utc()//60)*60
-        preview = not dispatch and not paper_only
+        preview = not dispatch and not scheduled
         if self.pool is None:
             self.pool = asyncio.Semaphore(min(16,max(4,(os.cpu_count() or 4)*2)))
         frames = closing_frames(end)
@@ -160,7 +154,7 @@ class SniperRuntime:
             async def run():
                 async with self.locks[sym], self.pool:
                     timing["started_ms"] = round((utc()-end)*1000)
-                    return await self.coin(sym,end,dispatch,paper_only,timing)
+                    return await self.coin(sym,end,dispatch,timing)
             try:
                 result = await asyncio.wait_for(run(),12 if preview else MAX_SCAN_SECONDS)
                 timing["status"] = "DONE"
@@ -217,7 +211,7 @@ class SniperRuntime:
             except asyncio.TimeoutError:
                 sym,end = None,0
             a = self.app
-            if not (a.sniper_enabled or a.cross_enabled):
+            if not a.sniper_enabled:
                 continue
             symbols = a.hot_money.get_active_universe(self.env.sniper_symbol_list)[:40]
             current = int(utc()//60)*60
@@ -233,14 +227,14 @@ class SniperRuntime:
             for name in todo:
                 if seen.get(name)!=current:
                     seen[name] = current
-                    self.spawn(self.scan([name],a.sniper_enabled,not a.sniper_enabled,current))
+                    self.spawn(self.scan([name],True,end=current))
 
-    async def coin(self,sym,end,dispatch,paper_only,timing,rechecking=None):
+    async def coin(self,sym,end,dispatch,timing,rechecking=None):
         a = self.app
         adapters = a.hub._adapters
         if not all(v in adapters for v in ("binance","mexc")):
             raise ValueError("EXCHANGE_METADATA_UNAVAILABLE")
-        preview_only = not dispatch and not paper_only
+        preview_only = not dispatch and not timing.get("scheduled")
         candles,hourly,(btc,btc_context),meta,funding = await asyncio.gather(
             self.candles(sym,"1m",end), self.candles(sym,"1h",end), self.btc(end),
             self.feed.reference("meta",sym),self.feed.reference("funding",sym))
@@ -395,19 +389,12 @@ class SniperRuntime:
                             pending.clear()
                     timing["retry_keys"] = list(pending)
                     timing["last_retry_stamp"] = last_stamp
-                return await self.coin(sym,end,dispatch,paper_only,timing,rechecking=pending)
+                return await self.coin(sym,end,dispatch,timing,rechecking=pending)
         if watch.last is not None and not preview_only:
             self.watch[sym] = watch
             a.repo.save_learning_state(key,watch.dump(),datetime.now(timezone.utc).isoformat())
-        health_by_setup, excluded = {}, []
-        for sig in raw:
-            if fusion.key(sig) not in plans:
-                continue
-            data = dict(sig.model_dump(mode="json"),created_epoch=end)
-            health = self.health(sig.setup_name,conditions(data,ctx,book,plans[fusion.key(sig)]),end)
-            health_by_setup[(sig.setup_name,sig.timeframe,sig.side)] = health
-            if health["state"] in ("SHADOW","SUSPENDED","RECOVERY"):
-                excluded.append(fusion.key(sig))
+        excluded = [fusion.key(sig) for sig in raw if fusion.key(sig) in plans
+                    and a.repo.load_learning_state("technical_lock:"+sig.setup_name)=="true"]
         voters = [s for s in raw if fusion.key(s) in plans and fusion.key(s) not in excluded]
         overlap = {}
         if len(voters)>1:
@@ -485,11 +472,10 @@ class SniperRuntime:
                 continue
             plan = decision["plan"]
             group = conditions(data, ctx, book, plan)
-            health = health_by_setup.get((sig.setup_name,sig.timeframe,sig.side)) or self.health(sig.setup_name, group, event)
             score = sig.confluence_score
             components = dict(setup=round(sig.confidence_score*100),context=100 if decision["status"]=="ACTIVE" else 40,
                 execution=round(max(0,100-abs(book["basis_bps"])*2-book["spread_bps"]*4)),
-                historical=None if health["clusters"]<30 else round(max(0,min(100,50+health["ev"]*50))))
+                historical=None)
             cluster = str(int(event//300))
             approved = utc()
             if approved >= plan["expires"]-ENTRY_BUFFER:
@@ -503,25 +489,21 @@ class SniperRuntime:
                 summary("STALE_QUOTE", sig.confluence_score)
                 continue
             plan = dict(plan)
-            plan.update(fusion=match,target_check=target_check,exit_policy="TP1_FULL",tp1_close_pct=100,tp2_reference_only=True,fee_source=fee_source,deadline=plan["expires"]-ENTRY_BUFFER,conditions=group,exposure=exposure(candles,btc),version="10.1",
+            plan.update(fusion=match,target_check=target_check,exit_policy="TP1_FULL",tp1_close_pct=100,tp2_reference_only=True,fee_source=fee_source,deadline=plan["expires"]-ENTRY_BUFFER,conditions=group,version="10.1",
                 id=identity,market_snapshot_id=identity,market_event_id=cluster,signal_cluster_id=cluster+":"+sig.side,
                 detected_at=detected,approved_at=approved,entry_checked_at=approved,score=score,components=components,
-                quote_at=min(src["stamp"],book["stamp"]),news=news_levels[sig.side],news_fresh=bool(news_fresh),paper="ON" if a.cross_enabled else "OFF",health=health,event_time=event)
+                quote_at=min(src["stamp"],book["stamp"]),news=news_levels[sig.side],news_fresh=bool(news_fresh),event_time=event)
             safe = self.safe()
-            active = match is not None and sig.grade!="SHADOW" and safe and decision["status"]=="ACTIVE" and health["state"] not in ("SHADOW","SUSPENDED","RECOVERY")
+            active = match is not None and sig.grade!="SHADOW" and safe and decision["status"]=="ACTIVE"
             eligible = active and score>=self.env.sniper_telegram_min_score
             if not eligible and not preview_only:
                 reason = ("RISK_LOCK" if not safe else target_check["status"] if target_check and target_check["status"]!="PASS"
-                          else health["state"] if fusion.key(sig) in excluded
+                          else "SUSPENDED" if fusion.key(sig) in excluded
                           else "SHADOW" if decision["status"]!="ACTIVE" or sig.grade=="SHADOW"
-                          else health["state"] if not active else "BELOW_THRESHOLD")
+                          else "SHADOW" if not active else "BELOW_THRESHOLD")
                 self.reject(sig, reason)
             summary("Đủ điều kiện" if eligible else "Chỉ quan sát",score,eligible,components=components,
                      decision_action=sig.side if eligible else "QUAN SÁT",best_setup=sig.setup_name)
-            if not preview_only and eligible and a.cross_enabled:
-                self.batch.append(plan)
-                if len(self.batch)==1:
-                    self.spawn(self.rank())
             if not eligible:
                 continue
             grade = "S" if score>=90 and sig.confluent_schools_count>=2 else "A+" if score>=80 else "A" if score>=68 else "B"
@@ -530,7 +512,7 @@ class SniperRuntime:
                         display=dict(grade=grade,alignment=ctx["alignment"],phase=ctx.get("phase"),
                                      btc=btc_context.shock_state,cvd=cvd.get("cvd_60s_usd",0),spread=book["spread_bps"]))
             preview = ticket(plan,approved)
-            card = dict(data,paper_enabled=bool(a.cross_enabled),fusion=match,target_check=target_check,context=ctx,components=components,health=health,confluence_score=score,signal_id=identity,exchange="mexc",strategy_version="10.1",telegram_preview=preview,
+            card = dict(data,analysis_only=True,outcome_status="ANALYSIS",fusion=match,target_check=target_check,context=ctx,components=components,confluence_score=score,signal_id=identity,exchange="mexc",strategy_version="10.1",telegram_preview=preview,
                 stop_loss=plan["stop"],tp1=plan["tp1"],tp2=plan["tp2"],tp1_close_pct=100,tp2_reference_only=True,
                 show_tp2=plan["show_tp2"],grade=grade,net_rr=plan["net_rr"],min_net_rr=MIN_NET_RR,exit_policy="TP1_FULL",
                 tp1_distance_pct=abs(plan["tp1"]/plan["entry_estimate"]-1)*100,
@@ -541,8 +523,9 @@ class SniperRuntime:
                 rr_tp2=abs(plan["tp2"]-plan["entry_estimate"])/abs(plan["stop"]-plan["entry_estimate"]),
                 cost_source=fee_source,fee_rate=fee,estimated_roundtrip_fee_usd=2*fee*plan["qty"]*plan["entry_estimate"],margin_mode="CROSS",telegram_sent=False,entry_price=plan["entry_estimate"])
             if not preview_only:
+                self.stats_cache = None
                 self.store.db.execute("INSERT OR IGNORE INTO sniper_cards VALUES(?,?,?)",(identity,approved,encode(card)))
-                if dispatch and not paper_only and a.sniper_enabled and self.safe():
+                if dispatch and a.sniper_enabled and self.safe():
                     if timing.get("scheduled"):
                         self.spawn(self.queue_publication(plan,card))
                     else:
@@ -556,8 +539,7 @@ class SniperRuntime:
 
     @staticmethod
     def priority(plan):
-        ev = plan["health"]["ev"] if plan["health"]["clusters"]>=30 else 0
-        return (ev or 0,plan["components"]["execution"],plan["score"])
+        return (plan["components"]["execution"],plan["score"])
 
     async def queue_publication(self, plan, card):
         waiter = asyncio.get_running_loop().create_future()
@@ -644,8 +626,8 @@ class SniperRuntime:
         fresh = dict(plan)
         fresh.update(result["plan"])
         for name in ("id","market_event_id","market_snapshot_id","signal_cluster_id","score","components",
-                     "conditions","exposure","deadline","event_time","approved_at","detected_at","health",
-                     "display","show_tp2","fusion","target_check","version","fee_source","paper"):
+                     "conditions","deadline","event_time","approved_at","detected_at",
+                     "display","show_tp2","fusion","target_check","version","fee_source"):
             if name in plan:
                 fresh[name] = plan[name]
         fresh["quote_at"] = book["stamp"]
@@ -743,41 +725,10 @@ class SniperRuntime:
             self.spawn(self.app.broadcast_ws(dict(type="sniper_update",timestamp=datetime.now(timezone.utc).isoformat(),
                                                   latest_signal=card)))
 
-    async def rank(self):
-        await asyncio.sleep(.8)
-        batch,self.batch = self.batch,[]
-        # Reserve the risk of pending candidates in rank order, even when quotes return out of order.
-        selected = self.store.active("Algorithm")
-        for plan in sorted(batch,key=self.priority,reverse=True):
-            reason = None
-            if not self.safe() or not self.app.cross_enabled:
-                reason = "RISK_LOCK"
-            elif utc() >= plan["deadline"]:
-                reason = "SIGNAL_EXPIRED"
-            elif utc()-plan["quote_at"]>3:
-                reason = "STALE_QUOTE"
-            elif any(x["symbol"]==plan["symbol"] for x in selected):
-                reason = "SYMBOL_BUSY"
-            elif sum(x["budget"] for x in selected)+plan["budget"]>60:
-                reason = "PORTFOLIO_LIMIT"
-            else:
-                cluster = [x for x in selected if x["side"]==plan["side"] and same_exposure(x, plan)]
-                if sum(x["budget"] for x in cluster)+plan["budget"]>40:
-                    reason = "CLUSTER_LIMIT"
-            if reason:
-                self.store.db.execute("INSERT OR IGNORE INTO sniper_rejections VALUES(?,?,?,?,?,?,?,?)",
-                    (plan["id"],utc(),plan["symbol"],"Algorithm · "+reason,plan["setup"],
-                     plan["timeframe"],plan["side"],plan["score"]))
-                continue
-            if self.store.stage("Algorithm",plan,utc()):
-                selected.append(plan)
-        if batch:
-            self.stats_cache = None
-            self.spawn(self.app.broadcast_ws(dict(type="sniper_update",paper_state="RANKED")))
-
     async def debate(self,key,message_id):
-        row = None
-        snap = json.loads(row[0])
+        snap = self.store.load_snapshot(key)
+        if not snap or not snap.get("decision",{}).get("plan"):
+            return
         prompt = "Đánh giá dữ liệu sau. Chỉ trả APPROVE, CAUTION hoặc REJECT. "+encode(
             {k:snap[k] for k in ("context","cvd","obi","decision","news")})
         start = utc()
@@ -793,142 +744,19 @@ class SniperRuntime:
             await self.app.telegram.send_message("AI tham khảo · "+verdict,category="manual_sniper",
                 chat_id_override=self.env.resolved_sniper_chat_id,reply_to=message_id)
 
-    def health(self, setup, target=None, before=None):
-        rows = self.store.db.execute("""SELECT json_extract(body,'$.signal_cluster_id'),
-            json_extract(body,'$.realized_r'),json_extract(body,'$.conditions'),
-            json_extract(body,'$.symbol'),json_extract(body,'$.net_rr'),json_extract(body,'$.min_net_rr')
-            FROM paper_trades WHERE wallet='Algorithm' AND state='CLOSED'
-            AND NOT coalesce(json_extract(body,'$.funding_gap'),0)
-            AND NOT coalesce(json_extract(body,'$.post_fill_gap'),0)
-            AND json_extract(body,'$.version') IN ('9.0','10.0','10.1') AND json_extract(body,'$.exit_policy')='TP1_FULL'
-            AND json_extract(body,'$.setup')=? AND json_extract(body,'$.resolved_at')<?
-            ORDER BY json_extract(body,'$.resolved_at'),id""",(setup, utc() if before is None else before))
-        history = []
-        for key,r,context_json,symbol,net_rr,min_rr in rows:
-            target_conditions = json.loads(context_json) if context_json else {}
-            target_conditions.setdefault("symbol",symbol or "UNKNOWN")
-            target_conditions.setdefault("setup",setup)
-            target_conditions.setdefault("setup",setup)
-            target_conditions.setdefault("risk_policy","TP1_FULL/"+format(min_rr if min_rr is not None else 1.0,".2f"))
-            target_conditions.setdefault("rr_band",risk_band(net_rr) if net_rr is not None else "INVALID")
-            history.append((key,r,target_conditions))
-        locked = self.app.repo.load_learning_state("technical_lock:"+setup)=="true"
-        return conditioned_health(history, target, locked)
-
-    async def monitor(self):
-        while True:
-            groups = defaultdict(list)
-            for p in self.store.active():
-                groups[p["symbol"]].append(p)
-            for sym, group in groups.items():
-                running = self.quote_jobs.get(sym)
-                if running is None or running.done():
-                    task = asyncio.create_task(self.quote(sym,group),name="sniper-quote:"+sym)
-                    self.quote_jobs[sym] = task
-                    self.tasks.add(task)
-                    def done(t, symbol=sym):
-                        self.tasks.discard(t)
-                        if self.quote_jobs.get(symbol) is t:
-                            self.quote_jobs.pop(symbol,None)
-                        if not t.cancelled() and t.exception():
-                            log.exception("Sniper quote worker %s",symbol,exc_info=t.exception())
-                    task.add_done_callback(done)
-            await asyncio.sleep(1)
-
-    async def refresh_funding(self,sym):
-        try:
-            adapter = self.app.hub._adapters["mexc"]
-            funding = await asyncio.wait_for(adapter.fetch_funding(sym),2)
-            if (funding and funding.next_funding_time and funding.next_funding_time.timestamp()>utc()
-                    and math.isfinite(funding.funding_rate)):
-                self.funding[sym] = (funding.next_funding_time.timestamp(),funding.funding_rate)
-                self.store.db.execute("INSERT OR REPLACE INTO sniper_funding VALUES(?,?,?)",
-                                      (sym,*self.funding[sym]))
-        except Exception as exc:
-            log.debug("Funding refresh %s: %s",sym,type(exc).__name__)
-
-    def ensure_funding_refresh(self,sym):
-        job = self.funding_jobs.get(sym)
-        if job is None or job.done():
-            task = asyncio.create_task(self.refresh_funding(sym),name="sniper-funding:"+sym)
-            self.funding_jobs[sym] = task
-            self.tasks.add(task)
-            def done(t, symbol=sym):
-                self.tasks.discard(t)
-                if self.funding_jobs.get(symbol) is t:
-                    self.funding_jobs.pop(symbol,None)
-            task.add_done_callback(done)
-
-    async def quote(self,sym,group):
-        book,mark,due = None,None,None
-        # A schedule first seen after the fill cannot prove an earlier funding interval.
-        had_schedule = sym in self.funding
-        try:
-            adapter = self.app.hub._adapters["mexc"]
-            ob,ticker = await asyncio.gather(
-                asyncio.wait_for(self.feed.depth("mexc",sym),2),
-                asyncio.wait_for(adapter.fetch_ticker(sym,MarketType.FUTURES),1),
-                return_exceptions=True)
-            if not isinstance(ticker,BaseException) and ticker and ticker.mark_timestamp and 0<=utc()-ticker.mark_timestamp.timestamp()<=3:
-                mark = ticker.mark_price
-            try:
-                if isinstance(ob,BaseException):
-                    raise ValueError("MARKET_DATA_UNAVAILABLE")
-                book = levels(self.feed.latest("mexc",sym,ob),sym,"mexc",utc())
-            except ValueError:
-                self.counts["paper_depth_retry"] += 1
-                book = levels(await asyncio.wait_for(self.feed.depth("mexc",sym),2),sym,"mexc",utc())
-            previous = self.funding.get(sym)
-            if previous and previous[0]<=utc():
-                due = previous
-            if not previous or due:
-                self.ensure_funding_refresh(sym)
-        except Exception as exc:
-            log.debug("Paper %s %s",sym,type(exc).__name__)
-        for p in group:
-            qty = p.get("remaining",p["qty"])
-            try:
-                if p["state"]!="SIMULATED_FILLED" and (p["wallet"] not in WALLETS or
-                    not self.safe() or not self.app.cross_enabled
-                    or self.app.intel_shield.evaluate_trade_safety(sym,p["side"]).sniper_level=="HARD_BLOCK"):
-                    with self.store.atomic():
-                        self.store._save(p,"INVALIDATED",utc(),reason="RISK_LOCK" if p["wallet"] in WALLETS else "WALLET_RETIRED")
-                    if p["wallet"] in WALLETS:
-                        self.spawn(self.app.broadcast_ws(dict(type="sniper_update",signal_id=p["id"],paper_state="INVALIDATED")))
-                    continue
-                missing = not had_schedule or (due is not None and self.funding.get(sym)==due and utc()-due[0]>8)
-                if due and (not mark or not book or book["stamp"]<due[0] or utc()-due[0]>8 or utc()-book["stamp"]>3):
-                    missing = missing or p.get("funded_at",p.get("simulated_filled_at") or utc()) < due[0]
-                if missing and p["state"]=="SIMULATED_FILLED" and not p.get("funding_gap"):
-                    with self.store.atomic():
-                        self.store.db.execute("UPDATE paper_trades SET body=json_set(body,'$.funding_gap',1) WHERE wallet=? AND id=?",
-                                              (p["wallet"],p["id"]))
-                        self.store.db.execute("INSERT INTO sniper_events(id,wallet,at,state,data) VALUES(?,?,?,?,?)",
-                                              (p["id"],p["wallet"],utc(),"FUNDING_GAP",encode(dict(due=due[0] if due else None))))
-                outcome = self.store.observe(p["wallet"],p["id"],utc(),book and book["stamp"],
-                    book and vwap(book["asks"],qty),book and vwap(book["bids"],qty),mark,
-                    funding=due if due and utc()-due[0]<=8 else None,
-                    exit_levels=book and book["bids" if p["side"]=="LONG" else "asks"])
-                if p["wallet"]=="Algorithm" and outcome and outcome not in (p["state"],"MARKET_DATA_UNAVAILABLE"):
-                    self.stats_cache = None
-                    self.spawn(self.app.broadcast_ws(dict(type="sniper_update",signal_id=p["id"],paper_state=outcome)))
-                if outcome == "SIMULATED_FILLED" and sym not in self.funding and p["state"]!="SIMULATED_FILLED":
-                    self.store.db.execute("UPDATE paper_trades SET body=json_set(body,'$.funding_gap',1) WHERE wallet=? AND id=?",
-                                          (p["wallet"],p["id"]))
-            except Exception:
-                log.exception("Paper settlement failed %s",p["id"])
-
     def cards(self, signal_id=None):
-        # Telegram delivery is independent of simulated execution.
-        sql = """SELECT c.payload,p.body,r.reason FROM sniper_cards c
-            LEFT JOIN paper_trades p ON p.id=c.id AND p.wallet='Algorithm'
-            LEFT JOIN sniper_rejections r ON r.id=c.id"""
+        # Old settled outcomes are read-only. Never resume a pending simulated trade.
+        if self.store.has_archive:
+            sql = """SELECT c.payload,p.body FROM sniper_cards c
+                LEFT JOIN paper_trades p ON p.id=c.id AND p.wallet='Algorithm' AND p.state='CLOSED'"""
+        else:
+            sql = "SELECT c.payload,NULL FROM sniper_cards c"
         if signal_id is not None:
             sql += " WHERE c.id=?"
         rows = self.store.db.execute(sql+" ORDER BY c.at DESC LIMIT 200",
                                      (signal_id,) if signal_id is not None else ())
         cards = []
-        for payload,body,reason in rows:
+        for payload,body in rows:
             card = json.loads(payload)
             trade = json.loads(body) if body else {}
             if trade:
@@ -942,8 +770,8 @@ class SniperRuntime:
                             tp1=trade["tp1"],tp2=trade["tp2"],entry_low=trade["low"],entry_high=trade["high"],
                             max_chase_price=trade["chase"],entry_price=trade.get("entry") or trade["entry_estimate"])
             else:
-                card.update(outcome_status="REJECTED" if reason else "SIGNAL_ONLY",
-                            paper_reason=reason)
+                card.update(analysis_only=True,outcome_status="ANALYSIS")
+                card.pop("paper_enabled",None)
             entry = card.get("entry_price")
             if entry:
                 for name,price in (("sl","stop_loss"),("tp1","tp1"),("tp2","tp2")):
@@ -980,32 +808,11 @@ class SniperRuntime:
             SELECT reason, sum(at>=?) h1, sum(at>=?) h6, count(*) h24
             FROM sniper_rejections WHERE at>=? GROUP BY reason ORDER BY h24 DESC, reason
             """,(now-3600,now-21600,now-86400))]
-        groups = {}
-        rows = self.store.db.execute("""
-            SELECT wallet,json_extract(body,'$.setup'),json_extract(body,'$.score'),
-                   json_extract(body,'$.net')
-            FROM paper_trades WHERE wallet='Algorithm' AND state='CLOSED'
-              AND NOT coalesce(json_extract(body,'$.post_fill_gap'),0)
-              AND NOT coalesce(json_extract(body,'$.funding_gap'),0)
-            ORDER BY json_extract(body,'$.resolved_at'),id""")
-        for wallet,setup,score,net in rows:
-            if net is None or not math.isfinite(net):
-                continue
-            band = ("—" if score is None else "<70" if score<70 else "70–<75" if score<75
-                    else "75–<80" if score<80 else "80–<85" if score<85 else "85–<90" if score<90 else "90–100")
-            for kind,label in (("score",band),("setup",setup or "—")):
-                g = groups.setdefault((wallet,kind,label),dict(wallet=wallet,kind=kind,label=label,
-                    n=0,wins=0,net=0,peak=0,drawdown=0))
-                g["n"] += 1
-                g["wins"] += int(net>0)
-                g["net"] += net
-                g["peak"] = max(g["peak"],g["net"])
-                g["drawdown"] = max(g["drawdown"],g["peak"]-g["net"])
-        self.stats_cache = dict(at=now,reasons=reasons,groups=list(groups.values()))
+        count = self.store.db.execute("SELECT count(*) FROM sniper_cards WHERE at>=?",(now-86400,)).fetchone()[0]
+        self.stats_cache = dict(at=now,reasons=reasons,signals_24h=count)
         return self.stats_cache
 
     def dashboard(self):
-        wallets = [self.store.summary(w) for w in WALLETS]
         rejected = [dict(row) for row in self.store.db.execute(
             """SELECT id,at,symbol,reason,setup,timeframe,side,score
                FROM sniper_rejections ORDER BY at DESC LIMIT 50""")]
@@ -1015,17 +822,8 @@ class SniperRuntime:
             details = self.rejection_details(item["id"])
             if details:
                 item["details"] = details
-        recent = []
-        for row in self.store.db.execute("""SELECT body FROM paper_trades WHERE wallet='Algorithm' AND state='CLOSED'
-              ORDER BY json_extract(body,'$.resolved_at') DESC LIMIT 50"""):
-            trade = json.loads(row[0])
-            recent.append({key:trade.get(key) for key in ("id","entry","exit","net","wallet","symbol","setup","post_fill_gap","funding_gap",
-                "mfe_r","mae_r","outcome","realized_r","resolved_at","side","timeframe","conditions")})
-        for wallet in wallets:
-            for item in wallet["positions"]:
-                item.pop("exposure", None)
         intel = self.app.intel_shield.snapshot()
         fresh = bool(intel.updated_at and intel.sources_ok and 0<=utc()-intel.updated_at.timestamp()<=900)
         return dict(diagnostics=self.diagnostics(),news_fresh=fresh,version="10.1",min_net_rr=MIN_NET_RR,hourly_limit=self.env.sniper_max_alerts_per_hour,symbol_cooldown=self.env.sniper_symbol_cooldown_seconds,scan_performance=dict(timeout_seconds=MAX_SCAN_SECONDS,counts=dict(self.counts),
-                    feeds=dict(self.feed.hits),recent=list(self.timings)[-40:]),rejected=rejected,recent_closed=recent,threshold=self.env.sniper_telegram_min_score,balance=wallets[0]["equity"],
-                    latency=latency(self.store.db), wallets=wallets,default_taker_bps=self.env.sniper_default_taker_bps,fee_pairs=sorted(self.env.sniper_web_fees_bps))
+                    feeds=dict(self.feed.hits),recent=list(self.timings)[-40:]),rejected=rejected,threshold=self.env.sniper_telegram_min_score,
+                    latency=latency(self.store.db), default_taker_bps=self.env.sniper_default_taker_bps,fee_pairs=sorted(self.env.sniper_web_fees_bps))

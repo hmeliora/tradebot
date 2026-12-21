@@ -51,7 +51,6 @@ async def simulate(directory, slow):
         r.feed.slow["meta",sym] = end,dict(max_leverage=20,step_size=.01,tick_size=.01,min_qty=.01,maintenance_margin_rate=.005)
         r.feed.slow["funding",sym] = end,SimpleNamespace(next_funding_time=None,interval_hours=8)
         a.realtime_stream._trades_by_symbol[sym] = deque([(runtime.utc(),100)])
-    a.cross_enabled = False
     clock = lambda:end+perf_counter()-start
     start = perf_counter()
     try:
@@ -67,7 +66,7 @@ async def simulate(directory, slow):
                     await asyncio.sleep(.1)
             stream = asyncio.create_task(refresh())
             try:
-                await r.scan(symbols,False,True,end)
+                await r.scan(symbols,False,end=end)
             finally:
                 stream.cancel()
                 await asyncio.gather(stream,return_exceptions=True)
@@ -77,7 +76,7 @@ async def simulate(directory, slow):
             print("slow",slow,"n",len(durations),"p95_ms",durations[37],"max_ms",durations[-1],
                   "counters",dict(r.counts),"frames_over_deadline",
                   {tf:sum(ms>=s*1000 for ms in durations) for tf,s in fast_feed.WINDOW.items()},
-                  "plans",len(r.store.active()),"snapshots",r.store.db.execute("SELECT count(*) FROM sniper_snapshots").fetchone()[0])
+                  "signals",len(r.cards()),"snapshots",r.store.db.execute("SELECT count(*) FROM sniper_snapshots").fetchone()[0])
     finally:
         await r.stop()
         a.repo.close()

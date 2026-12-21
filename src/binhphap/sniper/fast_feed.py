@@ -144,7 +144,7 @@ class FastFeed:
             while True:
                 app = self.runtime.app
                 self.symbols = tuple(sorted(set(app.hot_money.get_active_universe(self.runtime.env.sniper_symbol_list)[:40]))) if (
-                    app.sniper_enabled or app.cross_enabled) else ()
+                    app.sniper_enabled) else ()
                 if not self.symbols or any(t.done() for t in streams):
                     for task in streams:
                         task.cancel()

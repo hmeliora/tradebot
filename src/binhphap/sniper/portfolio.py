@@ -123,7 +123,8 @@ def learning(samples, technical=False):
     return dict(state=state, clusters=n, ev=ev)
 
 
-class Portfolio:
+class SignalStore:
+    """Signal journal and alert deduplication, without wallet initialization."""
     def __init__(self, path):
         self.db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False, timeout=3)
         self.db.row_factory = sqlite3.Row
@@ -136,17 +137,12 @@ class Portfolio:
         CREATE TABLE IF NOT EXISTS sniper_events(
           seq INTEGER PRIMARY KEY, id TEXT, wallet TEXT, at REAL, state TEXT, data TEXT);
         CREATE INDEX IF NOT EXISTS events_id ON sniper_events(id,wallet);
-        CREATE TABLE IF NOT EXISTS paper_wallets(name TEXT PRIMARY KEY,cash REAL,units REAL);
-        CREATE TABLE IF NOT EXISTS paper_topups(
-          wallet TEXT, trade TEXT, amount REAL, at REAL, PRIMARY KEY(wallet,trade));
-        CREATE TABLE IF NOT EXISTS paper_trades(
-          wallet TEXT,id TEXT,symbol TEXT,state TEXT,body TEXT,PRIMARY KEY(wallet,id));
-        CREATE INDEX IF NOT EXISTS paper_state ON paper_trades(state,wallet);
         CREATE TABLE IF NOT EXISTS sniper_hourly(id TEXT PRIMARY KEY,at REAL);
         CREATE TABLE IF NOT EXISTS sniper_delivery(symbol TEXT PRIMARY KEY,id TEXT,at REAL);
         CREATE TABLE IF NOT EXISTS sniper_ai(id TEXT PRIMARY KEY,requested REAL,completed REAL,verdict TEXT,model TEXT);
         """)
-        self.db.executemany("INSERT OR IGNORE INTO paper_wallets VALUES (?,1000,1000)", [(w,) for w in WALLETS])
+        self.has_archive = bool(self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_trades'").fetchone())
 
     @contextmanager
     def atomic(self):
@@ -212,6 +208,21 @@ class Portfolio:
             self.db.execute("INSERT OR REPLACE INTO sniper_hourly VALUES(?,?)",(key,now))
             self.db.execute("INSERT OR REPLACE INTO sniper_delivery VALUES(?,?,?)", (symbol,key,now))
             return True
+
+
+class Portfolio(SignalStore):
+    """Legacy simulator, separate from the Sniper analysis runtime."""
+    def __init__(self, path):
+        super().__init__(path)
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS paper_wallets(name TEXT PRIMARY KEY,cash REAL,units REAL);
+        CREATE TABLE IF NOT EXISTS paper_topups(
+          wallet TEXT, trade TEXT, amount REAL, at REAL, PRIMARY KEY(wallet,trade));
+        CREATE TABLE IF NOT EXISTS paper_trades(
+          wallet TEXT,id TEXT,symbol TEXT,state TEXT,body TEXT,PRIMARY KEY(wallet,id));
+        CREATE INDEX IF NOT EXISTS paper_state ON paper_trades(state,wallet);
+        """)
+        self.db.executemany("INSERT OR IGNORE INTO paper_wallets VALUES (?,1000,1000)", [(w,) for w in WALLETS])
 
     def _save(self, p, state, now, **info):
         p["state"] = state

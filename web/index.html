@@ -603,7 +603,7 @@
           <span id="sn-detail-lev" class="lux-pill mono">BẨY AN TOÀN</span>
         </div>
         <div id="sniper-detail-body" class="col-scroll padded">
-          <div class="empty-msg">Algorithm mô phỏng giao dịch. Telegram chỉ gửi thông báo.</div>
+          <div class="empty-msg">Sniper phân tích thị trường và gửi tín hiệu qua Telegram.</div>
         </div>
       </article>
 
@@ -617,55 +617,31 @@
         </div>
         <div class="exec-body">
           <section class="sniper-iso-banner mono">
-            <strong>SNIPER 10.1 · VÍ MÔ PHỎNG</strong>
-            <div id="cross-wallet">Đang tải ví…</div>
-            <div id="sniper-portfolios"></div>
+            <strong>SNIPER · PHÂN TÍCH TÍN HIỆU</strong>
             <div id="sniper-latency"></div>
             <div id="sniper-news-warning" class="v9-warning"></div>
             <details class="v88-review">
-              <summary>Vì sao bỏ lệnh · 1 giờ / 6 giờ / 24 giờ</summary>
+              <summary>Lý do lọc tín hiệu · 1 giờ / 6 giờ / 24 giờ</summary>
               <div id="sniper-reason-stats" class="v9-log"></div>
-            </details>
-            <details class="v88-review">
-              <summary>Hiệu quả theo điểm và chiến lược</summary>
-              <p>Tất cả lệnh mô phỏng đã đóng có đủ dữ liệu. Lãi ròng, trung bình mỗi lệnh và sụt giảm tối đa tính bằng USDT theo thứ tự đóng lệnh trong từng nhóm.</p>
-              <div id="sniper-trade-stats"></div>
             </details>
             <details class="v88-review">
               <summary id="v9-reject-count">Nhật ký loại phiếu</summary>
               <div class="v9-log" id="v9-rejected"></div>
-            </details>
-            <details class="v88-review">
-              <summary>Vị thế đã đóng gần đây</summary>
-              <p>MFE và MAE đo mức thuận lợi và bất lợi lớn nhất đã quan sát, theo đơn vị rủi ro R. Thiếu dữ liệu có thể làm sai lệch kết quả.</p>
-              <div class="v9-log" id="v9-closed"></div>
             </details>
             <details id="v88-settings" class="v88-review">
               <summary>Phí MEXC Web/App và rủi ro</summary>
               <label>Phí taker giả định mỗi chiều (bps) <input id="v9-default-taker" type="number" min="0.0001" max="99.9999" step="any" required></label>
               <p>3,2 bps = 0,032% mỗi chiều. Sniper tính phí cả lúc vào và thoát. Có thể nhập phí riêng từng cặp bên dưới, mỗi cặp một dòng. Cặp chưa khai báo dùng mức giả định.</p>
               <textarea id="v88-fees" rows="5" aria-label="Phí theo cặp" placeholder="SOL/USDT = …"></textarea>
-              <label>Rủi ro mỗi lệnh (10–20 USDT) <input id="v88-risk" type="number" min="10" max="20" step="0.1"></label>
-              <label>Điểm tối thiểu cho Telegram và Algorithm <input id="v88-threshold" type="number" min="0" max="100" step="0.1"></label>
+              <label>Rủi ro tham chiếu để tính độ sâu và phí (10–20 USDT) <input id="v88-risk" type="number" min="10" max="20" step="0.1"></label>
+              <label>Điểm tối thiểu để phát tín hiệu <input id="v88-threshold" type="number" min="0" max="100" step="0.1"></label>
               <button type="button" id="v88-save" class="lux-btn-sm" disabled>Lưu cấu hình</button>
               <div id="v88-config-note" aria-live="polite"></div>
             </details>
-            <details class="v88-review">
-              <summary>Kiểm chứng V10.1 · Tổ hợp, phát lại và AI</summary>
-              <label>Từ ngày (giờ Việt Nam) <input type="date" id="v88-date"></label>
-              <button class="lux-btn-sm" type="button" id="v88-audit">Đánh giá</button>
-              <div id="v88-results" aria-live="polite">Để trống ngày để xem toàn bộ mẫu.</div>
-              <p>Chọn một phiếu bên trái rồi bấm “Phát lại” để đối chiếu quyết định trên dữ liệu đã lưu.</p>
-            </details>
-            <details><summary>Quy tắc ghi sổ</summary>
-              <p>Mỗi ví bắt đầu với 1.000 USDT. Khi hết vị thế và vốn còn tối đa 500 USDT, hệ thống nạp bù về 1.000. Lãi ròng đã loại tiền nạp.</p>
-              <p>Giá khớp mô phỏng theo độ sâu MEXC. Có thể bỏ lỡ biến động giữa hai lần lấy mẫu. Phí thanh lý chưa được tính.</p>
-            </details>
-            <button type="button" class="btn-main" id="cross-switch" disabled>Bật giả lập</button>
           </section>
           <div class="kv-grid mono">
             <div><span>Lần quét cuối</span><strong id="sniper-last-scan">—</strong></div>
-            <div><span>Algorithm · Đã đóng</span><strong id="sniper-scorecard-stat">Chưa có mẫu</strong></div>
+            <div><span>Tín hiệu · 24 giờ</span><strong id="sniper-signal-count">Chưa có mẫu</strong></div>
           </div>
 
           <div id="ai-pulse-card" class="ai-pulse-card mono">
@@ -910,7 +886,7 @@
     <header class="rep-head">
       <div class="rep-title-group">
         <h2 class="rep-title mono">📊 BÁO CÁO CŨ · V8.0</h2>
-        <span id="rep-immortal-badge" class="lux-pill pill-pass mono">Lịch sử V8 · Tách riêng khỏi Algorithm</span>
+        <span id="rep-immortal-badge" class="lux-pill pill-pass mono">Lịch sử V8</span>
         <span id="rep-updated-at" class="rep-sub mono">Đang tải...</span>
       </div>
       <div class="rep-actions">
@@ -1001,7 +977,7 @@
     </div>
   </section>
 
-  <script type="module" src="/static/app.js?v=92"></script>
+  <script type="module" src="/static/app.js?v=93"></script>
 </body>
 
 </html>

@@ -6,6 +6,14 @@ Hệ thống Algo Trading & Signal Copilot cho **Crypto Futures / Spot** (5 sàn
 
 ---
 
+## Sniper · Phân tích và cảnh báo
+
+Bật Sniper để quét M1, M3 và M5. Phiếu hiển thị vùng entry, TP, SL, thời hạn và lý do chọn tín hiệu. Ngưỡng mặc định là 70 điểm, có thể đổi trong phần cài đặt. Phí và khối lượng tham chiếu dùng để đánh giá thanh khoản và R:R.
+
+Sniper chỉ lưu phân tích và gửi cảnh báo. Không mở lệnh, theo dõi vị thế hay tính số dư ví. Kết quả mô phỏng đã đóng từ bản cũ vẫn có thể xem trên phiếu lịch sử. Các vị thế mô phỏng còn mở ở thời điểm cập nhật sẽ ngừng được theo dõi.
+
+Xem thống kê tại `/api/sniper/analysis` hoặc gửi `/score` trên Telegram. Các chế độ Paper và Live của những mô-đun khác hoạt động độc lập.
+
 ## Tính năng cốt lõi Giai đoạn 1
 
 ### 1. Tab 1 — Smart Arbitrage V2 (3 Cấp Độ + 5 Lớp Phòng Thủ Thực Chiến)

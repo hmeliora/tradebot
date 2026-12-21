@@ -89,8 +89,7 @@ from binhphap.notifications.cooldown import AlertCooldownGuard
 from binhphap.notifications.telegram_bot import TelegramController
 from binhphap.risk.manager import RiskManager
 from binhphap.sniper import DynamicHotMoneyTracker, SniperHitRateTracker
-from binhphap.sniper.models import SNIPER_TP_PRICE_MOVE, SniperSignal
-from binhphap.sniper.cross_paper import CrossPaper, NOTIONAL
+from binhphap.sniper.models import SniperSignal
 from binhphap.sniper.entry_guard import check_entry, executable_reward
 from binhphap.storage.sqlite_repo import SQLiteRepository
 from binhphap.strategies.arbitrage_v2 import SmartArbitrageV2Engine
@@ -233,9 +232,6 @@ class TradingPlatform:
         self.repo.initialize()
         from binhphap.sniper.runtime import SniperRuntime
         self.sniper_v8 = SniperRuntime(self)
-        self.cross = CrossPaper(self.repo)
-        self.cross_enabled = self.repo.load_learning_state("cross_paper_enabled") == "true"
-        self._cross_task = None
 
         self.risk = RiskManager(config.risk, self.repo)
         self.hub = MarketDataHub(config)
@@ -375,7 +371,6 @@ class TradingPlatform:
         self._ai_pulse_task: Optional[asyncio.Task[None]] = None
         self._oi_levels_task: Optional[asyncio.Task[None]] = None
         self._hot_money_task: Optional[asyncio.Task[None]] = None
-        self._pending_reconcile_task: Optional[asyncio.Task[None]] = None
         self._orderflow_archive_task: Optional[asyncio.Task[None]] = None
         self._pending_reconcile_lock: Optional[asyncio.Lock] = None
         self._last_pending_reconcile_mono: float = 0.0
@@ -393,7 +388,7 @@ class TradingPlatform:
             return 45_000.0, 40_000.0
         return 20_000.0, 20_000.0
 
-    async def _validate_sniper_entry(self, signal: SniperSignal, *, paper=False) -> Dict[str, object]:
+    async def _validate_sniper_entry(self, signal: SniperSignal) -> Dict[str, object]:
         """Read only, no order submission; never falls back to another venue."""
         blocked = {"allowed": False, "status": "BLOCKED", "checked_at": datetime.now(timezone.utc).isoformat()}
         if self.risk.state.kill_switch_active or self.risk.state.paused or self.risk.state.daily_limit_breached:
@@ -433,22 +428,6 @@ class TradingPlatform:
             maintenance_margin_rate = float(risk_parameters.get("maintenance_margin_rate") or 0.0)
             if not 0.0 <= maintenance_margin_rate < 1.0:
                 return {**blocked, "reason": "MMR hợp đồng không hợp lệ cho kiểm tra Cross margin"}
-            if paper:
-                # Retain the original setup's structural invalidation and sizing safety checks.
-                # Only the simulated execution uses the larger depth and different target.
-                mid = (signal.entry_low + signal.entry_high) / 2
-                estimated_balance = self.cross.state["balance"]
-                minimum_balance = self.cross.minimum_balance_for_stop(
-                    mid, fee, signal.side, risk_parameters
-                )
-                if estimated_balance < minimum_balance:
-                    estimated_balance += 100.0
-                candidate = signal.model_copy(update={
-                    "suggested_notional_usd": NOTIONAL,
-                    "tp1": mid * (1.0 + SNIPER_TP_PRICE_MOVE if signal.side == "LONG" else 1.0 - SNIPER_TP_PRICE_MOVE),
-                    "account_equity_usd": estimated_balance,
-                })
-                return {**check_entry(candidate, book, fee, maintenance_margin_rate=maintenance_margin_rate), "fee": fee}
             return check_entry(
                 signal, book, fee,
                 maintenance_margin_rate=maintenance_margin_rate,
@@ -705,7 +684,7 @@ class TradingPlatform:
             "• /watch — Xem kèo đang QUAN SÁT & lý do đứng ngoài\n"
             "• /why SOL — Giải trình chi tiết AI về 1 cặp coin\n"
             "• /news — Check lịch CPI/FOMC & tin Hack/Delist\n"
-            "• /score — Bảng điểm Win-Rate thật từng bài\n"
+            "• /score — Thống kê tín hiệu và phiếu bị lọc trong 24 giờ\n"
             "• /sniper on | off — Bật / Tắt tự báo kèo Sniper\n"
             "• /status · /top · /pnl · /cleandb\n"
             "• /pause · /resume · /closeall (cắt khẩn cấp)"
@@ -727,16 +706,12 @@ class TradingPlatform:
             self._fee_sync_task = asyncio.create_task(self._fee_sync_loop(), name="fee-sync-loop")
             self._macro_feeds_task = asyncio.create_task(self._macro_feeds_loop(), name="macro-feeds-loop")
             self._intel_shield_task = asyncio.create_task(self._intel_shield_loop(), name="intel-shield-loop")
-            self._cross_task = asyncio.create_task(self.sniper_v8.monitor(), name="cross-paper")
             self._sniper_task = asyncio.create_task(self.sniper_v8.loop(), name="manual-sniper-loop")
             self._live_survival_task = asyncio.create_task(self._live_survival_loop(), name="live-survival-loop")
             self._db_curation_task = asyncio.create_task(self._db_curation_loop(), name="db-curation-loop")
             self._ai_pulse_task = asyncio.create_task(self._ai_market_pulse_loop(), name="ai-market-pulse-loop")
             self._oi_levels_task = asyncio.create_task(self._oi_and_levels_loop(), name="oi-levels-loop")
             self._hot_money_task = asyncio.create_task(self._hot_money_loop(), name="hot-money-universe-loop")
-            self._pending_reconcile_task = asyncio.create_task(
-                self._pending_reconcile_loop(), name="pending-sniper-reconcile-loop"
-            )
             self._orderflow_archive_task = asyncio.create_task(
                 self._orderflow_archive_loop(), name="orderflow-archive-loop"
             )
@@ -751,14 +726,12 @@ class TradingPlatform:
             self._fee_sync_task,
             self._macro_feeds_task,
             self._intel_shield_task,
-            self._cross_task,
             self._sniper_task,
             self._live_survival_task,
             self._db_curation_task,
             self._ai_pulse_task,
             self._oi_levels_task,
             self._hot_money_task,
-            self._pending_reconcile_task,
             self._orderflow_archive_task,
         ):
             if task is not None:
@@ -778,7 +751,6 @@ class TradingPlatform:
         self._ai_pulse_task = None
         self._oi_levels_task = None
         self._hot_money_task = None
-        self._pending_reconcile_task = None
         self._orderflow_archive_task = None
         await self.sniper_v8.stop()
         await self.telegram.stop_polling()
@@ -954,23 +926,6 @@ class TradingPlatform:
                 "resolved": resolved_total,
                 "remaining_pending": len(self.sniper_tracker.get_pending_outcomes()),
             }
-
-    async def _pending_reconcile_loop(self) -> None:
-        """Startup catch-up + 5-min safety net: ensures NO pre-restart or rotated-coin PENDING signal stays ungraded."""
-        await asyncio.sleep(2.5)
-        first_run = True
-        while True:
-            try:
-                await self.reconcile_pending_sniper_outcomes(
-                    max_signals=100 if first_run else 40,
-                    only_expired=not first_run,
-                )
-                first_run = False
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.debug("Pending sniper outcome reconcile skipped: %s", exc)
-            await asyncio.sleep(300.0)
 
     async def _hot_money_loop(self) -> None:
         """V4.0 Tier 4: Refresh top 4..6 liquid hot-money Futures pairs every 15 minutes (0 trash coins)."""
@@ -1408,13 +1363,12 @@ class TradingPlatform:
         self,
         prefer_live: bool = True,
         dispatch_telegram: bool = True,
-        paper_only: bool = False,
     ) -> List[Dict[str, object]]:
-        """Read-only M1/M3/M5 Manual Scalp Sniper (separate from Auto-Bot; A+ gated)."""
+        """Read-only M1/M3/M5 Manual Scalp Sniper (analysis and alerts only)."""
         if not prefer_live:
             return []
         symbols = self.hot_money.get_active_universe(self.config.env.sniper_symbol_list)[:40]
-        return await self.sniper_v8.scan(symbols,dispatch_telegram,paper_only)
+        return await self.sniper_v8.scan(symbols,dispatch_telegram)
 
     # v8.0 baseline retained exclusively for regression tests.
     async def _run_manual_sniper_scan_impl(
@@ -1786,12 +1740,6 @@ class TradingPlatform:
                        if "DIRECTION_CONFLICT" in s.failed_gates)
         wave.approved_signals = [s for s in wave.approved_signals
                                  if (s.symbol.upper(), s.side) not in blocked]
-        if self.cross_enabled and prefer_live and not btc_is_synth and not self.cross.state["position"]:
-            try:
-                await self._cross_enter(wave.approved_signals)
-            except Exception:
-                logger.exception("Cross paper entry failed")
-                self.cross.reason = "Lỗi xác nhận entry giả lập"
         if paper_only:
             return []
         # Reconcile final post-AI-debate verdicts back into recent_sniper_scan_log for full explainability
@@ -1875,7 +1823,6 @@ class TradingPlatform:
         # (NO 6/hour choke cap, NO 2-per-wave limit, NO burning cooldown before delivery succeeds).
         # Duplicate spam is prevented strictly by canonical 5m `(symbol, setup_name, side)` card + persistent `telegram_sent`.
         # Trial the manual Sniper at 70 points regardless of a stale higher .env value.
-        # A+/CrossPaper qualification remains >=80 in the wave and simulator gates.
         min_tg_score = 70.0
         unified_candidates: List[tuple] = []
         seen_wave_ids: Set[str] = set()
@@ -2048,82 +1995,6 @@ class TradingPlatform:
             }
         )
         return serialized
-
-    async def _cross_enter(self, signals):
-        self.cross.reason = "Chờ tín hiệu A+"
-        for signal in sorted(signals, key=lambda x: x.confluence_score, reverse=True):
-            if signal.grade not in ("A+", "S") or signal.confluence_score < 80:
-                continue
-            if signal.exchange.lower() != "mexc":
-                self.cross.reason = "Cross 50× hiện chỉ dùng hợp đồng MEXC"
-                continue
-            adapter = self.hub._adapters.get("mexc")
-            risk_reader = getattr(adapter, "fetch_contract_risk_parameters", None)
-            risk_parameters = await asyncio.wait_for(risk_reader(signal.symbol), timeout=2.0) if risk_reader else None
-            if not risk_parameters:
-                self.cross.reason = "Không có MMR/bậc rủi ro mới từ hợp đồng MEXC"
-                continue
-            funding_snapshot = await asyncio.wait_for(adapter.fetch_funding(signal.symbol), timeout=2.0)
-            if not funding_snapshot or not funding_snapshot.next_funding_time:
-                self.cross.reason = "Thiếu rate/lịch funding MEXC mới; bỏ qua entry giả lập"
-                continue
-            # Read the entry book last because the metadata calls above may take several seconds.
-            result = await self._validate_sniper_entry(signal, paper=True)
-            if not self.cross_enabled or self.cross.state["position"]:
-                return
-            if not result["allowed"]:
-                self.cross.reason = result["reason"]
-                continue
-            self.cross.enter(signal, result["entry_vwap"], result["fee"], datetime.now(timezone.utc),
-                             risk_parameters=risk_parameters, funding_snapshot=funding_snapshot)
-            return
-
-    async def _cross_loop(self):
-        while True:
-            try:
-                position = self.cross.state["position"]
-                if position:
-                    adapter = self.hub._adapters[position["exchange"]]
-                    book, ticker = await asyncio.wait_for(asyncio.gather(
-                        adapter.fetch_orderbook(position["symbol"], MarketType.FUTURES, depth=100),
-                        adapter.fetch_ticker(position["symbol"], MarketType.FUTURES),
-                    ), timeout=2.5)
-                    now = datetime.now(timezone.utc)
-                    funding = None
-                    next_funding = position.get("next_funding_time")
-                    next_funding_dt = datetime.fromisoformat(next_funding) if next_funding else None
-                    if next_funding_dt is not None and next_funding_dt.tzinfo is None:
-                        next_funding_dt = next_funding_dt.replace(tzinfo=timezone.utc)
-                    if next_funding_dt is None or next_funding_dt <= now:
-                        funding = await asyncio.wait_for(adapter.fetch_funding(position["symbol"]), timeout=2.0)
-                    self.cross.apply_due_funding(now, getattr(ticker, "mark_price", None),
-                                                 getattr(ticker, "mark_timestamp", None), funding)
-                    self.cross.update(book, now, mark_price=getattr(ticker, "mark_price", None),
-                                      mark_timestamp=getattr(ticker, "mark_timestamp", None))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self.cross.reason = "Gián đoạn theo dõi giá thoát"
-                logger.warning("Cross paper monitor: %s", type(exc).__name__)
-            await asyncio.sleep(2)
-
-    async def _manual_sniper_loop(self) -> None:
-        """Minute-boundary (+2s) scanner for the manual M1/M3/M5 Sniper -> Telegram."""
-        while True:
-            try:
-                now_ts = datetime.now(timezone.utc).timestamp()
-                wait_sec = (60.0 - (now_ts % 60.0)) + 2.0
-                await asyncio.sleep(max(2.0, min(62.0, wait_sec)))
-                if not self.sniper_enabled:
-                    if self.cross_enabled and not self.cross.state["position"]:
-                        await self.run_manual_sniper_scan_once(prefer_live=True, dispatch_telegram=False, paper_only=True)
-                    continue
-                await self.run_manual_sniper_scan_once(prefer_live=True, dispatch_telegram=True)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.debug("Manual sniper loop retry: %s", exc)
-                await asyncio.sleep(15.0)
 
     def _build_ai_pulse_snapshot(self) -> Dict[str, object]:
         """Assemble a compact, 100%-real in-RAM market snapshot for the 10-minute AI Tactical Pulse."""
@@ -2436,12 +2307,9 @@ class TradingPlatform:
         return "\n".join(lines)
 
     async def _cmd_score(self) -> str:
-        lines = ["📊 SNIPER SCORECARD · v10.1 · Mô phỏng"]
-        for w in self.sniper_v8.dashboard()["wallets"]:
-            n = sum(row["n"] for row in w["coins"])
-            wins = sum(row["wins"] for row in w["coins"])
-            lines.append(f"{w['wallet']} · {wins}/{n} thắng · Vốn {w['equity']:.2f} · Ròng {w['net']:+.2f} USDT")
-        return "\n".join(lines)
+        stats = self.sniper_v8.diagnostics()
+        return (f"📊 Sniper · Phân tích 24 giờ · Từ {self.config.env.sniper_telegram_min_score:g} điểm"
+                f"\n{stats['signals_24h']} tín hiệu · {sum(r['h24'] for r in stats['reasons'])} phiếu bị lọc")
 
     async def _cmd_legacy_report(self) -> str:
         rep = self.repo.build_permanent_winrate_report(days=None)
@@ -3157,20 +3025,9 @@ def create_app(
             "btc_context": platform.latest_btc_context.model_dump(mode="json"),
         }
 
-    @app.get("/api/sniper/cross-paper")
-    async def cross_status():
-        return {**platform.sniper_v8.dashboard(), "enabled": platform.cross_enabled}
-
-    @app.get("/api/sniper/v8/evaluation", dependencies=[Depends(verify_api_token)])
-    async def sniper_evaluation(cutoff: float = Query(ge=0,le=4102444800)):
-        from binhphap.sniper.evaluation import audit
-        def run_audit():
-            import sqlite3
-            from contextlib import closing
-            with closing(sqlite3.connect(platform.config.resolved_db_path)) as read_db:
-                read_db.execute("PRAGMA query_only=ON")
-                return audit(read_db,cutoff)
-        return await asyncio.to_thread(run_audit)
+    @app.get("/api/sniper/analysis")
+    async def sniper_analysis():
+        return platform.sniper_v8.dashboard()
 
     @app.get("/api/sniper/v8/replay", dependencies=[Depends(verify_api_token)])
     async def replay_sniper_snapshot(snapshot_id: str):
@@ -3196,13 +3053,10 @@ def create_app(
         except ImportError:
             mod_available = False
         sniper_days = max(1, int(platform.config.env.sniper_journal_retention_days))
-        dashboard = await cross_status()
-        coins = next(w["coins"] for w in dashboard["wallets"] if w["wallet"]=="Algorithm")
-        total = sum(c["n"] for c in coins)
-        wins = sum(c["wins"] for c in coins)
+        dashboard = await sniper_analysis()
         return {
             "enabled": platform.sniper_enabled,
-            "cross_paper": dashboard,
+            "analysis": dashboard,
             "sniper_module_available": mod_available,
             "isolated_from_autobot": True,
             "retention_days": sniper_days,
@@ -3212,8 +3066,6 @@ def create_app(
             "max_alerts_per_hour": platform.config.env.sniper_max_alerts_per_hour,
             "last_scan": platform.last_sniper_scan.isoformat() if platform.last_sniper_scan else None,
             "abstention_summary_vi": platform.last_sniper_abstention_vi,
-            "scorecard": {"version":"10.1","wallet":"Algorithm","evaluated_count":total,
-                          "overall_win_rate_pct":100*wins/total if total else None},
             "recent_scan_log": platform.recent_sniper_scan_log[:24],
             "signals": platform.sniper_v8.cards(),
         }
@@ -3759,13 +3611,6 @@ def create_app(
     @app.post("/api/settings/test-ai", dependencies=[Depends(verify_api_token)])
     async def test_ai_connection() -> Dict[str, object]:
         return await platform.ai.test_connection()
-
-    @app.post("/api/sniper/cross-paper", dependencies=[Depends(verify_api_token)])
-    async def toggle_cross_paper(req: ToggleSniperRequest):
-        platform.repo.save_learning_state("cross_paper_enabled", json.dumps(req.enabled),
-                                          datetime.now(timezone.utc).isoformat())
-        platform.cross_enabled = req.enabled
-        return {"enabled": platform.cross_enabled}
 
     @app.post("/api/sniper/toggle", dependencies=[Depends(verify_api_token)])
     async def toggle_manual_sniper(req: ToggleSniperRequest) -> Dict[str, object]:

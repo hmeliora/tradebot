@@ -45,7 +45,7 @@ def ticket(plan, at):
     lines = [f"🎯 SNIPER PRO · {'🟢' if long else '🔴'} {plan['side']} {plan['symbol']}",
              f"⭐ {score}/100 · {info['grade']} · M{plan['timeframe'][:-1]}",
              f"{'📈' if long else '📉'} {'Thuận xu hướng' if trend else 'Theo tín hiệu ngắn hạn'} · {label}",
-             sep, "💰 KẾ HOẠCH GIAO DỊCH", "",
+             sep, "📌 CÁC MỐC THAM KHẢO", "",
              f"{'🟢' if long else '🔴'} Entry  {px('low')} – {px('high')}",
              f"📍 Giá MEXC lúc quét  {px('current_price')}",
              f"⛔ {'Không mua trên' if long else 'Không bán dưới'}  {px('chase')}", "",
@@ -73,7 +73,7 @@ def ticket(plan, at):
     lines.append("✅ "+label)
     if (1 if long else -1)*info["cvd"]>0:
         lines.append("✅ CVD 60 giây nghiêng về bên "+("mua" if long else "bán"))
-    lines += ["✅ Đủ độ sâu cho khối lượng dự kiến", f"✅ Spread MEXC {info['spread']:.2f} bps",
+    lines += ["✅ Đủ độ sâu cho khối lượng tham chiếu", f"✅ Spread MEXC {info['spread']:.2f} bps",
               f"✅ TP1 ròng {plan['net_rr']:.2f}R · Phí {'giả định' if plan['fee_source']=='MEXC_TAKER_ESTIMATE' else 'theo cặp'} {plan['fee']:.3%}/chiều",
               sep, f"🕐 Phát lúc  {clock(at)} VN", f"⏳ Hết hạn Entry  {clock(plan['expires'])} VN",
               f"⏱ Giữ tối đa  {plan['duration']//60} phút kể từ khi khớp"]
