@@ -590,7 +590,7 @@ function viSniperOutcome(status, realizedR) {
     ? ` (${Number(realizedR) >= 0 ? "+" : ""}${Number(realizedR).toFixed(2)}R)`
     : "";
   if (st === "CLOSED") return { text: "Mô phỏng đã đóng" + rTxt, cls: Number(realizedR) > 0 ? "pill-pass" : "pill-veto" };
-  const lifecycle = {SIGNAL_TOO_LATE:"Đã quá hạn phát phiếu", RATE_LIMITED:"Chạm giới hạn đã cấu hình", FAILED:"Gửi thất bại", UNKNOWN:"Chưa rõ đã gửi", NOT_SENT:"Chưa gửi", SENT:"Đã gửi · chờ giá", APPROVED:"Đã duyệt", ENTRY_AVAILABLE:"Có giá vào",
+  const lifecycle = {SIGNAL_EXPIRED:"Phiếu đã hết thời gian vào", SIGNAL_TOO_LATE:"Phiếu đã hết thời gian vào", RATE_LIMITED:"Chạm giới hạn đã cấu hình", FAILED:"Gửi thất bại", UNKNOWN:"Chưa rõ đã gửi", NOT_SENT:"Chưa gửi", SENT:"Đã gửi · chờ giá", APPROVED:"Đã duyệt", ENTRY_AVAILABLE:"Có giá vào",
     SIMULATED_FILLED:"Đã khớp mô phỏng", REJECTED:"Bị chặn", MISSED_ENTRY:"Lỡ giá vào", INVALIDATED:"Mất hiệu lực",
     DATA_GAP:"Gián đoạn dữ liệu", AMBIGUOUS:"Kết quả chưa xác định"};
   if (lifecycle[st]) return {text:lifecycle[st], cls:"pill-warn"};
@@ -6082,7 +6082,7 @@ function renderDirectionalDeck() {
 // ============================================================================
 function viSniperCode(code) {
   const labels = {
-    SIGNAL_TOO_LATE:"Quá hạn tính từ lúc đóng nến", RISK_LOCK:"Tạm khóa rủi ro", BELOW_THRESHOLD:"Chưa đủ điểm", SUSPENDED:"Tạm dừng", RECOVERY:"Đang phục hồi",
+    SIGNAL_EXPIRED:"Phiếu đã hết thời gian vào", SIGNAL_TOO_LATE:"Phiếu đã hết thời gian vào", SCAN_TIMEOUT:"Lượt quét quá thời gian chờ", RISK_LOCK:"Tạm khóa rủi ro", BELOW_THRESHOLD:"Chưa đủ điểm", SUSPENDED:"Tạm dừng", RECOVERY:"Đang phục hồi",
     BID_SPOOF:"Nghi rút tường mua", ASK_SPOOF:"Nghi rút tường bán", BULL_TRAP:"Bẫy tăng", BEAR_TRAP:"Bẫy giảm",
     FAKE_VOLUME:"Khối lượng bất thường", EXHAUSTION_LONG:"Lực mua kiệt dần", EXHAUSTION_SHORT:"Lực bán kiệt dần",
     FOMO_LONG:"Rủi ro mua đuổi", FOMO_SHORT:"Rủi ro bán đuổi",

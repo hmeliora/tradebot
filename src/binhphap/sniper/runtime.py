@@ -24,6 +24,7 @@ from binhphap.sniper.portfolio import Portfolio, WALLETS, utc, encode
 from binhphap.sniper.policy import MIN_NET_RR, context, replay, vwap
 
 log = logging.getLogger(__name__)
+MAX_SCAN_SECONDS = 60
 
 
 def risk_messages(decision):
@@ -152,7 +153,6 @@ class SniperRuntime:
         if self.pool is None:
             self.pool = asyncio.Semaphore(min(16,max(4,(os.cpu_count() or 4)*2)))
         frames = closing_frames(end)
-        until = end + max(WINDOW[tf] for tf in frames)
         async def worker(sym):
             timing = dict(scheduled=scheduled,symbol=sym, end=end, frames=frames, queued_ms=round((utc()-end)*1000))
             async def run():
@@ -160,20 +160,16 @@ class SniperRuntime:
                     timing["started_ms"] = round((utc()-end)*1000)
                     return await self.coin(sym,end,dispatch,paper_only,timing)
             try:
-                remaining = 12 if preview else until-utc()
-                if remaining <= 0:
-                    raise asyncio.TimeoutError
-                result = await asyncio.wait_for(run(),remaining)
+                result = await asyncio.wait_for(run(),12 if preview else MAX_SCAN_SECONDS)
                 timing["status"] = "DONE"
                 return result
             except Exception as exc:
-                reason = ("SIGNAL_TOO_LATE" if isinstance(exc,asyncio.TimeoutError) and not preview
+                reason = ("SCAN_TIMEOUT" if isinstance(exc,asyncio.TimeoutError) and not preview
                           else str(exc) if isinstance(exc,ValueError) else type(exc).__name__)
-                if reason == "SIGNAL_TOO_LATE" and "detected_ms" not in timing:
-                    for frame in frames:
-                        self.counts["late_"+frame] += 1
                 timing["status"] = reason
-                if reason != "SIGNAL_TOO_LATE":
+                if reason == "SCAN_TIMEOUT":
+                    self.counts["scan_timeout"] += 1
+                else:
                     log.warning("Sniper %s: %s",sym,reason)
                 self.row(sym,reason)
                 return []
@@ -320,14 +316,7 @@ class SniperRuntime:
         details = dict(price=source.mid_price,obi=obi,tf_bias={k[1:]+"m":v for k,v in ctx["alignment"].items() if k.startswith("M")},
                        phase_context=phase,context=ctx,counter_watch=watch.active or watch.result)
         timing["detected_ms"] = round((detected-end)*1000)
-        for frame in closing_frames(end):
-            if not preview_only and detected >= end+WINDOW[frame]:
-                self.counts["late_"+frame] += 1
-        if not preview_only:
-            for sig in raw:
-                if detected >= end+WINDOW[sig.timeframe]:
-                    self.reject(sig,"SIGNAL_TOO_LATE")
-        frames = [tf for tf in closing_frames(end) if preview_only or detected < end+WINDOW[tf]]
+        frames = closing_frames(end)
         raw = [sig for sig in raw if sig.timeframe in frames and sig.created_at.timestamp()==end]
         market = dict(symbol=sym, min_net_rr=MIN_NET_RR,exit_policy="TP1_FULL",context=ctx,book=book,cvd=cvd,obi=obi,meta=meta,
                       fee=fee,budget=self.env.sniper_risk_usd,source=src,walls=walls,detected=detected,
@@ -367,8 +356,6 @@ class SniperRuntime:
         viable.extend(phase_candidates(sym, candles, ctx))
         if not viable:
             reason = "DIRECTION_CONFLICT" if blocked else "Chưa đủ điều kiện"
-            if not preview_only and all(detected>=end+WINDOW[f] for f in closing_frames(end)):
-                reason = "SIGNAL_TOO_LATE"
             self.row(sym,reason,**details)
             return []
         cards = []
@@ -384,10 +371,6 @@ class SniperRuntime:
         from fastapi.encoders import jsonable_encoder
         frozen = None
         for sig in sorted(viable,key=lambda x:(x.grade=="SHADOW",WINDOW[x.timeframe],-x.confluence_score)):
-            if not preview_only and utc() >= end+WINDOW[sig.timeframe]:
-                self.reject(sig,"SIGNAL_TOO_LATE")
-                summary("SIGNAL_TOO_LATE",sig.confluence_score)
-                continue
             data = sig.model_dump(mode="json")
             event = sig.created_at.timestamp()
             if event!=end or event+sig.ttl_seconds<=detected:
@@ -425,17 +408,18 @@ class SniperRuntime:
                 historical=None if health["clusters"]<30 else round(max(0,min(100,50+health["ev"]*50))))
             cluster = str(int(event//300))
             approved = utc()
-            if not preview_only and approved>=end+WINDOW[sig.timeframe]:
-                self.reject(sig,"SIGNAL_TOO_LATE")
-                summary("SIGNAL_TOO_LATE",score)
+            if approved >= plan["expires"]-5:
+                if not preview_only:
+                    self.reject(sig,"SIGNAL_EXPIRED")
+                summary("SIGNAL_EXPIRED",score)
                 continue
-            if approved-min(src["stamp"],book["stamp"])>3 or approved>=plan["expires"]-5:
+            if approved-min(src["stamp"],book["stamp"])>3:
                 if not preview_only:
                     self.reject(sig, "STALE_QUOTE")
                 summary("STALE_QUOTE", sig.confluence_score)
                 continue
             plan = dict(plan)
-            plan.update(fusion=match,target_check=target_check,exit_policy="TP1_FULL",tp1_close_pct=100,tp2_reference_only=True,fee_source=fee_source,deadline=end+WINDOW[sig.timeframe],conditions=group,exposure=exposure(candles,btc),version="10.1",
+            plan.update(fusion=match,target_check=target_check,exit_policy="TP1_FULL",tp1_close_pct=100,tp2_reference_only=True,fee_source=fee_source,deadline=plan["expires"]-5,conditions=group,exposure=exposure(candles,btc),version="10.1",
                 id=identity,market_snapshot_id=identity,market_event_id=cluster,signal_cluster_id=cluster+":"+sig.side,
                 detected_at=detected,approved_at=approved,entry_checked_at=approved,score=score,components=components,
                 quote_at=min(src["stamp"],book["stamp"]),news=shield.sniper_level,paper="ON" if a.cross_enabled else "OFF",health=health,event_time=event)
@@ -523,7 +507,7 @@ class SniperRuntime:
                 continue
             try:
                 if utc() >= plan["deadline"]:
-                    self.late(plan,card)
+                    self.expired(plan,card)
                 elif (self.safe() and self.app.sniper_enabled and utc()-plan["quote_at"]<=3
                       and utc()<plan["expires"]-5
                       and self.app.intel_shield.evaluate_trade_safety(plan["symbol"],plan["side"]).sniper_level!="HARD_BLOCK"):
@@ -546,12 +530,12 @@ class SniperRuntime:
             if not waiter.done():
                 waiter.set_result(bool(card.get("telegram_sent")))
 
-    def late(self,plan,card):
-        card["delivery"] = "SIGNAL_TOO_LATE"
-        self.counts["late_"+plan["timeframe"]] += 1
+    def expired(self,plan,card):
+        card["delivery"] = "SIGNAL_EXPIRED"
+        self.counts["signal_expired"] += 1
         self.store.db.execute("UPDATE sniper_cards SET payload=? WHERE id=?",(encode(card),plan["id"]))
         self.store.db.execute("INSERT OR IGNORE INTO sniper_rejections VALUES(?,?,?,?,?,?,?,?)",
-            (plan["id"],utc(),plan["symbol"],"SIGNAL_TOO_LATE",plan["setup"],plan["timeframe"],plan["side"],plan["score"]))
+            (plan["id"],utc(),plan["symbol"],"SIGNAL_EXPIRED",plan["setup"],plan["timeframe"],plan["side"],plan["score"]))
 
     async def refresh_delivery_plan(self,plan,card):
         snap = self.store.load_snapshot(plan["id"])
@@ -603,7 +587,7 @@ class SniperRuntime:
         symbol,key = plan["symbol"],plan["id"]
         start = utc()
         if start>=plan["deadline"]:
-            self.late(plan,card)
+            self.expired(plan,card)
             return
         try:
             plan,card = await asyncio.wait_for(self.refresh_delivery_plan(plan,card),
@@ -625,7 +609,7 @@ class SniperRuntime:
         try:
             remaining = plan["deadline"]-utc()
             if remaining<=0:
-                self.late(plan,card)
+                self.expired(plan,card)
                 self.store.release(symbol,key)
                 return
             if "display" in plan:
