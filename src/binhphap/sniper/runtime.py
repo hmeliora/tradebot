@@ -25,6 +25,14 @@ from binhphap.sniper.policy import MIN_NET_RR, context, replay
 log = logging.getLogger(__name__)
 MAX_SCAN_SECONDS = 60
 ENTRY_BUFFER = 5
+BTC_TIMEOUTS = (4, 5)
+BTC_FAILURES = {
+    "TIMEOUT": "quá thời gian chờ",
+    "EMPTY": "Binance chưa trả đủ nến đóng",
+    "DATA_GAP": "thiếu nến đóng liên tục",
+    "SYNTHETIC": "không có dữ liệu thật",
+    "ERROR": "lỗi tải dữ liệu",
+}
 
 
 def risk_messages(decision):
@@ -56,6 +64,10 @@ def levels(book, symbol, venue, now):
     return result
 
 
+class BTCFeedError(ValueError):
+    """Display-safe cause shared by all symbols at a candle close."""
+
+
 class SniperRuntime:
     def __init__(self, platform):
         self.app = platform
@@ -69,6 +81,7 @@ class SniperRuntime:
         self.timings = deque(maxlen=500)
         self.counts = defaultdict(int)
         self.btc_cache = {}
+        self.btc_warning = None
         self.btc_jobs = {}
         self.telegram_batch = []
         self.watch = {}
@@ -118,10 +131,32 @@ class SniperRuntime:
             data[bar.timestamp.timestamp()] = bar
         if last not in data or len(data)<count//2 or any(last-i*period not in data for i in range(count//2)):
             bars,synthetic = await self.app.hub.fetch_ohlcv("binance",symbol,tf,limit=count,prefer_live=True)
-            if synthetic:
+            if symbol == "BTC/USDT":
+                # Keep verified history and include WebSocket closes received during REST.
+                if not synthetic:
+                    data.update((b.timestamp.timestamp(),b) for b in bars)
+                for bar in self.app.realtime_stream.closed_bars.get(key,[]):
+                    data[bar.timestamp.timestamp()] = bar
+                if last not in data or len(data)<count//2:
+                    if synthetic:
+                        raise ValueError("SYNTHETIC")
+                    if not bars:
+                        raise ValueError("EMPTY")
+            elif synthetic:
                 raise ValueError("SYNTHETIC")
-            data = {b.timestamp.timestamp():b for b in bars}
-        result = [data[k] for k in sorted(data) if k<=last][-count:]
+            else:
+                data = {b.timestamp.timestamp():b for b in bars}
+        # Do not let a gap before the required continuous window poison newer BTC bars.
+        if symbol == "BTC/USDT":
+            result = []
+            for i in range(count):
+                bar = data.get(last-i*period)
+                if bar is None:
+                    break
+                result.append(bar)
+            result.reverse()
+        else:
+            result = [data[k] for k in sorted(data) if k<=last][-count:]
         if len(result)<count//2 or any(b.timestamp.timestamp()!=last-i*period for i,b in enumerate(reversed(result))):
             raise ValueError("DATA_GAP")
         self.cache[key] = result
@@ -163,9 +198,12 @@ class SniperRuntime:
                 reason = ("SCAN_TIMEOUT" if isinstance(exc,asyncio.TimeoutError) and not preview
                           else str(exc) if isinstance(exc,ValueError) else type(exc).__name__)
                 timing["status"] = reason
-                if reason != "SCAN_TIMEOUT":
+                if reason not in ("SCAN_TIMEOUT","BTC_CONTEXT_UNAVAILABLE"):
                     log.warning("Sniper %s: %s",sym,reason)
-                self.row(sym,reason)
+                detail = reason
+                if reason == "BTC_CONTEXT_UNAVAILABLE":
+                    detail = str(exc.__cause__) if isinstance(exc.__cause__,BTCFeedError) else "BTC · Chưa tính được bối cảnh M15/H1"
+                self.row(sym,detail,reason_code=reason)
                 return []
             finally:
                 if not preview:
@@ -174,9 +212,35 @@ class SniperRuntime:
                     self.counts[timing.get("status","CANCELLED")] += 1
         return [s for group in await asyncio.gather(*(worker(sym) for sym in dict.fromkeys(symbols))) for s in group]
 
+    async def _btc_frame(self, tf, end):
+        for attempt,timeout in enumerate(BTC_TIMEOUTS):
+            try:
+                return await asyncio.wait_for(self.candles("BTC/USDT",tf,end),timeout)
+            except asyncio.TimeoutError:
+                code = "TIMEOUT"
+            except Exception as exc:
+                code = str(exc) if str(exc) in BTC_FAILURES else "ERROR"
+                if code == "ERROR":
+                    log.warning("BTC %s fetch error: %s",tf,type(exc).__name__)
+            self.counts["btc_"+tf+"_"+code] += 1
+            if attempt+1 < len(BTC_TIMEOUTS):
+                await asyncio.sleep(.4)
+        label = "M1" if tf=="1m" else "H1"
+        raise BTCFeedError(f"BTC {label} · {BTC_FAILURES[code]} sau {len(BTC_TIMEOUTS)} lần")
+
     async def _load_btc(self, end):
-        bars,hours = await asyncio.gather(self.candles("BTC/USDT","1m",end),self.candles("BTC/USDT","1h",end))
+        frames = await asyncio.gather(self._btc_frame("1m",end),self._btc_frame("1h",end),
+                                      return_exceptions=True)
+        for frame in frames:
+            if isinstance(frame, BaseException) and not isinstance(frame,BTCFeedError):
+                raise frame
+        failures = [str(frame) for frame in frames if isinstance(frame,BTCFeedError)]
+        if failures:
+            raise BTCFeedError(" / ".join(failures))
+        bars,hours = frames
         closed = [bar for bar in resample_candles(bars,"15m") if bar.timestamp.timestamp()+900<=end]
+        if len(closed)<15 or closed[-1].timestamp.timestamp()+900 != end//900*900:
+            raise BTCFeedError("BTC M15 · Thiếu nến đóng để tính biến động")
         value = bars,compute_btc_macro_context(closed,hours)
         self.btc_cache = {end:value}
         return value
@@ -188,13 +252,18 @@ class SniperRuntime:
             return self.btc_cache[end]
         job = self.btc_jobs.get(end)
         if job is None:
-            job = asyncio.create_task(asyncio.wait_for(self._load_btc(end), 2))
+            job = asyncio.create_task(self._load_btc(end))
             self.btc_jobs = {end:job}
             self.tasks.add(job)
             def done(t):
                 self.tasks.discard(t)
-                if not t.cancelled():
-                    t.exception()
+                if not t.cancelled() and t.exception() is not None:
+                    exc = t.exception()
+                    if self.btc_jobs.get(end) is t:
+                        self.btc_warning = str(exc) if isinstance(exc,BTCFeedError) else "BTC · Chưa tính được bối cảnh M15/H1"
+                    log.warning("BTC close %s: %s",end,str(exc) if isinstance(exc,BTCFeedError) else type(exc).__name__)
+                elif not t.cancelled() and self.btc_jobs.get(end) is t:
+                    self.btc_warning = None
             job.add_done_callback(done)
         try:
             return await asyncio.shield(job)
@@ -235,8 +304,10 @@ class SniperRuntime:
         if not all(v in adapters for v in ("binance","mexc")):
             raise ValueError("EXCHANGE_METADATA_UNAVAILABLE")
         preview_only = not dispatch and not timing.get("scheduled")
-        candles,hourly,(btc,btc_context),meta,funding = await asyncio.gather(
-            self.candles(sym,"1m",end), self.candles(sym,"1h",end), self.btc(end),
+        # Prioritize the shared BTC request before queuing the universe on Binance.
+        btc,btc_context = await self.btc(end)
+        candles,hourly,meta,funding = await asyncio.gather(
+            self.candles(sym,"1m",end), self.candles(sym,"1h",end),
             self.feed.reference("meta",sym),self.feed.reference("funding",sym))
         if not meta:
             raise ValueError("EXCHANGE_METADATA_UNAVAILABLE")
@@ -824,6 +895,6 @@ class SniperRuntime:
                 item["details"] = details
         intel = self.app.intel_shield.snapshot()
         fresh = bool(intel.updated_at and intel.sources_ok and 0<=utc()-intel.updated_at.timestamp()<=900)
-        return dict(diagnostics=self.diagnostics(),news_fresh=fresh,version="10.1",min_net_rr=MIN_NET_RR,hourly_limit=self.env.sniper_max_alerts_per_hour,symbol_cooldown=self.env.sniper_symbol_cooldown_seconds,scan_performance=dict(timeout_seconds=MAX_SCAN_SECONDS,counts=dict(self.counts),
+        return dict(diagnostics=self.diagnostics(),btc_warning=self.btc_warning,news_fresh=fresh,version="10.1",min_net_rr=MIN_NET_RR,hourly_limit=self.env.sniper_max_alerts_per_hour,symbol_cooldown=self.env.sniper_symbol_cooldown_seconds,scan_performance=dict(timeout_seconds=MAX_SCAN_SECONDS,counts=dict(self.counts),
                     feeds=dict(self.feed.hits),recent=list(self.timings)[-40:]),rejected=rejected,threshold=self.env.sniper_telegram_min_score,
                     latency=latency(self.store.db), default_taker_bps=self.env.sniper_default_taker_bps,fee_pairs=sorted(self.env.sniper_web_fees_bps))

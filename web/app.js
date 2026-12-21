@@ -6134,6 +6134,7 @@ function renderDirectionalDeck() {
 function viSniperCode(code) {
   if (String(code).startsWith("Algorithm · ")) return "Algorithm · " + viSniperCode(code.slice(12));
   const labels = {
+    BTC_CONTEXT_UNAVAILABLE:"Chưa đủ dữ liệu BTC để xác nhận xu hướng",
     SIGNAL_EXPIRED:"Phiếu đã hết thời gian vào", SIGNAL_TOO_LATE:"Trễ hạn nến (bản cũ)", SCAN_TIMEOUT:"Lượt quét quá thời gian chờ", RISK_LOCK:"Tạm khóa rủi ro", BELOW_THRESHOLD:"Chưa đủ điểm", SUSPENDED:"Tạm dừng", RECOVERY:"Đang phục hồi",
     SYMBOL_BUSY:"Đã có lệnh cùng cặp", PORTFOLIO_LIMIT:"Hết ngân sách rủi ro", CLUSTER_LIMIT:"Đạt giới hạn nhóm cùng hướng",
     SETUP_CHANGED:"Tín hiệu không còn khi quét lại", INVALIDATED:"Setup đã mất hiệu lực",
@@ -6212,6 +6213,8 @@ function renderSniperAnalysis(analysis) {
       " · Thử lại entry " + (perf.counts.retry_MISSED_ENTRY || 0) +
       " · Tải lại sổ lệnh " + ((perf.counts.scan_depth_retry || 0) + (perf.counts.retry_STALE_QUOTE || 0));
   }
+  $("sniper-btc-warning").textContent = analysis.btc_warning
+    ? analysis.btc_warning + " · Tạm dừng phát tín hiệu đến khi có đủ nến BTC." : "";
   $("sniper-news-warning").textContent = analysis.news_fresh === false
     ? "Tin tức gián đoạn hoặc quá 15 phút · Đang dùng cảnh báo cho dữ liệu thiếu." : "";
   const th = document.querySelector(".sniper-context-threshold");
