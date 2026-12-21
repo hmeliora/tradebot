@@ -97,7 +97,7 @@ def candidates(raw, market, bars, end, frames):
     return plans, checks
 
 
-def select(raw, plans, excluded, overlap):
+def select(raw, plans, excluded, overlap, independent_frames=False):
     pool = {key(s): s for s in raw if key(s) in plans and key(s) not in excluded}
     order = sorted(pool, key=lambda k: (-pool[k].confluence_score, -pool[k].confidence_score,
                                         -plans[k]["net_rr"], k))
@@ -133,7 +133,17 @@ def select(raw, plans, excluded, overlap):
                            overlap=discount, conflict=conflict, score=score)
         scored[k] = sig.model_copy(update=dict(confluence_score=score, confluent_setups=names,
                                                 confluent_schools_count=len(schools)))
-    blocked = blocked_directions(list(scored.values()))
+    if independent_frames:
+        # Resolve conflict per closing frame. A losing frame cannot vote on
+        # behalf of the same direction on another timeframe.
+        for tf in {s.timeframe for s in scored.values()}:
+            conflict = blocked_directions([s for s in scored.values() if s.timeframe==tf])
+            for k,s in scored.items():
+                if s.timeframe==tf and (s.symbol,s.side) in conflict:
+                    evidence.pop(k,None)
+        blocked = set()
+    else:
+        blocked = blocked_directions(list(scored.values()))
     return [scored.get(key(s), s) for s in raw], evidence, blocked
 
 

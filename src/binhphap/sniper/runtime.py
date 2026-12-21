@@ -10,7 +10,12 @@ from binhphap.core.enums import MarketType
 from binhphap.core.agent_council import compute_btc_macro_context
 from binhphap.exchanges.historical_store import resample_candles
 from binhphap.exchanges.orderflow import cluster_l2_liquidity_zones
+from . import forward, structure, followup
+from .timing import TIMING_VERSION
+from .candle_review import assess, review
 from .evaluation import latency
+from .exposure import SignalCorrelations
+import zlib
 from .ticket import ticket, extension_possible
 from .fast_feed import FastFeed, WINDOW, closing_frames
 import os
@@ -72,6 +77,28 @@ class SniperRuntime:
     def __init__(self, platform):
         self.app = platform
         self.store = SignalStore(platform.config.resolved_db_path)
+        self.correlations = SignalCorrelations()
+        self.paused = {}
+        self.gaps = defaultdict(int)
+        recent = self.store.db.execute("SELECT id,payload FROM sniper_cards ORDER BY at DESC LIMIT 200").fetchall()
+        for key, payload in reversed(recent):
+            try:
+                card = json.loads(payload)
+                if not card.get("analysis_only"):
+                    continue
+                inputs = (self.store.load_snapshot(key) or {}).get("detector_inputs") or {}
+                if inputs.get("candles_m1"):
+                    self.correlations.add(key, card["symbol"], card["side"],
+                        datetime.fromisoformat(card["created_at"].replace("Z","+00:00")).timestamp(),
+                        inputs["candles_m1"], inputs.get("btc_candles_m1"))
+            except (KeyError, TypeError, AttributeError, ValueError, zlib.error):
+                log.warning("Sniper missing correlation data for %s", key)
+        self.store.db.execute("CREATE TABLE IF NOT EXISTS sniper_forward(id TEXT PRIMARY KEY,result TEXT)")
+        self.store.db.execute("""CREATE INDEX IF NOT EXISTS sniper_forward_status
+            ON sniper_forward(json_extract(result,'$.status'))""")
+        self.mexc_cache = {}
+        self.mexc_pool = None
+        self.report_cache = (0, [])
         self.cache = {}
         self.rings = defaultdict(lambda:deque(maxlen=12))
         self.locks = defaultdict(asyncio.Lock)
@@ -87,6 +114,7 @@ class SniperRuntime:
         self.watch = {}
         self.risk_details = {}
         self.stats_cache = None
+        self.store.db.execute("CREATE INDEX IF NOT EXISTS sniper_cards_at ON sniper_cards(at)")
         self.store.db.execute("CREATE INDEX IF NOT EXISTS snapshot_event_time ON sniper_snapshots(event_time)")
         self.store.db.execute("""CREATE TABLE IF NOT EXISTS sniper_rejections(
             id TEXT PRIMARY KEY, at REAL, symbol TEXT, reason TEXT, setup TEXT,
@@ -177,6 +205,9 @@ class SniperRuntime:
         self.store.db.execute("INSERT OR IGNORE INTO sniper_rejections VALUES(?,?,?,?,?,?,?,?)",
             (identity, utc(), sig.symbol, reason, sig.setup_name, sig.timeframe, sig.side, sig.confluence_score))
 
+    def available(self, sym):
+        return self.paused.get(sym, (0, ""))[0] <= utc()
+
     async def scan(self,symbols,dispatch,end=None):
         scheduled = end is not None
         end = end or int(utc()//60)*60
@@ -192,11 +223,21 @@ class SniperRuntime:
                     return await self.coin(sym,end,dispatch,timing)
             try:
                 result = await asyncio.wait_for(run(),12 if preview else MAX_SCAN_SECONDS)
+                if not preview:
+                    self.gaps.pop(sym, None)
                 timing["status"] = "DONE"
                 return result
             except Exception as exc:
                 reason = ("SCAN_TIMEOUT" if isinstance(exc,asyncio.TimeoutError) and not preview
                           else str(exc) if isinstance(exc,ValueError) else type(exc).__name__)
+                if not preview:
+                    if reason == "DATA_GAP":
+                        self.gaps[sym] += 1
+                    else:
+                        self.gaps.pop(sym, None)
+                    if reason == "BadSymbol" or self.gaps.get(sym, 0) >= 3:
+                        self.paused[sym] = (utc() + (900 if reason == "BadSymbol" else 180), reason)
+                        self.gaps.pop(sym, None)
                 timing["status"] = reason
                 if reason not in ("SCAN_TIMEOUT","BTC_CONTEXT_UNAVAILABLE"):
                     log.warning("Sniper %s: %s",sym,reason)
@@ -208,9 +249,10 @@ class SniperRuntime:
             finally:
                 if not preview:
                     timing["finished_ms"] = round((utc()-end)*1000)
+                    timing.setdefault("status", "CANCELLED")
                     self.timings.append(timing)
                     self.counts[timing.get("status","CANCELLED")] += 1
-        return [s for group in await asyncio.gather(*(worker(sym) for sym in dict.fromkeys(symbols))) for s in group]
+        return [s for group in await asyncio.gather(*(worker(sym) for sym in dict.fromkeys(symbols) if preview or self.available(sym))) for s in group]
 
     async def _btc_frame(self, tf, end):
         for attempt,timeout in enumerate(BTC_TIMEOUTS):
@@ -270,20 +312,282 @@ class SniperRuntime:
         except Exception as exc:
             raise ValueError("BTC_CONTEXT_UNAVAILABLE") from exc
 
+    async def mexc_closed(self, symbol, end):
+        if not hasattr(self.app, "fast_klines"):
+            return []
+        if self.mexc_pool is None:
+            self.mexc_pool = asyncio.Semaphore(4)
+        async def load():
+            async with self.locks[("mexc",symbol)]:
+                cached = self.mexc_cache.get(symbol)
+                if cached and cached[0] == end:
+                    return cached[1]
+                async with self.mexc_pool:
+                    # Strict source. The chart client normally falls back to other venues.
+                    bars = await self.app.fast_klines._fetch_single_exchange("mexc",symbol,"1m",125)
+                bars = [b for b in bars if b.timestamp.timestamp()+60 <= end]
+                if bars and bars[-1].timestamp.timestamp()+60 == end:
+                    if len(self.mexc_cache) > 100:
+                        self.mexc_cache.clear()
+                    self.mexc_cache[symbol] = (end,bars)
+                    self.counts["mexc_closed_ok"] += 1
+                else:
+                    self.counts["mexc_closed_missing"] += 1
+                return bars
+        try:
+            return await asyncio.wait_for(load(), 2.5)
+        except Exception as exc:
+            self.counts["mexc_check_"+type(exc).__name__] += 1
+            return []
+
+    async def tick_loop(self):
+        while True:
+            try:
+                await self.tick_update()
+            except Exception:
+                log.exception("Tick observation failed")
+            await asyncio.sleep(1)
+
+    async def tick_update(self):
+        pending = defaultdict(list)
+        for key,payload,result in self.store.db.execute("""SELECT f.id,c.payload,f.result FROM sniper_forward f
+                JOIN sniper_cards c ON c.id=f.id WHERE json_extract(f.result,'$.status') IN ('PENDING','TRACKING')
+                AND json_extract(f.result,'$.source')='MEXC_TICKS'"""):
+            card = json.loads(payload)
+            pending[card["symbol"]].append((key,card,json.loads(result)))
+        gate = asyncio.Semaphore(4)
+
+        async def observe_symbol(sym, items):
+            async with gate:
+                try:
+                    trades = await self.app.fast_klines.recent_deals(sym)
+                except Exception:
+                    self.counts["tick_fetch_error"] += 1
+                    trades = []
+            book = self.feed.latest("mexc",sym,None)
+            if not book and any(old.get("wait_reason")=="QUOTE" for _,_,old in items):
+                try:
+                    book = await asyncio.wait_for(self.feed.depth("mexc",sym),.8)
+                except Exception:
+                    self.counts["tick_quote_missing"] += 1
+            for key,card,old in items:
+                # Candle review may have completed during the public REST read.
+                row = self.store.db.execute("SELECT payload FROM sniper_cards WHERE id=?", (key,)).fetchone()
+                if not row:
+                    continue
+                card = json.loads(row[0])
+                try:
+                    now = utc()
+                    cursor=old.get("cursor",math.ceil(card["sent_at"]*1000))
+                    stream=self.feed.deal_snapshot(sym,cursor)
+                    continuous=stream is not None
+                    symbol_trades=stream if continuous else trades
+                    if continuous:
+                        self.counts["deal_ws_active"] += 1
+                    quote = forward.quote_for(card,book,now)
+                    state = forward.ticks(card,old,symbol_trades,now,quote,continuous=continuous)
+                    if continuous:
+                        state["transport"]="WS"
+                except (KeyError,TypeError,ValueError,OverflowError):
+                    self.counts["tick_bad_data"] += 1
+                    state = forward.ticks(card,old,[],utc())
+                if state == old:
+                    continue
+                updated = self.store.db.execute("UPDATE sniper_forward SET result=? WHERE id=? AND result=?",
+                                                 (encode(state),key,encode(old)))
+                if updated.rowcount and (any(state.get(k)!=old.get(k) for k in ("status","zone","wait_reason"))
+                                         or bool(state.get("quote"))!=bool(old.get("quote"))):
+                    self.counts["tick_"+state["status"]] += 1
+                    self.report_cache = (0,[])
+                    self.spawn(self.app.broadcast_ws(dict(type="sniper_update",signal_id=key,
+                        timestamp=datetime.now(timezone.utc).isoformat())))
+        await asyncio.gather(*(observe_symbol(*pair) for pair in pending.items()))
+
+    async def recover_gap_update(self,end):
+        rows=self.store.db.execute("""SELECT c.id,c.payload,f.result FROM sniper_forward f
+            JOIN sniper_cards c ON c.id=f.id WHERE json_extract(f.result,'$.status')='GAP'
+            AND json_extract(f.result,'$.source') IN ('MEXC_TICKS','MEXC_WS')
+            AND json_extract(f.result,'$.touch') IS NOT NULL
+            AND json_extract(f.result,'$.end')>=?""",(end-7200,)).fetchall()
+        pending=defaultdict(list)
+        for key,payload,result in rows:
+            card,obs=json.loads(payload),json.loads(result)
+            if not (card.get("entry_review") or {}).get("invalid"):
+                pending[card["symbol"]].append((key,card,obs,result))
+        for sym,items in pending.items():
+            try:
+                bars=await self.mexc_closed(sym,end)
+            except Exception:
+                self.counts["gap_recovery_error"]+=1
+                continue
+            for key,card,obs,raw in items:
+                result=forward.reconcile_gap(card,obs,bars,end)
+                if result is None:
+                    continue
+                changed=self.store.db.execute("UPDATE sniper_forward SET result=? WHERE id=? AND result=?",
+                    (encode(result),key,raw))
+                if changed.rowcount:
+                    self.report_cache=(0,[])
+                    self.counts["gap_recovered_"+result["status"]]+=1
+                    self.spawn(self.app.broadcast_ws(dict(type="sniper_update",signal_id=key,
+                        timestamp=datetime.now(timezone.utc).isoformat())))
+
+    async def post_stop_update(self,end):
+        # Only sealed stops from the recent public feed. Never reopen a signal.
+        pending = defaultdict(list)
+        rows = self.store.db.execute("""SELECT c.id,c.payload,f.result FROM sniper_forward f
+            JOIN sniper_cards c ON c.id=f.id WHERE json_extract(f.result,'$.status')='SL'
+            AND json_extract(f.result,'$.end')>=?
+            AND (json_extract(f.result,'$.post_sl."30"') IS NULL
+                 OR json_extract(f.result,'$.post_sl."30".gap')=1)""",(end-7200,))
+        for key,payload,raw in rows:
+            card,obs = json.loads(payload),json.loads(raw)
+            if (card.get("entry_review") or {}).get("invalid") or "touch" not in obs:
+                continue
+            start = math.ceil(obs["end"]/60)*60
+            if any(end>=start+60*n and (str(n) not in obs.get("post_sl",{})
+                   or obs["post_sl"][str(n)].get("gap")) for n in followup.WINDOWS):
+                pending[card["symbol"]].append((key,card,obs,raw))
+        for sym,items in pending.items():
+            bars = await self.mexc_closed(sym,end)
+            for key,card,obs,raw in items:
+                measurements = followup.observe_stop(card,obs,bars,end)
+                if measurements==obs.get("post_sl",{}):
+                    continue
+                updated = self.store.db.execute("UPDATE sniper_forward SET result=? WHERE id=? AND result=?",
+                    (encode(dict(obs,post_sl=measurements)),key,raw))
+                if updated.rowcount:
+                    self.report_cache = (0,[])
+                    self.spawn(self.app.broadcast_ws(dict(type="sniper_update",signal_id=key,
+                        timestamp=datetime.now(timezone.utc).isoformat())))
+
+    async def forward_update(self, end):
+        pending = defaultdict(list)
+        for key,payload in self.store.db.execute("""SELECT f.id,c.payload FROM sniper_forward f
+                JOIN sniper_cards c ON c.id=f.id WHERE f.result IS NULL OR (json_extract(f.result,'$.status')='TRACKING'
+                AND json_extract(f.result,'$.source') IS NULL)"""):
+            card = json.loads(payload)
+            pending[card["symbol"]].append((key,card))
+        for sym, items in pending.items():
+            bars = await self.mexc_closed(sym,end)
+            for key,card in items:
+                if not bars and end-card["sent_at"] < 7200:
+                    continue
+                result = forward.observe(card,bars,end)
+                if result:
+                    encoded = encode(result)
+                    changed = self.store.db.execute("""UPDATE sniper_forward SET result=? WHERE id=?
+                        AND (result IS NULL OR json_extract(result,'$.status')='TRACKING')
+                        AND result IS NOT ?""", (encoded,key,encoded))
+                    if changed.rowcount:
+                        self.report_cache = (0,[])
+                        self.spawn(self.app.broadcast_ws(dict(type="sniper_update",signal_id=key,
+                            timestamp=datetime.now(timezone.utc).isoformat())))
+
+    def schedule_reviews(self, end):
+        pending = defaultdict(list)
+        rows = self.store.db.execute("""SELECT c.id,c.payload FROM sniper_cards c
+            LEFT JOIN sniper_forward f ON f.id=c.id WHERE c.at>=? AND (f.result IS NULL OR json_extract(f.result,'$.status')='PENDING')""", (end-600,))
+        for key, payload in rows:
+            card = json.loads(payload)
+            check = card.get("candle_check")
+            if not check or not card.get("analysis_only") or (card.get("entry_review") or {}).get("invalid"):
+                continue
+            if (card.get("entry_review") or check)["end"] < end and utc() < check["end"] + card["ttl_seconds"]:
+                pending[card["symbol"]].append(key)
+        for symbol, keys in pending.items():
+            self.spawn(self.review_entries(symbol, keys, end))
+
+    async def review_entries(self, symbol, keys, end):
+        try:
+            bars = await asyncio.wait_for(self.candles(symbol, "1m", end), 10)
+        except (ValueError, asyncio.TimeoutError):
+            self.counts["review_data_gap"] += 1
+            return
+        mexc = await self.mexc_closed(symbol,end)
+        cvd = self.app.realtime_stream.get_cvd_snapshot(symbol) if utc()-end <= 12 else {}
+        for key in keys:
+            row = self.store.db.execute("SELECT payload FROM sniper_cards WHERE id=?", (key,)).fetchone()
+            if not row or not self.app.sniper_enabled:
+                continue
+            card = json.loads(row[0])
+            expires = card["candle_check"]["end"] + card["ttl_seconds"]
+            if utc() >= expires:
+                continue
+            # Catch up after a restart or a missing close. Never apply today's
+            # rolling CVD reading to a previous minute.
+            last = int((card.get("entry_review") or card["candle_check"])["end"])
+            state = None
+            # A confirmed touch ends Entry review, even if TP/SL is still pending.
+            record = self.store.db.execute("SELECT result FROM sniper_forward WHERE id=?", (key,)).fetchone()
+            if record and record[0]:
+                observed = json.loads(record[0])
+                if observed["status"] != "PENDING" or observed.get("cursor",0) < end*1000:
+                    continue
+            else:
+                observed = forward.observe(card,mexc,end) if mexc and card.get("sent_at") else None
+            for at in range(last+60, end+1, 60):
+                if observed and at > observed.get("touch",end):
+                    break
+                observation = assess(bars, at, "1m", card["side"], cvd if at == end else {})
+                if not observation:
+                    self.counts["review_data_gap"] += 1
+                    break
+                if card["candle_check"].get("primary"):
+                    observation = structure.enrich(observation,
+                        structure.read_frame(structure.frame_bars(bars,at,1)),
+                        structure.read_frame(structure.frame_bars(mexc,at,1)), card["side"])
+                state = review(card, observation, self.env.sniper_telegram_min_score)
+                if not state:
+                    break
+                card["entry_review"] = state
+                if state["invalid"]:
+                    break
+            if not state:
+                continue
+            self.store.db.execute("UPDATE sniper_cards SET payload=? WHERE id=?", (encode(card), key))
+            self.counts["entry_review"] += 1
+            self.spawn(self.app.broadcast_ws(dict(type="sniper_update",signal_id=key,
+                                                  timestamp=datetime.now(timezone.utc).isoformat())))
+            if state["invalid"]:
+                self.warn_entry(card)
+
+    def warn_entry(self, card):
+        if not (self.app.sniper_enabled and card.get("telegram_sent") and card.get("telegram_message_id")):
+            return
+        state = card["entry_review"]
+        reason = (state["worst"] or state["latest"])["label"]
+        message = (f"⚠️ {card['symbol']} {card['side']} · Entry không còn đạt ngưỡng {state['threshold']:g}đ\n"
+                   f"{card['confluence_score']:g} → {state['score']:g}đ · {reason}\n"
+                   "Chỉ áp dụng cho Entry chưa khớp.")
+        self.spawn(self.app.telegram.send_message(message, category="manual_sniper",
+            chat_id_override=self.env.resolved_sniper_chat_id,reply_to=card["telegram_message_id"]))
+
     async def loop(self):
         self.spawn(self.feed.run())
+        self.spawn(self.tick_loop())
         queue = self.app.realtime_stream.closed_queue
         seen = {}
+        reviewed = tracked = 0
         while True:
             try:
                 sym,end = await asyncio.wait_for(queue.get(),.25)
             except asyncio.TimeoutError:
                 sym,end = None,0
             a = self.app
+            minute = int(utc()//60)*60
+            if a.sniper_enabled and minute != tracked and utc()-minute >= 16:
+                tracked = minute
+                self.spawn(self.forward_update(minute))
+                self.spawn(self.post_stop_update(minute))
+                self.spawn(self.recover_gap_update(minute))
             if not a.sniper_enabled:
                 continue
             symbols = a.hot_money.get_active_universe(self.env.sniper_symbol_list)[:40]
             current = int(utc()//60)*60
+            if current != reviewed and utc()-current >= 2:
+                reviewed = current
+                self.schedule_reviews(current)
             if sym=="BTC/USDT" and end==current and end not in self.btc_cache:
                 # A real close can recover a previously failed fallback.
                 job = self.btc_jobs.get(end)
@@ -298,6 +602,19 @@ class SniperRuntime:
                     seen[name] = current
                     self.spawn(self.scan([name],True,end=current))
 
+    def read_walls(self,sym,source):
+        zones = self.app._l2_wall_tracker.update("binance",sym,cluster_l2_liquidity_zones(source,max_dist_pct=.0065),
+                                          now_mono=asyncio.get_running_loop().time())
+        walls = {}
+        for side in ("bid","ask"):
+            wall = zones.get(side+"_wall") or {}
+            walls[side+"_spoof_pulled"] = bool(zones.get(side+"_spoof_pulled"))
+            walls[side+"_wall_price"] = wall.get("price",0)
+            walls[side+"_wall_usd"] = 0 if zones.get(side+"_spoof_pulled") else wall.get("usd",0)
+            walls[side+"_wall_age_sec"] = wall.get("age_sec") or 0
+            walls[side+"_avg_usd"] = zones.get(side+"_avg_usd") or 0
+        return walls
+
     async def coin(self,sym,end,dispatch,timing,rechecking=None):
         a = self.app
         adapters = a.hub._adapters
@@ -306,9 +623,9 @@ class SniperRuntime:
         preview_only = not dispatch and not timing.get("scheduled")
         # Prioritize the shared BTC request before queuing the universe on Binance.
         btc,btc_context = await self.btc(end)
-        candles,hourly,meta,funding = await asyncio.gather(
+        candles,hourly,meta,funding,mexc = await asyncio.gather(
             self.candles(sym,"1m",end), self.candles(sym,"1h",end),
-            self.feed.reference("meta",sym),self.feed.reference("funding",sym))
+            self.feed.reference("meta",sym),self.feed.reference("funding",sym),self.mexc_closed(sym,end))
         if not meta:
             raise ValueError("EXCHANGE_METADATA_UNAVAILABLE")
         for attempt in range(2):
@@ -321,8 +638,12 @@ class SniperRuntime:
                 src = levels(source,sym,"binance",now)
                 book = levels(target,sym,"mexc",now)
                 break
-            except Exception:
+            except Exception as exc:
+                if type(exc).__name__ == "BadSymbol":
+                    raise
                 if attempt:
+                    if isinstance(exc, asyncio.TimeoutError):
+                        raise ValueError("DEPTH_TIMEOUT") from exc
                     raise
                 self.counts["scan_depth_retry"] += 1
                 await asyncio.sleep(.25)
@@ -352,16 +673,7 @@ class SniperRuntime:
         pd = (max(b.high for b in prior), min(b.low for b in prior)) if len(prior)==24 else (None,None)
         samples = a._oi_history.get(sym)
         oi = a._oi_delta_cache.get(sym) if samples and 0<=now-samples[-1][0]<=180 else None
-        zones = a._l2_wall_tracker.update("binance",sym,cluster_l2_liquidity_zones(source,max_dist_pct=.0065),
-                                          now_mono=asyncio.get_running_loop().time())
-        walls = {}
-        for side in ("bid","ask"):
-            wall = zones.get(side+"_wall") or {}
-            walls[side+"_spoof_pulled"] = bool(zones.get(side+"_spoof_pulled"))
-            walls[side+"_wall_price"] = wall.get("price",0)
-            walls[side+"_wall_usd"] = 0 if zones.get(side+"_spoof_pulled") else wall.get("usd",0)
-            walls[side+"_wall_age_sec"] = wall.get("age_sec") or 0
-            walls[side+"_avg_usd"] = zones.get(side+"_avg_usd") or 0
+        walls = self.read_walls(sym,source)
         of_snapshot = a.realtime_stream.get_orderflow_snapshot(sym)
         walls["whale_net_60s_usd"] = of_snapshot.get("whale_net_60s_usd",0)
         orderflow_history = a.repo.get_orderflow_window_context(sym)
@@ -371,7 +683,12 @@ class SniperRuntime:
         news_fresh = intel.updated_at and intel.sources_ok and 0<=now-intel.updated_at.timestamp()<=900
         news_levels = {side:("WARN" if not news_fresh and shield.sniper_level=="CLEAR"
                              else shield.sniper_level) for side,shield in news.items()}
-        inputs = dict(symbol=sym,candles_m1=candles,candles_h1=hourly,decision_time=datetime.fromtimestamp(now,timezone.utc),
+        venue_checks = {}
+        for frame in closing_frames(end):
+            minutes = int(frame[:-1])
+            venue_checks[frame] = [structure.read_frame(structure.frame_bars(series,end,minutes))
+                                   for series in (candles,mexc)]
+        inputs = dict(swing_v2=True,venue_checks=venue_checks,symbol=sym,candles_m1=candles,candles_h1=hourly,decision_time=datetime.fromtimestamp(now,timezone.utc),
             orderbook_walls=walls,next_funding_time=getattr(funding,"next_funding_time",None),
             funding_interval_hours=getattr(funding,"interval_hours",None),
             btc_candles_m1=btc,btc_context=btc_context,strategies=a.config.strategies,phase_context=phase,
@@ -379,13 +696,13 @@ class SniperRuntime:
             mexc_ref_price=target.mid_price,liquidation_by_side=flow,oi_delta_5m_pct=oi,
             orderflow_history=orderflow_history,
             pdh_price=pd[0],pdl_price=pd[1],funding_rate_8h=getattr(ticker,"funding_rate_8h",None),
-            taker_fee=fee,trend_context=ctx,tp1_only=True,defer_rr=True,independent=True,news_by_side=news)
+            taker_fee=fee,trend_context=ctx,tp1_only=True,defer_rr=True,independent=True,timing_version=TIMING_VERSION,candle_review_v1=True,news_by_side=news)
         rejected = []
         raw = await asyncio.to_thread(detect_sniper_setups,**inputs,rejected_signals=rejected,counter_watch=watch)
         if watch.active and "alignment" not in watch.active:
             watch.active["alignment"] = ctx["alignment"]
         detected = utc()
-        details = dict(price=source.mid_price,obi=obi,tf_bias={k[1:]+"m":v for k,v in ctx["alignment"].items() if k.startswith("M")},
+        details = dict(session_trends=structure.session_trends(candles,end),price=source.mid_price,obi=obi,tf_bias={k[1:]+"m":v for k,v in ctx["alignment"].items() if k.startswith("M")},
                        phase_context=phase,context=ctx,counter_watch=watch.active or watch.result)
         timing["detected_ms"] = round((detected-end)*1000)
         frames = closing_frames(end)
@@ -476,10 +793,10 @@ class SniperRuntime:
         if not preview_only:
             self.store.db.executemany("INSERT OR IGNORE INTO sniper_confirmations VALUES(?,?,?,?)",
                 [(sym,end,s.setup_name,s.side) for s in voters])
-        selection = dict(excluded=excluded,overlap=overlap,detected=detected,levels=market["levels"])
+        selection = dict(independent_frames=True,excluded=excluded,overlap=overlap,detected=detected,levels=market["levels"])
         if "retry_keys" in timing:
             selection["retry_keys"] = timing["retry_keys"]
-        raw, evidence, blocked = fusion.select(raw,plans,excluded,overlap)
+        raw, evidence, blocked = fusion.select(raw,plans,excluded,overlap,True)
         if not preview_only:
             for sig in raw + rejected:
                 if (sym, sig.side) in blocked:
@@ -507,7 +824,8 @@ class SniperRuntime:
 
         from fastapi.encoders import jsonable_encoder
         frozen = None
-        for sig in sorted(viable,key=lambda x:(x.grade=="SHADOW",WINDOW[x.timeframe],-x.confluence_score)):
+        chosen = set()
+        for sig in sorted(viable,key=lambda x:(x.grade=="SHADOW",-x.confluence_score,WINDOW[x.timeframe])):
             data = sig.model_dump(mode="json")
             event = sig.created_at.timestamp()
             if event!=end:
@@ -577,13 +895,20 @@ class SniperRuntime:
                      decision_action=sig.side if eligible else "QUAN SÁT",best_setup=sig.setup_name)
             if not eligible:
                 continue
+            if sig.side in chosen:
+                continue
+            chosen.add(sig.side)
+            plan["stop_context"] = followup.stop_context(plan,mexc,end)
             grade = "S" if score>=90 and sig.confluent_schools_count>=2 else "A+" if score>=80 else "A" if score>=68 else "B"
+            plan["session_trends"] = details["session_trends"]
             plan.update(current_price=target.best_ask if sig.side=="LONG" else target.best_bid,
                         show_tp2=extension_possible(plan,ctx,candles,cvd),
+                        scan_obi=obi,candle_check=data.get("candle_check"),market_timing=data.get("market_timing"),
                         display=dict(grade=grade,alignment=ctx["alignment"],phase=ctx.get("phase"),
                                      btc=btc_context.shock_state,cvd=cvd.get("cvd_60s_usd",0),spread=book["spread_bps"]))
+            plan["correlation"] = self.correlations.add(identity, sym, sig.side, end, candles, btc, preview=preview_only)
             preview = ticket(plan,approved)
-            card = dict(data,analysis_only=True,outcome_status="ANALYSIS",fusion=match,target_check=target_check,context=ctx,components=components,confluence_score=score,signal_id=identity,exchange="mexc",strategy_version="10.1",telegram_preview=preview,
+            card = dict(data,stop_context=plan["stop_context"],session_trends=plan["session_trends"],correlation=plan["correlation"],analysis_only=True,outcome_status="ANALYSIS",fusion=match,target_check=target_check,context=ctx,components=components,confluence_score=score,signal_id=identity,exchange="mexc",strategy_version="10.1",telegram_preview=preview,
                 stop_loss=plan["stop"],tp1=plan["tp1"],tp2=plan["tp2"],tp1_close_pct=100,tp2_reference_only=True,
                 show_tp2=plan["show_tp2"],grade=grade,net_rr=plan["net_rr"],min_net_rr=MIN_NET_RR,exit_policy="TP1_FULL",
                 tp1_distance_pct=abs(plan["tp1"]/plan["entry_estimate"]-1)*100,
@@ -643,8 +968,7 @@ class SniperRuntime:
             try:
                 if utc() >= plan["deadline"]:
                     self.expired(plan,card)
-                elif (self.safe() and self.app.sniper_enabled
-                      and self.app.intel_shield.evaluate_trade_safety(plan["symbol"],plan["side"]).sniper_level!="HARD_BLOCK"):
+                elif self.safe() and self.app.sniper_enabled:
                     self.spawn(self.deliver(plan,card,waiter))
                     await asyncio.sleep(.04)
                     continue
@@ -675,16 +999,18 @@ class SniperRuntime:
         snap = self.store.load_snapshot(plan["id"])
         if not snap:
             raise ValueError("MISSING_SNAPSHOT")
-        if (not self.safe() or not self.app.sniper_enabled
-                or self.app.intel_shield.evaluate_trade_safety(plan["symbol"],plan["side"]).sniper_level=="HARD_BLOCK"):
-            raise ValueError("RISK_OR_NEWS_CHANGED")
+        if not self.safe():
+            raise ValueError("RISK_LOCK")
+        if not self.app.sniper_enabled:
+            raise ValueError("SUSPENDED")
         src_ob,ob = await asyncio.gather(asyncio.wait_for(self.feed.depth("binance",plan["symbol"]),2.5),
                                           asyncio.wait_for(self.feed.depth("mexc",plan["symbol"]),2.5))
-        levels(src_ob,plan["symbol"],"binance",utc())
+        src = levels(src_ob,plan["symbol"],"binance",utc())
         book = levels(ob,plan["symbol"],"mexc",utc())
         book["basis_bps"] = (ob.mid_price/src_ob.mid_price-1)*10000
         book["bid_basis_bps"] = (ob.best_bid/src_ob.best_bid-1)*10000
         book["ask_basis_bps"] = (ob.best_ask/src_ob.best_ask-1)*10000
+        snap["source"] = src
         snap["book"] = book
         snap["min_net_rr"] = plan.get("min_net_rr",MIN_NET_RR)
         result = replay(snap)
@@ -701,6 +1027,14 @@ class SniperRuntime:
                      "display","show_tp2","fusion","target_check","version","fee_source"):
             if name in plan:
                 fresh[name] = plan[name]
+        if (snap.get("detector_inputs") or {}).get("swing_v2"):
+            from binhphap.core.domain import Candle
+            bars = [Candle.model_validate(b) for b in snap["detector_inputs"]["candles_m1"]]
+            check = fusion.target_check(fresh,bars,self.read_walls(plan["symbol"],src_ob),src,book)
+            card["target_check"] = fresh["target_check"] = check
+            if check["status"] != "PASS":
+                raise ValueError("PRE_SEND_"+check["status"])
+        fresh["correlation"] = card["correlation"] = self.correlations.summary(plan["id"]) or plan.get("correlation")
         fresh["quote_at"] = book["stamp"]
         if fresh.get("display"):
             fresh["display"] = dict(fresh["display"],spread=book["spread_bps"])
@@ -716,9 +1050,23 @@ class SniperRuntime:
                     rr_tp2=abs(fresh["tp2"]-fresh["entry_estimate"])/abs(fresh["stop"]-fresh["entry_estimate"]))
         if "display" in fresh:
             card["telegram_preview"] = ticket(fresh,utc())
+        card.update(tp1_distance_pct=abs(fresh["tp1"]/fresh["entry_estimate"]-1)*100,
+                    sl_distance_pct=abs(fresh["stop"]/fresh["entry_estimate"]-1)*100)
+        card["shadow"] = forward.shadow_score(fresh)
+        if card.get("analysis_only"):
+            info = followup.relation(self.store.db,fresh,utc(),
+                                     ob.best_bid if fresh["side"]=="LONG" else ob.best_ask)
+            if "opposite" in card and info.get("parent_id")!=card.get("parent_id"):
+                raise ValueError("ADD_CLOSED")
+            card.update(info)
+            fresh.update(info)
         return fresh,card
 
     async def publish(self,plan,card):
+        async with self.locks[("publication",plan["symbol"])]:
+            return await self._publish(plan,card)
+
+    async def _publish(self,plan,card):
         symbol,key = plan["symbol"],plan["id"]
         start = utc()
         if start>=plan["deadline"]:
@@ -731,10 +1079,14 @@ class SniperRuntime:
             card["delivery"] = "PRE_SEND_REJECTED"
             card["delivery_reason"] = str(exc)[:160]
             self.store.db.execute("UPDATE sniper_cards SET payload=? WHERE id=?",(encode(card),key))
-            self.store.release(symbol,key)
             self.counts["pre_send_rejected"] += 1
             return
-        if not self.store.reserve(symbol,key,utc(),self.env.sniper_symbol_cooldown_seconds,self.env.sniper_max_alerts_per_hour):
+        slot = symbol
+        if card.get("analysis_only") and plan.get("side"):
+            slot += ":"+plan["side"]
+            if card.get("parent_id"):
+                slot += ":ADD"
+        if not self.store.reserve(slot,key,utc(),self.env.sniper_symbol_cooldown_seconds,self.env.sniper_max_alerts_per_hour):
             card["delivery"] = "RATE_LIMITED"
             self.counts["rate_limited"] += 1
             self.store.db.execute("UPDATE sniper_cards SET payload=? WHERE id=?",(encode(card),key))
@@ -745,13 +1097,21 @@ class SniperRuntime:
             remaining = plan["deadline"]-utc()
             if remaining<=0:
                 self.expired(plan,card)
-                self.store.release(symbol,key)
+                self.store.release(slot,key)
                 return
-            if "display" in plan:
-                card["telegram_preview"] = ticket(plan,utc())
             delivered = False
             delivery_unknown = False
             while utc() < plan["deadline"]:
+                if card.get("candle_check"):
+                    row = self.store.db.execute("SELECT payload FROM sniper_cards WHERE id=?", (key,)).fetchone()
+                    latest = json.loads(row[0]).get("entry_review") if row else None
+                    if latest:
+                        card["entry_review"] = latest
+                        if latest["invalid"]:
+                            card.update(delivery="PRE_SEND_REJECTED", delivery_reason="ENTRY_INVALIDATED")
+                            break
+                if "display" in plan:
+                    card["telegram_preview"] = ticket(plan,utc())
                 receipt = {}
                 try:
                     delivered = await asyncio.wait_for(self.app.telegram.send_message(card["telegram_preview"],
@@ -781,54 +1141,117 @@ class SniperRuntime:
                     break
             if delivered:
                 sent = utc()
-                card.update(telegram_sent=True,sent_at=sent,delivery="SENT",telegram_latency_ms=round(1000*(sent-start)))
+                card.update(telegram_sent=True,telegram_message_id=receipt.get("message_id"),sent_at=sent,delivery="SENT",telegram_latency_ms=round(1000*(sent-start)))
                 self.app.sniper_cooldown.record_sent("sniper:"+symbol)
                 if self.app.ai.is_available and receipt.get("message_id"):
-                    self.spawn(self.debate(key,receipt["message_id"]))
+                    self.spawn(self.debate(key,receipt["message_id"],plan))
             elif delivery_unknown or receipt.get("uncertain"):
                 card["delivery"] = "UNKNOWN"
             elif not receipt.get("uncertain"):
                 if card.get("delivery") != "PRE_SEND_REJECTED":
                     card["delivery"] = "RATE_LIMITED" if receipt.get("retry_after") else "FAILED"
-                self.store.release(symbol,key)
+                self.store.release(slot,key)
         finally:
-            self.store.db.execute("UPDATE sniper_cards SET payload=? WHERE id=?",(encode(card),key))
+            # A candle may have closed while Telegram was accepting the ticket.
+            if card.get("candle_check"):
+                row = self.store.db.execute("SELECT payload FROM sniper_cards WHERE id=?", (key,)).fetchone()
+                latest = json.loads(row[0]).get("entry_review") if row else None
+                if latest:
+                    card["entry_review"] = latest
+                    if latest["invalid"]:
+                        self.warn_entry(card)
+            with self.store.atomic():
+                self.store.db.execute("UPDATE sniper_cards SET payload=? WHERE id=?",(encode(card),key))
+                if card.get("telegram_sent") and card.get("analysis_only") and card.get("created_epoch"):
+                    self.store.db.execute("INSERT OR IGNORE INTO sniper_forward(id,result) VALUES(?,?)",
+                        (key,encode(dict(status="PENDING",source="MEXC_TICKS")) ))
+                    self.report_cache = (0,[])
             self.spawn(self.app.broadcast_ws(dict(type="sniper_update",timestamp=datetime.now(timezone.utc).isoformat(),
                                                   latest_signal=card)))
 
-    async def debate(self,key,message_id):
-        snap = self.store.load_snapshot(key)
-        if not snap or not snap.get("decision",{}).get("plan"):
-            return
-        prompt = "Đánh giá dữ liệu sau. Chỉ trả APPROVE, CAUTION hoặc REJECT. "+encode(
-            {k:snap[k] for k in ("context","cvd","obi","decision","news")})
+    async def debate(self, key, message_id, plan):
+        fields = ("symbol","side","setup","timeframe","score","current_price","low","high",
+                  "entry_estimate","chase","stop","tp1","net_rr","expires","duration","candle_check","market_timing","display","scan_obi","news","correlation")
+        prompt = ("Phản biện phiếu phân tích cuối cùng đã gửi. Không tự đặt giá hay sửa kế hoạch. "
+                  "Tương quan chỉ là bối cảnh, không phải xác suất thắng. Trả duy nhất JSON với "
+                  "verdict (APPROVE, CAUTION hoặc REJECT), reason_vi, weakness_vi, invalidation_vi "
+                  "(mỗi trường một câu tiếng Việt ngắn). Dữ liệu " +
+                  encode({name:plan.get(name) for name in fields}))
         start = utc()
+        verdict, note = "UNAVAILABLE", ""
         try:
-            verdict = (await self.app.ai._call_provider(prompt) or "").strip().upper()
-        except Exception:
-            verdict = "UNAVAILABLE"
-        if verdict not in ("APPROVE","CAUTION","REJECT"):
-            verdict = "UNAVAILABLE"
-        self.store.db.execute("INSERT OR IGNORE INTO sniper_ai VALUES(?,?,?,?,?)",
-            (key,start,utc(),verdict,self.env.ai_provider+":"+self.env.ai_model+":v10.1-p1"))
-        if verdict!="UNAVAILABLE" and self.app.sniper_enabled and utc()<snap["decision"]["plan"]["expires"]:
-            await self.app.telegram.send_message("AI tham khảo · "+verdict,category="manual_sniper",
+            for attempt in range(2):
+                remaining = min(plan["expires"]-utc(),start+15-utc())
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                raw = await asyncio.wait_for(self.app.ai._call_provider(prompt,priority=True),remaining)
+                if not raw:
+                    retry = self.app.ai.queue_health()["retry_seconds"]
+                    note = f"AI tạm nghỉ {retry}s" if retry else "AI chưa phản hồi"
+                    break
+                try:
+                    result = parse_debate(raw)
+                    value = result["verdict"]
+                    break
+                except ValueError:
+                    note = "AI trả sai định dạng"
+                    if attempt == 0:
+                        await asyncio.sleep(.25)
+            else:
+                value = ""
+            if not raw:
+                value = ""
+            if value in ("APPROVE","CAUTION","REJECT"):
+                verdict = value
+                parts = []
+                for name, label in (("reason_vi","Lý do"),("weakness_vi","Điểm yếu"),
+                                    ("invalidation_vi","Mất hiệu lực khi")):
+                    line = result.get(name)
+                    if isinstance(line,str) and line.strip():
+                        parts.append(label+" · "+" ".join(line.split())[:160])
+                note = " | ".join(parts)
+        except asyncio.TimeoutError:
+            note = "AI quá thời gian phản hồi"
+        except Exception as exc:
+            note = "AI không khả dụng"
+            log.warning("Sniper AI %s: %s", key, type(exc).__name__)
+        with self.store.atomic():
+            self.store.db.execute("INSERT OR REPLACE INTO sniper_ai VALUES(?,?,?,?,?)",
+                (key,start,utc(),verdict,self.env.ai_provider+":"+self.env.ai_model+":v10.1-p2"))
+            self.store.db.execute("""UPDATE sniper_cards SET payload=json_set(payload,
+                '$.ai_verdict',?,'$.ai_note_vi',?) WHERE id=?""",(verdict,note,key))
+        self.spawn(self.app.broadcast_ws(dict(type="sniper_update",signal_id=key,
+                                              timestamp=datetime.now(timezone.utc).isoformat())))
+        active = self.store.db.execute("""SELECT 1 FROM sniper_cards WHERE id=?
+            AND NOT EXISTS (SELECT 1 FROM sniper_forward f WHERE f.id=sniper_cards.id
+                AND json_extract(f.result,'$.status') NOT IN ('PENDING','TRACKING'))
+            AND coalesce(json_extract(payload,'$.entry_review.invalid'),0)=0""",(key,)).fetchone()
+        if active and verdict!="UNAVAILABLE" and self.app.sniper_enabled and utc()<plan["expires"]:
+            await self.app.telegram.send_message(("AI tham khảo · "+verdict+"\n"+note).strip(),category="manual_sniper",
                 chat_id_override=self.env.resolved_sniper_chat_id,reply_to=message_id)
 
     def cards(self, signal_id=None):
         # Old settled outcomes are read-only. Never resume a pending simulated trade.
         if self.store.has_archive:
-            sql = """SELECT c.payload,p.body FROM sniper_cards c
+            sql = """SELECT c.payload,p.body,a.verdict,f.result,f.id FROM sniper_cards c
                 LEFT JOIN paper_trades p ON p.id=c.id AND p.wallet='Algorithm' AND p.state='CLOSED'"""
         else:
-            sql = "SELECT c.payload,NULL FROM sniper_cards c"
+            sql = "SELECT c.payload,NULL,a.verdict,f.result,f.id FROM sniper_cards c"
+        sql += " LEFT JOIN sniper_ai a ON a.id=c.id LEFT JOIN sniper_forward f ON f.id=c.id"
         if signal_id is not None:
             sql += " WHERE c.id=?"
         rows = self.store.db.execute(sql+" ORDER BY c.at DESC LIMIT 200",
                                      (signal_id,) if signal_id is not None else ())
         cards = []
-        for payload,body in rows:
+        for payload,body,verdict,result,tracked in rows:
             card = json.loads(payload)
+            if tracked:
+                card["forward"] = json.loads(result) if result else dict(status="PENDING")
+            if verdict:
+                card["ai_verdict"] = verdict
+            correlation = self.correlations.summary(card.get("signal_id"))
+            if correlation:
+                card["correlation"] = correlation
             trade = json.loads(body) if body else {}
             if trade:
                 card.update(outcome_status=trade["state"],exit_reason=trade.get("outcome"),
@@ -895,6 +1318,26 @@ class SniperRuntime:
                 item["details"] = details
         intel = self.app.intel_shield.snapshot()
         fresh = bool(intel.updated_at and intel.sources_ok and 0<=utc()-intel.updated_at.timestamp()<=900)
-        return dict(diagnostics=self.diagnostics(),btc_warning=self.btc_warning,news_fresh=fresh,version="10.1",min_net_rr=MIN_NET_RR,hourly_limit=self.env.sniper_max_alerts_per_hour,symbol_cooldown=self.env.sniper_symbol_cooldown_seconds,scan_performance=dict(timeout_seconds=MAX_SCAN_SECONDS,counts=dict(self.counts),
-                    feeds=dict(self.feed.hits),recent=list(self.timings)[-40:]),rejected=rejected,threshold=self.env.sniper_telegram_min_score,
+        if utc()-self.report_cache[0] > 30:
+            self.report_cache = (utc(),forward.report(self.store.db),followup.stop_report(self.store.db))
+        return dict(post_sl=self.report_cache[2] if len(self.report_cache)>2 else [],ai_queue=self.app.ai.queue_health() if hasattr(getattr(self.app,"ai",None),"queue_health") else {},forward=self.report_cache[1],diagnostics=self.diagnostics(),btc_warning=self.btc_warning,news_fresh=fresh,version="10.1",min_net_rr=MIN_NET_RR,hourly_limit=self.env.sniper_max_alerts_per_hour,symbol_cooldown=self.env.sniper_symbol_cooldown_seconds,scan_performance=dict(timeout_seconds=MAX_SCAN_SECONDS,counts=dict(self.counts),
+                    paused=[dict(symbol=s,reason=r,seconds=math.ceil(until-utc())) for s,(until,r) in self.paused.items() if until>utc()],
+                    feeds=dict(self.feed.hits),
+                    trade_streams=dict(connected=sorted(s for s,v in self.feed.deal_connected.items() if v),
+                        reconnecting=sorted(s for s,v in self.feed.deal_connected.items() if not v),
+                        last_event_age={s:round(utc()-t,2) for s,t in self.feed.deal_last.items()}),
+                    recent=list(self.timings)[-40:]),rejected=rejected,threshold=self.env.sniper_telegram_min_score,
                     latency=latency(self.store.db), default_taker_bps=self.env.sniper_default_taker_bps,fee_pairs=sorted(self.env.sniper_web_fees_bps))
+
+def parse_debate(raw):
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.strip("`").strip()
+        if text[:4].lower()=="json":
+            text = text[4:].strip()
+    allowed = ("APPROVE","CAUTION","REJECT")
+    data = {"verdict":text} if text.upper() in allowed else json.loads(text)
+    if not isinstance(data,dict) or str(data.get("verdict")).strip().upper() not in allowed:
+        raise ValueError("Invalid verdict")
+    data["verdict"] = data["verdict"].strip().upper()
+    return data

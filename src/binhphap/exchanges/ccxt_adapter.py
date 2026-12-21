@@ -50,6 +50,7 @@ class CCXTExchangeAdapter(ExchangeAdapter):
         self._funding_hist_ttl_seconds: float = 1800.0
         self._contract_risk_refresh_at: float = 0.0
         self._contract_refresh_lock = None
+        self._market_jobs = {}
 
     @property
     def has_credentials(self) -> bool:
@@ -77,6 +78,28 @@ class CCXTExchangeAdapter(ExchangeAdapter):
             self._clients[market_type] = exchange_cls(params)
         return self._clients[market_type]
 
+    async def _ensure_markets(self, client, *, reload=False):
+        # CCXT shares a single load task. One timed-out ticker must not cancel
+        # that task for every other caller waiting for the same exchange.
+        if not hasattr(client, "load_markets"):
+            return
+        key = id(client)
+        job = self._market_jobs.get(key)
+        if job is None or job.done():
+            if not reload and getattr(client, "markets", None):
+                return
+            job = asyncio.create_task(client.load_markets(reload=True) if reload else client.load_markets())
+            self._market_jobs[key] = job
+
+            def finished(task):
+                if self._market_jobs.get(key) is task:
+                    self._market_jobs.pop(key, None)
+                if not task.cancelled():
+                    task.exception()
+
+            job.add_done_callback(finished)
+        await asyncio.shield(job)
+
     @staticmethod
     def _format_symbol(symbol: str, market_type: MarketType) -> str:
         if market_type == MarketType.FUTURES and ":USDT" not in symbol and symbol.endswith("/USDT"):
@@ -92,6 +115,7 @@ class CCXTExchangeAdapter(ExchangeAdapter):
         client = self._get_client(market_type)
         ccxt_symbol = self._format_symbol(symbol, market_type)
         try:
+            await self._ensure_markets(client)
             raw = await client.fetch_ticker(ccxt_symbol)
             last = float(raw.get("last") or raw.get("close") or 0.0)
             bid = float(raw.get("bid") or last or 0.0)
@@ -151,7 +175,7 @@ class CCXTExchangeAdapter(ExchangeAdapter):
             async with self._contract_refresh_lock:
                 has_markets = bool(getattr(client, "markets", None))
                 if not has_markets or not self._contract_risk_refresh_at or time.monotonic() - self._contract_risk_refresh_at >= 300.0:
-                    await client.load_markets(reload=has_markets)
+                    await self._ensure_markets(client, reload=has_markets)
                     self._contract_risk_refresh_at = time.monotonic()
             market = client.market(ccxt_symbol)
             info = market.get("info") or {}
@@ -193,14 +217,10 @@ class CCXTExchangeAdapter(ExchangeAdapter):
         client = self._get_client(market_type)
         ccxt_symbol = self._format_symbol(symbol, market_type)
         try:
+            await self._ensure_markets(client)
             raw = await client.fetch_order_book(ccxt_symbol, limit=depth)
             contract_size = 1.0
             if market_type == MarketType.FUTURES:
-                if not getattr(client, "markets", None) and hasattr(client, "load_markets"):
-                    try:
-                        await client.load_markets()
-                    except Exception:
-                        pass
                 if self._name.lower() == "mexc":
                     market = (getattr(client,"markets",None) or {}).get(ccxt_symbol)
                     if not market or market.get("inverse") or market.get("active") is False:
@@ -243,6 +263,7 @@ class CCXTExchangeAdapter(ExchangeAdapter):
         client = self._get_client(MarketType.FUTURES)
         ccxt_symbol = self._format_symbol(symbol, MarketType.FUTURES)
         try:
+            await self._ensure_markets(client)
             raw = await client.fetch_funding_rate(ccxt_symbol)
             if raw.get("fundingRate") in (None, ""):
                 return None
@@ -298,6 +319,7 @@ class CCXTExchangeAdapter(ExchangeAdapter):
         client = self._get_client(market_type)
         ccxt_symbol = self._format_symbol(symbol, market_type)
         try:
+            await self._ensure_markets(client)
             raw = await client.fetch_ohlcv(
                 ccxt_symbol,
                 timeframe=timeframe,
@@ -336,6 +358,7 @@ class CCXTExchangeAdapter(ExchangeAdapter):
         if not client.has.get("fetchTickers"):
             return {}
         try:
+            await self._ensure_markets(client)
             raw = await client.fetch_tickers()
             out: Dict[str, Dict[str, float]] = {}
             for raw_sym, t in raw.items():
@@ -372,6 +395,7 @@ class CCXTExchangeAdapter(ExchangeAdapter):
         if not client.has.get("fetchFundingRates"):
             return {}
         try:
+            await self._ensure_markets(client)
             raw = await client.fetch_funding_rates()
             out: Dict[str, Tuple[float, int]] = {}
             default_interval = self._fee_config.default_funding_interval_hours
@@ -396,6 +420,11 @@ class CCXTExchangeAdapter(ExchangeAdapter):
             return {}
 
     async def close(self) -> None:
+        pending = list(self._market_jobs.values())
+        for job in pending:
+            job.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         for client in self._clients.values():
             try:
                 await client.close()

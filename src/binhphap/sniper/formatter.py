@@ -7,6 +7,10 @@ from typing import Optional
 from binhphap.sniper.models import APlusWaveResult, SniperScorecard, SniperSignal
 
 _SETUP_LABELS = {
+    "SWING_RETEST": "Kiểm định lại swing",
+    "BTC_RELATIVE_BREAK": "Phá biên so với BTC",
+    "EQUAL_LEVEL_FAKEOUT": "Quét đỉnh đáy ngang",
+    "VWAP_BAND_REVERSION": "Hồi về VWAP từ biên 2σ",
     "SFP_LIQUIDITY_SWEEP": "Quét Râu & Rút Chân (SFP)",
     "VWAP_EMA9_PULLBACK": "Hồi VWAP / EMA9 Thuận Sóng",
     "MICRO_FLUSH_RECLAIM": "Rũ Thanh Lý & Chiếm Lại (M1)",

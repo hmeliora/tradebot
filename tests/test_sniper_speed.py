@@ -28,11 +28,12 @@ def test_frame_close(at,expected):
 @pytest.mark.asyncio
 async def test_deadline_includes_worker_queue(scanner,monkeypatch):
     monkeypatch.setattr(runtime,"utc",lambda:64.97)
+    monkeypatch.setattr(runtime,"MAX_SCAN_SECONDS",.08)
     scanner.pool=asyncio.Semaphore(0)
     scanner.coin=AsyncMock()
     assert await scanner.scan(["A"],True,end=60)==[]
     scanner.coin.assert_not_awaited()
-    assert scanner.counts["SIGNAL_TOO_LATE"]==1
+    assert scanner.counts["SCAN_TIMEOUT"]==1
     scanner.pool.release()
     monkeypatch.setattr(runtime,"utc",lambda:906)
     scanner.coin.return_value=[]
@@ -42,16 +43,17 @@ async def test_deadline_includes_worker_queue(scanner,monkeypatch):
 
 @pytest.mark.asyncio
 async def test_publication_age_and_cap(scanner,monkeypatch):
+    scanner.refresh_delivery_plan=AsyncMock(side_effect=lambda plan,card:(plan,card))
     monkeypatch.setattr(runtime,"utc",lambda:906)
     def plan(k,tf):
         return dict(symbol=str(k),id=str(k),deadline=900+fast_feed.WINDOW[tf],timeframe=tf,
                     event_time=900,setup="TEST",side="LONG",score=90,detected_at=901,approved_at=902)
     late={}
     await scanner.publish(plan("late","1m"),late)
-    assert late["delivery"]=="SIGNAL_TOO_LATE"
+    assert late["delivery"]=="SIGNAL_EXPIRED"
     await asyncio.gather(*(scanner.publish(plan(k,"3m"),dict(telegram_preview="mock")) for k in range(7)))
     assert scanner.app.telegram.send_message.await_count==6
-    assert len(scanner.store.active("Telegram"))==6
+    assert scanner.store.db.execute("SELECT count(*) FROM sniper_hourly").fetchone()[0]==6
     await asyncio.sleep(0)
 
 
@@ -102,6 +104,7 @@ async def test_shared_metadata_requests(scanner,monkeypatch):
 
 @pytest.mark.asyncio
 async def test_unknown_receipt_keeps_slot_and_prevents_retry(scanner,monkeypatch):
+    scanner.refresh_delivery_plan=AsyncMock(side_effect=lambda plan,card:(plan,card))
     monkeypatch.setattr(runtime,"utc",lambda:904.98)
     async def delayed(*args,**kwargs):
         await asyncio.sleep(.3)
@@ -112,7 +115,7 @@ async def test_unknown_receipt_keeps_slot_and_prevents_retry(scanner,monkeypatch
     await scanner.publish(plan,card)
     assert card["delivery"]=="UNKNOWN"
     assert not scanner.store.reserve("X","Y",905,300,6)
-    assert not scanner.store.active("Telegram")
+    assert not scanner.store.db.execute("SELECT 1 FROM sniper_forward").fetchone()
     await asyncio.sleep(0)
 
 
@@ -128,6 +131,7 @@ async def test_hourly_close_joins_cache_without_triggering_m1():
 
 @pytest.mark.asyncio
 async def test_stalled_symbol_does_not_expire_independent_frames(scanner,monkeypatch):
+    scanner.refresh_delivery_plan=AsyncMock(side_effect=lambda plan,card:(plan,card))
     """M1 has expired at +6s. Both higher-frame plans still enter the real publication queue."""
     monkeypatch.setattr(runtime,"utc",lambda:906)
     scanner.app.sniper_enabled=True
@@ -139,7 +143,7 @@ async def test_stalled_symbol_does_not_expire_independent_frames(scanner,monkeyp
                     setup="TEST",side="LONG",score=90,detected_at=906,approved_at=906,quote_at=906,
                     health={"clusters":0},components={"execution":90},expires=960)
     await asyncio.gather(*(scanner.queue_publication(plan(tf),card) for tf,card in cards.items()))
-    assert cards["1m"]["delivery"]=="SIGNAL_TOO_LATE"
+    assert cards["1m"]["delivery"]=="SIGNAL_EXPIRED"
     assert cards["3m"]["delivery"]==cards["5m"]["delivery"]=="SENT"
     assert scanner.app.telegram.send_message.await_count==2
     await asyncio.gather(*list(scanner.tasks))
@@ -147,6 +151,7 @@ async def test_stalled_symbol_does_not_expire_independent_frames(scanner,monkeyp
 
 @pytest.mark.asyncio
 async def test_bad_ticket_isolated_and_distinct_same_symbol_sent(scanner,monkeypatch):
+    scanner.refresh_delivery_plan=AsyncMock(side_effect=lambda plan,card:(plan,card))
     monkeypatch.setattr(runtime,"utc",lambda:901)
     scanner.env.sniper_max_alerts_per_hour=0
     scanner.env.sniper_symbol_cooldown_seconds=0
@@ -203,22 +208,27 @@ async def test_hot_swap_keeps_unaffected_book(scanner):
 async def test_monitor_does_not_wait_for_slow_coin(scanner,monkeypatch):
     calls=[]
     release=asyncio.Event()
-    async def quote(symbol,group):
+    async def quote(symbol):
         calls.append(symbol)
         if symbol=="SLOW":
             await release.wait()
-    scanner.store.active=lambda wallet=None: [
-        dict(symbol="SLOW",state="SIMULATED_FILLED"),
-        dict(symbol="FAST",state="SIMULATED_FILLED")]
-    scanner.quote=quote
-    task=asyncio.create_task(scanner.monitor())
+        return []
+    import json
+    for name in ("SLOW","FAST"):
+        card=dict(symbol=name,sent_at=100,created_epoch=100,ttl_seconds=120,entry_price=100,side="LONG")
+        scanner.store.db.execute("INSERT INTO sniper_cards VALUES(?,?,?)",(name,100,json.dumps(card)))
+        scanner.store.db.execute("INSERT INTO sniper_forward VALUES(?,?)",
+            (name,json.dumps(dict(status="PENDING",source="MEXC_TICKS"))))
+    monkeypatch.setattr(runtime,"utc",lambda:105)
+    scanner.app.fast_klines=NS(recent_deals=quote)
+    task=asyncio.create_task(scanner.tick_update())
     try:
         for _ in range(30):
             if "FAST" in calls:
                 break
             await asyncio.sleep(.02)
         assert "FAST" in calls and "SLOW" in calls
-        assert scanner.quote_jobs["SLOW"].done() is False
+        assert not task.done()
     finally:
         release.set()
         task.cancel()
@@ -228,6 +238,7 @@ async def test_monitor_does_not_wait_for_slow_coin(scanner,monkeypatch):
 
 @pytest.mark.asyncio
 async def test_telegram_429_retries_with_same_reserved_slot(scanner,monkeypatch):
+    scanner.refresh_delivery_plan=AsyncMock(side_effect=lambda plan,card:(plan,card))
     import time
     start=time.monotonic()
     base=900
@@ -249,7 +260,7 @@ async def test_telegram_429_retries_with_same_reserved_slot(scanner,monkeypatch)
     card={"telegram_preview":"mock"}
     await scanner.publish(plan,card)
     assert calls==2 and card["delivery"]=="SENT"
-    assert len(scanner.store.active("Telegram"))==1
+    assert scanner.store.db.execute("SELECT count(*) FROM sniper_hourly").fetchone()[0]==1
 
 
 @pytest.mark.asyncio
@@ -296,4 +307,4 @@ async def test_pre_send_fresh_price_outside_entry_cancels_delivery(scanner,monke
     saved=__import__("json").loads(scanner.store.db.execute(
         "SELECT payload FROM sniper_cards WHERE id='fresh'").fetchone()[0])
     assert saved["delivery"]=="PRE_SEND_REJECTED"
-    assert not scanner.store.active("Telegram")
+    assert not scanner.store.db.execute("SELECT 1 FROM sniper_forward").fetchone()

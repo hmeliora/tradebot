@@ -167,6 +167,10 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
 
 # V4.0 Quant Predator: 4 Strictly Orthogonal Strategy Schools (prevents double-counting same-family signals)
 SETUP_SCHOOL_MAP: Dict[str, str] = {
+    "SWING_RETEST": "STRUCTURE",
+    "BTC_RELATIVE_BREAK": "STRUCTURE",
+    "EQUAL_LEVEL_FAKEOUT": "LIQUIDITY",
+    "VWAP_BAND_REVERSION": "LIQUIDITY",
     "MICRO_FLAG": "STRUCTURE",
     "COMPRESSION_FAKEOUT": "LIQUIDITY",
     # School 1: Structure & Expansion
@@ -430,6 +434,7 @@ def grade_sniper_signal(
     min_a_plus_score: float = 80.0,
     defer_rr: bool = False,
     orderflow_history: Optional[Dict[str, float]] = None,
+    candle_check: Optional[dict] = None,
 ) -> SniperSignal:
     """Apply the 6-Gate Autonomous 'A+ ONLY' Confluence Grader (0..100).
 
@@ -489,6 +494,15 @@ def grade_sniper_signal(
         elif cvd_opposed:
             score -= 5.0
             failed.append(f"Dòng tiền khớp thật CVD ngược chiều ({cvd_60s / 1000.0:+.0f}K · Mua {cvd_buy * 100:.0f}%)")
+
+    if candle_check:
+        cvd_debit = 5 if cvd_cnt >= 3 and cvd_opposed and not cvd_aligned else 0
+        extra = max(0, candle_check["penalty"] - cvd_debit)
+        candle_check = dict(candle_check, debited=cvd_debit+extra, extra=extra)
+        signal = signal.model_copy(update={"candle_check":candle_check})
+        if extra:
+            score -= extra
+            failed.append(f"{candle_check['label']} · −{extra}đ")
 
     # Persisted whale sweeps add capped multi-window confirmation; totals cannot create a setup alone.
     hist = orderflow_history if orderflow_history is not None else signal.orderflow_history
@@ -3427,8 +3441,13 @@ def detect_sniper_setups(
     defer_rr: bool = False,
     news_by_side: Optional[Dict[str, NewsShieldDecision]] = None,
     orderflow_history: Optional[Dict[str, float]] = None,
+    timing_v1: bool = False,
+    timing_version: int = 0,
+    candle_review_v1: bool = False,
+    venue_checks: Optional[dict] = None,
+    swing_v2: bool = False,
 ) -> List[SniperSignal]:
-    """Detect 19 M1/M3/M5 setups including news reaction, then grade and fuse S-TIER signals.
+    """Detect M1/M3/M5 setups including news reaction, then grade and fuse S-TIER signals.
 
     100% backward-compatible with Contract #015 when optional V2/V4 parameters are omitted.
     """
@@ -3696,6 +3715,15 @@ def detect_sniper_setups(
             if signal is not None and (fast_scalp_profile or defer_rr or signal.rr_tp1 >= .88):
                 raw_found.append(signal)
 
+    if swing_v2 and trend_context:
+        from .setups import candidates
+        for params in candidates(minute_bars,btc_candles_m1,int(cutoff.timestamp()),trend_context["alignment"]):
+            signal = _build_signal(symbol=symbol,ttl_seconds=90,time_exit_minutes=20,
+                confidence_score=.70,btc_context=btc_context,obi=obi,mexc_ref_price=mexc_ref_price,
+                account_equity_usd=account_equity_usd,fast_scalp_profile=fast_scalp_profile,**params)
+            if signal is not None and (fast_scalp_profile or defer_rr or signal.rr_tp1 >= .88):
+                raw_found.append(signal)
+
     raw_found = [sig for sig in raw_found if sig.timeframe in ("1m", "3m", "5m")]
     graded: List[SniperSignal] = []
     for sig in raw_found:
@@ -3703,8 +3731,15 @@ def detect_sniper_setups(
             sig = sig.model_copy(update={"orderflow_history": dict(orderflow_history)})
         if tp1_only:
             sig = sig.model_copy(update={"tp1_close_pct":100,"tp2_reference_only":True})
+        check = None
+        if candle_review_v1:
+            from .candle_review import assess
+            check = assess(minute_bars, sig.created_at.timestamp(), sig.timeframe, sig.side, cvd_snapshot or {})
+            if check and venue_checks and sig.timeframe in venue_checks:
+                from .structure import enrich
+                check = enrich(check, *venue_checks[sig.timeframe], sig.side)
         g_sig = grade_sniper_signal(
-            sig,
+            sig, candle_check=check,
             btc_context=btc_context,
             news_decision=(news_by_side or {}).get(sig.side,news_decision),
             hit_rate_tracker=hit_rate_tracker,
@@ -3726,6 +3761,9 @@ def detect_sniper_setups(
             if rejected_signals is not None:
                 rejected_signals.append(g_sig)
             continue
+        if timing_v1 or timing_version:
+            from .timing import market_timing
+            g_sig = market_timing(g_sig, minute_bars, version=timing_version or 1)
         graded.append(g_sig)
 
     # V4.0 Tier 1: Fuse multiple orthogonal schools into S-TIER (or penalize direction conflict)

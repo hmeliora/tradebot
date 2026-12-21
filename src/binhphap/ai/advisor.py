@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import logging
@@ -268,6 +270,11 @@ class AIAdvisor:
             parsed_ra = 0.0
             if retry_after and retry_after.strip().isdigit():
                 parsed_ra = float(int(retry_after.strip()))
+            elif retry_after:
+                try:
+                    parsed_ra = parsedate_to_datetime(retry_after).timestamp()-time.time()
+                except (ValueError,TypeError,OverflowError):
+                    pass
             is_daily = "limit: 0" in body_low or "per day" in body_low or "daily" in body_low
             cooldown = parsed_ra if parsed_ra > 0.0 else (3600.0 if is_daily else 60.0)
             self._status_by_idx[idx] = "COOLDOWN"
@@ -542,7 +549,38 @@ class AIAdvisor:
             logger.warning("AI pulse JSON parse failed; using quant_local fallback: %s", exc)
             return fallback
 
-    async def _call_provider(self, prompt: str, timeout_override: Optional[float] = None) -> Optional[str]:
+    def queue_health(self):
+        waits = [max(0,self._cooldown_until.get(i,0)-time.monotonic()) for i in range(len(self._keys))]
+        return dict(waiting=getattr(self,"_waiting",0), cooling=sum(t>0 for t in waits),
+                    retry_seconds=int(min(waits,default=0)+.999))
+
+    async def _call_provider(self, prompt, timeout_override=None, *, priority=False):
+        loop = asyncio.get_running_loop()
+        if getattr(self,"_queue_loop",None) is not loop:
+            self._queue_loop = loop
+            self._condition = asyncio.Condition()
+            self._urgent = self._waiting = 0
+            self._busy = False
+        async with self._condition:
+            if self._waiting >= (12 if priority else 8):
+                return None
+            self._waiting += 1
+            self._urgent += int(priority)
+            try:
+                await self._condition.wait_for(lambda: not self._busy and (priority or not self._urgent))
+                self._busy = True
+            finally:
+                self._waiting -= 1
+                self._urgent -= int(priority)
+                self._condition.notify_all()
+        try:
+            return await self._request_provider(prompt,timeout_override)
+        finally:
+            async with self._condition:
+                self._busy = False
+                self._condition.notify_all()
+
+    async def _request_provider(self, prompt: str, timeout_override: Optional[float] = None) -> Optional[str]:
         provider = self._env.ai_provider.lower().strip()
         eff_timeout = max(10.0, float(timeout_override or self._env.ai_timeout_seconds))
         timeout = httpx.Timeout(eff_timeout)
@@ -762,8 +800,8 @@ class AIAdvisor:
                     # Otherwise keep draining any remaining untried fallback model
                     break
 
-                # On 429/503 on flagship model, fall back to faster high-quota model once
-                if resp.status_code in (429, 503) and models_queue:
+                # On 503 on flagship model, fall back to faster high-quota model once
+                if resp.status_code == 503 and models_queue:
                     break
 
                 models_queue.clear()

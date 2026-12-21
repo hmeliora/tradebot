@@ -11,7 +11,7 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
     rel="stylesheet" />
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-  <link rel="stylesheet" href="/static/styles.css?v=77" />
+  <link rel="stylesheet" href="/static/styles.css?v=78" />
   <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
     defer onerror="var s=document.createElement('script');s.src='https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js';document.head.appendChild(s);"></script>
 </head>
@@ -434,9 +434,9 @@
             <div class="sniper-context-section-title" id="sniper-entry-title">KHUNG VÀO LỆNH</div>
             <div id="sniper-counter-watch" class="sniper-iso-banner hidden"></div>
             <div class="sniper-timeframe-grid">
-              <div><span>M1</span><strong id="sniper-trend-m1">—</strong></div>
-              <div><span>M3</span><strong id="sniper-trend-m3">—</strong></div>
-              <div><span>M5</span><strong id="sniper-trend-m5">—</strong></div>
+              <div><span>M1</span><strong id="sniper-trend-m1">—</strong><span id="sniper-session-m1" title="Xu hướng 6 giờ trên nến Binance đã đóng. Dấu gạch ngang là thiếu dữ liệu.">6h —</span></div>
+              <div><span>M3</span><strong id="sniper-trend-m3">—</strong><span id="sniper-session-m3" title="Xu hướng 6 giờ trên nến Binance đã đóng. Dấu gạch ngang là thiếu dữ liệu.">6h —</span></div>
+              <div><span>M5</span><strong id="sniper-trend-m5">—</strong><span id="sniper-session-m5" title="Xu hướng 6 giờ trên nến Binance đã đóng. Dấu gạch ngang là thiếu dữ liệu.">6h —</span></div>
             </div>
           </div>
           <div id="sniper-v9-phase" hidden></div>
@@ -583,13 +583,18 @@
       <article class="card panel-col">
         <div class="col-head">
           <div>
-            <h2 class="col-title">Sổ tín hiệu · 19 setup</h2>
+            <h2 class="col-title">Sổ tín hiệu</h2>
             <span id="sniper-list-sub" class="col-sub mono">Chưa có tín hiệu</span>
           </div>
           <span id="sniper-status-pill" class="lux-pill pill-warn mono">ĐANG TẮT</span>
         </div>
+        <div class="journal-tabs" role="group" aria-label="Lọc sổ tín hiệu">
+          <button type="button" data-journal="waiting" aria-pressed="true">Chờ Entry <b>0</b></button>
+          <button type="button" data-journal="tracking" aria-pressed="false">Đang theo dõi <b>0</b></button>
+          <button type="button" data-journal="history" aria-pressed="false">Lịch sử <b>0</b></button>
+        </div>
         <div id="sniper-signal-list" class="col-scroll">
-          <div class="empty-msg">Đang chờ nến đóng để đánh giá 19 setup.</div>
+          <div class="empty-msg">Đang chờ nến đóng để đánh giá các chiến lược.</div>
         </div>
       </article>
 
@@ -611,7 +616,7 @@
         <div class="col-head">
           <div>
             <h2 class="col-title">Trạng Thái Sniper Tự Động</h2>
-            <span class="col-sub mono">19 setup · M1 / M3 / M5 · Thoát theo cấu trúc</span>
+            <span class="col-sub mono">các chiến lược · M1 / M3 / M5 · Thoát theo cấu trúc</span>
           </div>
           <span id="sniper-quota-pill" class="lux-pill mono">TELEGRAM</span>
         </div>
@@ -619,6 +624,14 @@
           <section class="sniper-iso-banner mono">
             <strong>SNIPER · PHÂN TÍCH TÍN HIỆU</strong>
             <div id="sniper-latency"></div>
+            <details class="v88-review"><summary>Hiệu quả tín hiệu · MEXC</summary>
+              <p>1.000 phiếu Telegram gần nhất · Phiếu mới dùng giao dịch công khai từ khi xác nhận gửi. Tách giao dịch trong vùng và vượt vùng. Vượt vùng cần báo giá, nến và khoảng cách SL hợp lệ. EV dùng giá Entry tham chiếu, không xác nhận khớp lệnh. Phiếu cũ dùng nến M1 trọn vẹn. EV theo % giá sau phí hai chiều, chưa tính trượt giá và funding. Mẫu tính EV gồm TP, SL và hết giờ. EV gần đây dùng 20% mẫu mới nhất khi nhóm đủ 50 kết quả. Các nhóm có thể trùng nhau. Phiếu hủy trước chạm được tách riêng. Điểm thử chỉ so sánh trên cùng tập phiếu đã gửi, không đổi ngưỡng.</p>
+              <div id="sniper-forward" style="max-height:280px;overflow:auto"></div>
+            </details>
+            <details class="v88-review"><summary>Sau SL · 5 / 15 / 30 phút</summary>
+              <p>Đo từ phút MEXC trọn vẹn đầu tiên sau SL. Hòa vốn tính phí hai chiều, chưa tính trượt giá và funding. Giá chạm lại các mốc chỉ để phân tích, kết quả gốc vẫn là SL.</p>
+              <div id="sniper-post-stop" style="max-height:280px;overflow:auto"></div>
+            </details>
             <div id="sniper-btc-warning" class="v9-warning" role="status"></div>
             <div id="sniper-news-warning" class="v9-warning"></div>
             <details class="v88-review">
@@ -667,7 +680,7 @@
 
           <div class="exec-btn-stack">
             <button id="btn-sniper-open-report" class="lux-btn-sm btn-accent" type="button"
-              title="Xem tỷ lệ thắng vĩnh viễn của 19 setup, biểu đồ R & giờ vàng VN">📊 Xem sổ cũ v8.0</button>
+              title="Xem tỷ lệ thắng vĩnh viễn của các chiến lược, biểu đồ R & giờ vàng VN">📊 Xem sổ cũ v8.0</button>
             <button id="btn-sniper-toggle" class="btn-main" type="button">⚡ Bật Kênh Sniper Tự Động</button>
           </div>
         </div>
@@ -872,7 +885,13 @@
     <div class="scm-body">
       <div class="scm-chart-pane">
         <div id="scm-ind-legend" class="scm-ind-legend mono">Đang tải nến &amp; đường Entry / TP / SL...</div>
+        <div class="mono" style="display:flex;gap:14px;padding:4px 12px;font-size:11px;flex-wrap:wrap">
+          <label><input id="scm-patterns" type="checkbox" checked> Mẫu nến &amp; đỉnh đáy</label>
+          <label><input id="scm-profile" type="checkbox"> Volume Profile ước tính · 120 nến</label>
+          <label><input id="scm-flow" type="checkbox"> Delta / CVD / OI · Binance</label>
+        </div>
         <div id="scm-tv-host" class="scm-tv-host"></div>
+        <div id="scm-flow-view" hidden style="font-size:11px;padding:4px 10px"></div>
       </div>
       <aside id="scm-sidebar" class="scm-sidebar"></aside>
     </div>
@@ -978,7 +997,7 @@
     </div>
   </section>
 
-  <script type="module" src="/static/app.js?v=94"></script>
+  <script type="module" src="/static/app.js?v=107"></script>
 </body>
 
 </html>

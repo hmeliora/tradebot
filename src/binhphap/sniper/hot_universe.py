@@ -140,13 +140,6 @@ def select_hot_money_candidates(
         if spread_bps > max_spread_bps:
             continue
 
-        # Gate 4: NewsMacroShield anti-hack / anti-delist guard
-        if news_shield is not None:
-            dec_l = news_shield.evaluate_trade_safety(sym, "LONG")
-            dec_s = news_shield.evaluate_trade_safety(sym, "SHORT")
-            if any(not d.allow_trade or d.sniper_level == "HARD_BLOCK" for d in (dec_l, dec_s)):
-                continue
-
         hot_score = (
             math.log10(max(1.0, vol_usd)) * 12.0
             + min(14.0, abs_pct) * 1.45

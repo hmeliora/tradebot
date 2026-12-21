@@ -194,6 +194,17 @@ class FastPublicKlineClient:
                 pass
         self._client = None
 
+    async def recent_deals(self, symbol):
+        base, quote = _split_symbol(symbol)
+        response = await self._get_client().get(
+            f"https://contract.mexc.com/api/v1/contract/deals/{base}_{quote}",
+            params={"limit": 100}, timeout=2)
+        response.raise_for_status()
+        data = response.json()
+        if not data.get("success") or not isinstance(data.get("data"), list):
+            raise ValueError("MEXC deals unavailable")
+        return data["data"]
+
     async def _fetch_single_exchange(
         self,
         exchange: str,

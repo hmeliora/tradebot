@@ -227,6 +227,7 @@ const state = {
   selectedNotional: 500,
   selectedOppId: null,
   selectedSniperId: null,
+  journalTab: "waiting",
   opportunities: [],
   council: null,
   positions: [],
@@ -498,6 +499,10 @@ function syncReplayActiveTradeLines(activeEntry) {
 // AUTONOMOUS LIVE INSPECTOR (SEQUENTIAL PER-PAIR CHECK -> NEXT PAIR, ZERO 1s FLICKER)
 // ============================================================================
 const SNIPER_SETUP_EXPLAIN = {
+  SWING_RETEST: {name:"Kiểm định lại swing",why:"Giá phá đỉnh hoặc đáy đã xác nhận, quay lại thử và giữ được mức vừa phá với volume tăng."},
+  EQUAL_LEVEL_FAKEOUT: {name:"Quét đỉnh đáy ngang",why:"Râu nến vượt hai cực trị gần nhau rồi đóng lại bên trong với volume tăng."},
+  VWAP_BAND_REVERSION: {name:"Hồi về VWAP",why:"Trong vùng đi ngang, giá rút qua biên hai độ lệch chuẩn và đóng trở lại bên trong."},
+  BTC_RELATIVE_BREAK: {name:"Phá biên so với BTC",why:"Giá phá biên theo xu hướng với chênh lệch lợi suất cùng hướng ở cả 5, 15 và 60 phút."},
   MICRO_FLAG: {
     name: "Phá cờ thuận xu hướng",
     why: "Sau nhịp mạnh, giá tích lũy hẹp với khối lượng giảm rồi đóng nến phá cờ theo hướng M5.",
@@ -584,11 +589,65 @@ function explainSniperSetup(setupName) {
   };
 }
 
+function entryCancelled(sig) {
+  return sig.entry_review?.invalid && !(sig.forward?.touch < sig.entry_review.end);
+}
+
+function entryClock(until) {
+  const seconds = Math.ceil((until - Date.now()) / 1000);
+  if (seconds <= 0) return "Chờ xác nhận nến cuối";
+  return "Chờ Entry · " + String(Math.floor(seconds/60)).padStart(2,"0") + ":" +
+    String(seconds%60).padStart(2,"0");
+}
+
+function entryPill(node, outcome) {
+  node.textContent = outcome.text;
+  node.className = "lux-pill mono " + outcome.cls;
+  if (outcome.until) node.dataset.entryUntil = outcome.until;
+  else delete node.dataset.entryUntil;
+  return node;
+}
+
+setInterval(() => {
+  if (document.hidden) return;
+  document.querySelectorAll("[data-entry-until]").forEach(node => {
+    node.textContent = entryClock(Number(node.dataset.entryUntil));
+  });
+}, 1000);
+
 function signalOutcome(sig) {
   if (sig.analysis_only || sig.outcome_status === "SIGNAL_ONLY") {
-    const expires = Date.parse(sig.created_at) + Number(sig.ttl_seconds || 120)*1000;
-    return Date.now() >= expires ? {text:"Đã hết hạn entry",cls:"pill-warn"}
-      : {text:"Tín hiệu tham khảo",cls:"pill-pass"};
+    const warn = text => ({text,cls:"pill-warn"});
+    const veto = text => ({text,cls:"pill-veto"});
+    const pass = text => ({text,cls:"pill-pass"});
+    if (sig.delivery === "PRE_SEND_REJECTED") return veto("Loại trước khi gửi");
+    if (entryCancelled(sig)) return veto("Hủy Entry · " + sig.entry_review.score + "đ");
+    const r = sig.forward;
+    switch (r?.status) {
+      case "TP": return pass("Đạt TP1");
+      case "SL": return veto("Chạm SL");
+      case "TIME": return warn("Time-Exit");
+      case "TRACKING": return pass(r.beyond ? "Đạt Entry vượt vùng · Theo dõi TP/SL" : "Đã chạm Entry · Đang theo dõi");
+      case "CANCELLED": return veto(r.reason === "STOP_BEFORE_ENTRY" ? "Hủy · SL trước Entry" : "Hủy Entry");
+      case "NO_TOUCH": return warn(r.crossed ? "Hết hạn · Vượt vùng chưa xác nhận" : "Bỏ lỡ Entry");
+      case "AMBIGUOUS": return warn("Không rõ thứ tự chạm");
+      case "GAP": return warn("Mất luồng MEXC · Đang đối chiếu nến");
+    }
+    if (r?.source && r.status === "PENDING") {
+      if (Date.now() >= (sig.created_epoch+sig.ttl_seconds)*1000) return warn("Hết hạn · Đối chiếu MEXC");
+      const reasons = {QUOTE:"Chờ Bid/Ask MEXC",SPREAD:"Spread rộng",STOP_DISTANCE:"Quá gần SL",CANDLE:"Chờ rà nến",ADVERSE:"Nến ngược mạnh"};
+      if (r.wait_reason) return warn("Vượt vùng · " + (reasons[r.wait_reason] || "Đang rà soát"));
+      if (r.quote && Date.now()/1000-r.quote.at < 4) return warn((sig.side==="SHORT"?"Bid":"Ask")+" đạt giá · Chờ giao dịch");
+      if (r.zone) return warn("Đã vào vùng · Chờ giá Entry");
+    }
+    if (sig.delivery === "UNKNOWN") return warn("Chưa xác nhận gửi");
+    if (sig.delivery === "RATE_LIMITED") return warn("Giới hạn gửi");
+    if (sig.delivery === "FAILED") return veto("Gửi thất bại");
+    const until = Date.parse(sig.created_at) + Number(sig.ttl_seconds || 120)*1000;
+    if (!Number.isFinite(until)) return warn("Thiếu giờ tạo");
+    if (!r && Date.now() >= until) return warn("Phiếu cũ · Chưa có kết quả");
+    if (Date.now() >= until+240000) return warn("Chờ dữ liệu MEXC");
+    return {...warn(entryClock(until)), until};
   }
   if (sig.outcome_status !== "CLOSED") return viSniperOutcome(sig.outcome_status, sig.realized_r);
   const reason = {TIME_EXIT:"Hết giờ",SL:"Cắt lỗ",TP1:"Chốt TP1",TP2:"Chốt TP2",LIQ:"Thanh lý"}[sig.exit_reason] || sig.exit_reason || "Đã đóng";
@@ -598,7 +657,91 @@ function signalOutcome(sig) {
           cls:gap ? "pill-warn" : sig.net_usdt > 0 ? "pill-pass" : "pill-veto"};
 }
 
+function renderCorrelation(host, sig) {
+  const corr = sig.correlation;
+  if (!corr?.btc && !corr?.peers?.length) return;
+  const box = el("div", "lr-meta");
+  box.append(el("strong", "", "Tương quan M1 · 60 phút"));
+  for (const item of [...(corr.peers || []), corr.btc].filter(Boolean)) {
+    box.append(el("div", item.warning ? "warn" : "", item.label));
+  }
+  box.append(el("div", "muted", "Phiếu cách nhau ≤ 5 phút · Tối thiểu 30 mẫu · |r| từ 0,40 là vừa, từ 0,70 là mạnh"));
+  host.append(box);
+}
+
+function addLabel(sig) {
+  return ({LOSS:"Bồi khi lỗ",PROFIT:"Bồi khi lãi"})[sig.add_mode] || "Phiếu bồi";
+}
+
 function renderPaperFill(host,sig) {
+  if (sig.delivery_reason && sig.delivery==="PRE_SEND_REJECTED")
+    host.append(el("div","v9-warning",viSniperCode(sig.delivery_reason)));
+  if (sig.parent_id) host.append(el("div","lr-meta mono",addLabel(sig)+" · Entry gốc "+fmtPx(sig.parent_entry)+(Number.isFinite(sig.parent_net_pct)?" · Gốc khi phát "+sig.parent_net_pct+"% sau phí":"")+" · Đánh giá riêng"));
+  if (sig.opposite?.length) host.append(el("div","lr-meta mono","Khi phát có phiếu đối hướng · Hai kịch bản độc lập"));
+  const stopCtx=sig.stop_context;
+  if (stopCtx?.level!=null) {
+    const box=el("div","lr-meta mono");
+    box.append(el("strong","","Cấu trúc MEXC · "+(sig.side==="LONG"?"Đáy ":"Đỉnh ")+fmtPx(stopCtx.level)+
+      (stopCtx.cluster?" · Cụm thanh khoản":"")+(stopCtx.sweep?" · Đã quét":"")));
+    box.append(el("div",stopCtx.tight?"warn":"","ATR14 "+fmtPx(stopCtx.atr)+" · Đệm SL "+stopCtx.clearance+" ATR"+
+      (stopCtx.tight?" · Chưa đủ 0,25 ATR":"")));
+    box.append(el("div","muted","Mốc cấu trúc có đệm 0,25 ATR · "+fmtPx(stopCtx.reference)+" · Chỉ đối chiếu"));
+    host.append(box);
+  }
+  if (sig.forward?.status==="SL" && sig.forward.post_sl) {
+    const box=el("div","lr-meta mono");
+    box.append(el("strong","","Sau SL · Nến MEXC trọn phút · Giữ kết quả SL"));
+    for (const [n,r] of Object.entries(sig.forward.post_sl)) {
+      const label=r.gap?"Thiếu dữ liệu":(r.tp?"Chạm TP":r.flat?"Hòa sau phí":r.entry?"Về Entry":"Chưa về Entry")+" · Vượt SL tối đa "+r.excess+"%";
+      box.append(el("div","",n+" phút · "+label));
+      if (r.before_return) {
+        const [lo,hi]=r.before_return;
+        box.append(el("div","muted","Vượt SL trước khi về Entry · "+(lo===hi?lo+"%":lo+"–"+hi+"% (chưa rõ thứ tự trong nến)")));
+      }
+    }
+    host.append(box);
+  }
+  const check = sig.candle_check;
+  const review = sig.entry_review;
+  if (sig.session_trends) {
+    const box = el("div","lr-meta mono");
+    box.append(el("strong","","Xu hướng trước tín hiệu · Binance · Nến đã đóng"));
+    const cells = ["M1","M3","M5"].map(tf => {
+      const v = sig.session_trends[tf]?.["6"];
+      return tf + " " + (v ? ({UP:"↗ Tăng",DOWN:"↘ Giảm",RANGE:"↔ Ngang"}[v.direction] + " " + (v.change>0?"+":"") + v.change+"%") : "—");
+    });
+    box.append(el("div","","6 giờ · "+cells.join(" · ")));
+    box.append(el("div","muted","Chỉ dùng làm bối cảnh · — thiếu nến liên tục"));
+    host.append(box);
+  }
+  if (sig.shadow) {
+    const p = sig.shadow.parts;
+    host.append(el("div","lr-meta mono",`Điểm thử ${sig.shadow.score}/100 · Cấu trúc ${p.structure}/20 · Entry ${p.entry}/20 · Nến ${p.candle}/15 · Dòng tiền ${p.flow}/15 · BTC ${p.btc}/10 · Thanh khoản ${p.liquidity}/10 · R:R ${p.reward}/10`));
+  }
+  if (sig.forward?.source) host.append(el("div","lr-meta mono",(sig.forward.source==="MEXC_M1_RECOVERED"?"Khôi phục bằng nến MEXC":"Giao dịch MEXC") +
+      (sig.forward.zone ? " · Vào vùng lúc " + fmtVnClock(sig.forward.zone) + " VN" : " · Chưa ghi nhận vào vùng")));
+  if (sig.forward?.crossed) host.append(el("div","lr-meta mono","Vượt vùng lúc "+fmtVnClock(sig.forward.crossed)+" VN · "+(sig.forward.beyond ? "Đã kiểm tra Bid/Ask, nến và SL" : "Không giả định khớp khi giá nhảy qua vùng")));
+  if (sig.forward?.observed_price) host.append(el("div","lr-meta mono","Giao dịch quan sát "+fmtPx(sig.forward.observed_price)+" · Entry tham chiếu "+fmtPx(sig.entry_price)));
+  if (sig.forward && sig.forward.status !== "PENDING") {
+    const r=sig.forward;
+    const status={CANCELLED:"Hủy trước Entry",TRACKING:"Đang theo dõi TP/SL",TP:"Chạm TP trước",SL:"Chạm SL trước",TIME:"Hết giờ",GAP:"Mất luồng · Đang đối chiếu MEXC",AMBIGUOUS:"Không rõ thứ tự",NO_TOUCH:"Chưa chạm Entry"}[r.status];
+    const touch = r.touch ? " · Chạm Entry " + fmtVnClock(r.touch) + " VN" : "";
+    const end = r.end || r.deadline;
+    const timing = end ? (r.end ? " · Kết thúc " : " · Theo dõi tới ") + fmtVnClock(end) + " VN" : "";
+    host.append(el("div","lr-meta mono",(entryCancelled(sig) ? "Giả định sau hủy · " : "Quan sát MEXC · ")+status+
+      (r.source==="MEXC_M1_RECOVERED" ? " · Phục hồi bằng nến M1" : "")+
+      (r.estimated ? " · giá Time Exit ước tính" : "")+touch+timing+
+      (r.net!=null?" · Sau phí "+r.net+"% · MFE "+Number(r.mfe).toFixed(3)+"% · MAE "+Number(r.mae).toFixed(3)+"%":"")));
+  }
+  if (check) host.append(el("div", "lr-meta mono", "Nến lúc phát · " + check.label + " · Trừ thêm " + check.extra + "đ"));
+  if (review) {
+    const box = el("div", "lr-meta mono " + (review.invalid ? "neg" : "warn"));
+    box.append(el("strong", "", "Rà soát Entry · " + sig.confluence_score + " → " + review.score + "đ · Ngưỡng " + review.threshold));
+    box.append(el("div", "", fmtVnClock(new Date(review.end*1000).toISOString()) + " VN · " + review.latest.label));
+    if (review.worst) box.append(el("div", "", "Mức trừ lớn nhất · " + review.worst.label + " · −" + review.debit + "đ"));
+    host.append(box);
+  }
+  renderCorrelation(host, sig);
   if (sig.paper_reason) host.appendChild(el("div","v9-warning",viSniperCode(sig.paper_reason)));
   if (!sig.filled_at) return;
   const stamp = ts => new Date(ts*1000).toLocaleString("vi-VN",{timeZone:"Asia/Ho_Chi_Minh"});
@@ -654,7 +797,7 @@ function clearInspectorPriceLines() {
 
 function syncSniperSignalOnChart(sig) {
   clearInspectorPriceLines();
-  if (!sig || !state.tvCandleSeries || typeof state.tvCandleSeries.createPriceLine !== "function") return;
+  if (!sig || (sig.analysis_only && journalGroup(sig)==="history") || !state.tvCandleSeries || typeof state.tvCandleSeries.createPriceLine !== "function") return;
   const ins = state.inspector;
   const sideTxt = viSide(sig.side);
   const isLong = String(sig.side || "").toLowerCase() === "long";
@@ -665,7 +808,7 @@ function syncSniperSignalOnChart(sig) {
   const tp1 = Number(sig.tp1 || 0);
   const tp2 = Number(sig.tp2 || 0);
   const sl = Number(sig.stop_loss || 0);
-  const score = Math.round(Number(sig.confluence_score || 0));
+  const score = (sig.entry_review?.score ?? Math.round(Number(sig.confluence_score || 0)));
   const tp1Pct = Number(sig.tp1_close_pct || 70);
   const roe1 = Number(sig.expected_tp1_roe_pct || 0);
   const roe2 = Number(sig.expected_tp2_roe_pct || 0);
@@ -893,6 +1036,7 @@ async function interruptInspectorForAPlus(sig) {
 
   addCustomSymbolToDropdowns(sig.symbol);
   if (state.strategy === "sniper") {
+    state.journalTab = journalGroup(sig);
     state.selectedSniperId = sig.signal_id || state.selectedSniperId;
     state.selectedScanSymbol = sig.symbol;
     if ($("sniper-chart-symbol")) $("sniper-chart-symbol").value = sig.symbol;
@@ -1062,7 +1206,7 @@ async function runAutonomousInspectorStep() {
       const liqTxt = liqUsd >= 1000 ? ` · Cháy 60s $${(liqUsd / 1000).toFixed(0)}K` : "";
       const pxTxt = loaded2 && loaded2.last_price ? `$${fmtPx(loaded2.last_price)}` : "";
       setInspectorHud(
-        `🧠 [2/3] ${target.symbol} ${pxTxt} · Khung M5 · OBI ${obiVal >= 0 ? "+" : ""}${obiVal.toFixed(2)}${liqTxt} · 19 setup`,
+        `🧠 [2/3] ${target.symbol} ${pxTxt} · Khung M5 · OBI ${obiVal >= 0 ? "+" : ""}${obiVal.toFixed(2)}${liqTxt} · các chiến lược`,
         `Soi ${target.symbol} [2/3]: Khung M5 (Quét râu / Nén / ORB / VWAP)`
       );
       renderSniperDeck();
@@ -1280,6 +1424,7 @@ function renderReplayFrame() {
       state.tvEquitySeries?.applyOptions({ visible: false });
       state.tvCandleSeries.applyOptions({ visible: true });
       state.tvCandleSeries.setData(visible);
+      state.setVolume(visible, "Replay");
       if (typeof state.tvCandleSeries.setMarkers === "function") {
         state.tvCandleSeries.setMarkers(markers);
       }
@@ -1348,6 +1493,7 @@ function renderReplayFrame() {
 
   if (state.tvCandleSeries) {
     state.tvCandleSeries.setData(visible);
+    state.setVolume(visible, "Replay");
   } else if (chartAIOverlay && $("fallback-candle-canvas")) {
     chartAIOverlay.drawFallbackCandles(visible);
   }
@@ -1488,6 +1634,7 @@ function exitReplayMode() {
     }
     if (full.length) {
       state.tvCandleSeries.setData(full);
+      state.setVolume(full, state.candlesData?.exchange);
       state.tvChart?.timeScale().fitContent();
     }
   } else if (full.length && chartAIOverlay) {
@@ -2478,18 +2625,18 @@ class ChartAITradingOverlay {
           const curChartSym = state.inspector.currentSymbol || $("sniper-chart-symbol")?.value || "";
           const savedCnt = ((state.sniper && Array.isArray(state.sniper.signals)) ? state.sniper.signals.length : 0);
           if (sig.symbol === curChartSym) {
-            const sc = Math.round(Number(sig.confluence_score || 0));
+            const sc = (sig.entry_review?.score ?? Math.round(Number(sig.confluence_score || 0)));
             const grUp = String(sig.grade || "").toUpperCase();
             const tier = (grUp === "S" || sc >= 90) && grUp !== "REJECTED"
               ? "💎 S-TIER"
               : (sc >= 80 && grUp !== "REJECTED" ? "🏆 A+" : `🔥 ${sc}đ`);
             badge.textContent = `${tier} · ${sig.symbol} ${viSide(sig.side)} (${sig.suggested_leverage}×) · Vào ${fmtPx(sig.entry_low)}–${fmtPx(sig.entry_high)} | TP1 ${fmtPx(sig.tp1)} | SL ${fmtPx(sig.stop_loss)}`;
           } else {
-            badge.textContent = state.liveScanNote || `⚛ QUANT SCAN · ${curChartSym || "28 CẶP"} · 19 setup (${savedCnt} KÈO đủ điểm)`;
+            badge.textContent = state.liveScanNote || `⚛ QUANT SCAN · ${curChartSym || "28 CẶP"} · các chiến lược (${savedCnt} KÈO đủ điểm)`;
           }
         }
       } else if (badge) {
-        badge.textContent = state.liveScanNote || "⚛ QUANT SCAN · 28 CẶP · 19 setup (BINARY GATE 0/1)";
+        badge.textContent = state.liveScanNote || "⚛ QUANT SCAN · 28 CẶP · các chiến lược (BINARY GATE 0/1)";
       }
     } else {
       const meta = STRATEGIES[state.strategy];
@@ -3243,8 +3390,18 @@ function getSelectedOpp() {
   return exact || list[0] || state.opportunities[0] || null;
 }
 
+function journalGroup(sig, now = Date.now()) {
+  if (!sig.analysis_only && sig.outcome_status !== "SIGNAL_ONLY") return "history";
+  if (entryCancelled(sig) || ["PRE_SEND_REJECTED","FAILED","RATE_LIMITED","UNKNOWN"].includes(sig.delivery)) return "history";
+  const status = sig.forward?.status;
+  if (status === "TRACKING") return "tracking";
+  if (status && status !== "PENDING") return "history";
+  const expires = Date.parse(sig.created_at) + Number(sig.ttl_seconds || 120)*1000;
+  return now < expires ? "waiting" : "history";
+}
+
 function getSelectedSniperSignal() {
-  const list = (state.sniper && Array.isArray(state.sniper.signals)) ? state.sniper.signals : [];
+  const list = (state.sniper?.signals || []).filter(s => journalGroup(s) === state.journalTab);
   if (!list.length || state.selectedSniperId === "__scan__") return null;
   const exact = list.find((s) => s.signal_id === state.selectedSniperId);
   return exact || list[0];
@@ -3340,6 +3497,59 @@ async function switchStrategy(stratKey) {
 // ============================================================================
 // TRADINGVIEW LIGHTWEIGHT CHART + 7D PAYOFF
 // ============================================================================
+function createVolumePanel(chart, host) {
+  const options = { priceScaleId: "volume", priceFormat: { type: "volume" },
+    priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false };
+  const histogram = chart.addHistogramSeries(options);
+  const average = chart.addLineSeries({ ...options, color: "#e9a527", lineWidth: 2 });
+  chart.priceScale("volume").applyOptions({ scaleMargins: { top: .82, bottom: .01 } });
+  if (getComputedStyle(host).position === "static") host.style.position = "relative";
+  const legend = el("div", "mono");
+  legend.style.cssText = "position:absolute;left:6px;bottom:21%;z-index:3;pointer-events:none;font-size:11px;line-height:16px;background:#0b1424eb;color:#e2e8f0;border-radius:4px;padding:1px 6px;max-width:95%;";
+  const vol = el("span"), ma = el("span"), ratio = el("span");
+  ma.style.color = "#fbbf24";
+  legend.append(vol, ma, ratio);
+  host.appendChild(legend);
+  const fmt = new Intl.NumberFormat("vi-VN", {notation:"compact", maximumFractionDigits:2});
+  const rows = new Map();
+  let last, hover, venue = "";
+  function display() {
+    const point = rows.get(hover ?? last);
+    const stamp = hover ?? last;
+    const clock = stamp ? fmtVnClock(new Date(stamp*1000).toISOString()).slice(0,5) : "";
+    vol.textContent = "VOL " + venue + " " + clock + " · " + (point ? fmt.format(point.value) : "—");
+    ma.textContent = " · MA20 " + (point?.mean != null ? fmt.format(point.mean) : "—");
+    ratio.textContent = " · RVOL " + (point?.mean > 0 ? (point.value / point.mean).toFixed(2) + "×" : "—");
+  }
+  chart.subscribeCrosshairMove(event => { hover = event.time; display(); });
+  return function setVolume(candles, source = "") {
+    rows.clear();
+    const columns = [], line = [], window20 = [];
+    last = undefined;
+    venue = String(source || "").toUpperCase();
+    for (const bar of candles || []) {
+      const value = Number(bar.volume), time = bar.time;
+      if (bar.volume == null || !Number.isFinite(value) || value < 0) {
+        window20.length = 0;
+        continue;
+      }
+      const mean = window20.length === 20 ? window20.reduce((a,b) => a+b, 0)/20 : null;
+      const color = bar.close >= bar.open ? "rgba(16,185,129,.76)" : "rgba(244,63,94,.76)";
+      columns.push({ time, value, color });
+      if (mean != null) line.push({time, value:mean});
+      rows.set(time, {value, mean});
+      last = time;
+      window20.push(value);
+      if (window20.length > 20) window20.shift();
+    }
+    histogram.setData(columns);
+    average.setData(line);
+    legend.hidden = !candles?.length;
+    chart.priceScale("right").applyOptions({scaleMargins:{top:.08,bottom:legend.hidden ? .1 : .28}});
+    display();
+  };
+}
+
 function ensureTvChart() {
   const host = $("main-tv-chart");
   if (!host || !window.LightweightCharts) return null;
@@ -3380,6 +3590,7 @@ function ensureTvChart() {
     wickUpColor: dark ? "#34D399" : "#059669",
     wickDownColor: dark ? "#FB7185" : "#E11D48",
   });
+  state.setVolume = createVolumePanel(chart, host);
   state.tvEquitySeries = chart.addAreaSeries({
     lineColor: dark ? "#38BDF8" : "#0284C7",
     topColor: dark ? "rgba(56,189,248,0.28)" : "rgba(2,132,199,0.20)",
@@ -3517,7 +3728,16 @@ function ensureDedicatedSignalChart() {
 
   state.signalModal.chart = chart;
   state.signalModal.candleSeries = candleSeries;
+  state.signalModal.setVolume = createVolumePanel(chart, host);
   state.signalModal.indSeries = indSeries;
+  const modal = state.signalModal;
+  installProfile(host,modal);
+  for (const id of ["scm-profile","scm-patterns","scm-flow"]) {
+    $(id).onchange = () => {
+      drawDedicatedSignalLinesAndMarkers(modal.sig,modal.candles,modal.levels);
+      renderFlowPanel(modal.structure);
+    };
+  }
 
   const syncModalSize = () => {
     if (state.signalModal.open && state.signalModal.chart && host.clientWidth > 0 && host.clientHeight > 0) {
@@ -3530,6 +3750,102 @@ function ensureDedicatedSignalChart() {
     ro.observe(host);
   }
   return chart;
+}
+
+// Distribute each candle's volume across the price bins it overlaps.
+function volumeProfile(bars) {
+  if (!bars.length) return null;
+  const bottom = Math.min(...bars.map(b => b.low));
+  const step = (Math.max(...bars.map(b => b.high))-bottom)/32;
+  if (!(step > 0)) return null;
+  const bins = Array(32).fill(0);
+  const index = p => Math.max(0,Math.min(31, Math.floor((p-bottom)/step)));
+  for (const b of bars) {
+    const l = index(b.low), h = index(b.high);
+    for (let i=l;i<=h;i++) bins[i] += Number(b.volume || 0)/(h-l+1);
+  }
+  const peak = Math.max(...bins);
+  if (!peak) return null;
+  const poc = bins.indexOf(peak);
+  let l=poc,h=poc,total=peak;
+  const threshold = .7*bins.reduce((a,b)=>a+b,0);
+  while (total<threshold && (l>0 || h<31)) {
+    if (l===0 || (h<31 && bins[h+1]>bins[l-1])) total+=bins[++h];
+    else total+=bins[--l];
+  }
+  return {bins,peak,poc,bottom,step,levels:{POC:bottom+(poc+.5)*step,VAH:bottom+(h+1)*step,VAL:bottom+l*step}};
+}
+
+function drawStructure(sm, markers) {
+  const ctx = sm.structure;
+  const series = sm.candleSeries;
+  const lines = (values,color) => {
+    for (const [title,price] of Object.entries(values)) {
+      sm.priceLines.push(series.createPriceLine({price,color,lineStyle:2,lineWidth:1,title,axisLabelVisible:true}));
+    }
+  };
+  if ($("scm-patterns").checked && ctx) {
+    for (const event of ctx.events.slice(-6)) {
+      const [name,dir] = Object.entries(event.patterns).pop();
+      markers.push({time:event.time, position:dir>0?"belowBar":"aboveBar",shape:"circle",
+        color:dir>0?"#22cfa1":dir<0?"#fb7185":"#eab308",text:name,size:.55});
+    }
+    if (ctx.levels) lines({"Đỉnh 10":ctx.levels.high,"Đáy 10":ctx.levels.low},"#8b9bb5");
+  }
+  sm.profile = $("scm-profile").checked ? volumeProfile(sm.candles.filter(
+    b=>b.time+_tfToSeconds(sm.tf)<=Date.now()/1000).slice(-120)) : null;
+  if (sm.profile) lines(sm.profile.levels,"#e6a23c");
+  sm.paintProfile();
+}
+
+function installProfile(host,sm) {
+  const canvas = el("canvas");
+  canvas.style.cssText="position:absolute;inset:0;pointer-events:none;z-index:2";
+  host.appendChild(canvas);
+  sm.paintProfile = () => {
+    canvas.width = Math.floor(host.clientWidth*.17);
+    canvas.height = Math.max(0,host.clientHeight-28);
+    const p=sm.profile;
+    if (!p) return;
+    const g=canvas.getContext("2d");
+    p.bins.forEach((vol,i)=>{
+      const y=sm.candleSeries.priceToCoordinate(p.bottom+(i+1)*p.step);
+      const y2=sm.candleSeries.priceToCoordinate(p.bottom+i*p.step);
+      if (y==null || y2==null) return;
+      g.fillStyle=i===p.poc?"#e6a23ca8":"#38bdf855";
+      g.fillRect(0,y,canvas.width*vol/p.peak,Math.max(1,y2-y-1));
+    });
+  };
+  sm.chart.timeScale().subscribeVisibleLogicalRangeChange(sm.paintProfile);
+  new ResizeObserver(sm.paintProfile).observe(host);
+  host.addEventListener("pointermove",e=>{ if(e.buttons && sm.profile) sm.paintProfile(); });
+}
+
+function renderFlowPanel(ctx) {
+  const host=$("scm-flow-view");
+  clear(host);
+  host.hidden=!$("scm-flow").checked;
+  host.style.display=host.hidden?"none":"grid";
+  if (host.hidden) return;
+  host.style.display="grid";
+  host.style.gridTemplateColumns="repeat(3,1fr)";
+  host.style.gap="8px";
+  for (const [label,values] of [["Δ USD",ctx?.flow?.map(v=>v.delta)],["CVD USD",ctx?.flow?.map(v=>v.cvd)],["OI",ctx?.oi]]) {
+    const box=el("div","mono",label+" · "+(values?.length ? new Intl.NumberFormat("vi-VN",{notation:"compact"}).format(values.at(-1)) : "Chờ dữ liệu"));
+    host.append(box);
+    if (!values?.length) continue;
+    const canvas=el("canvas");
+    canvas.width=240; canvas.height=42;
+    canvas.style.cssText="display:block;width:100%;height:38px";
+    box.append(canvas);
+    const g=canvas.getContext("2d"), base=label==="OI"?Math.min(...values):0;
+    const max=Math.max(...values.map(v=>Math.abs(v-base)))||1;
+    values.forEach((v,i)=>{
+      const w=240/values.length;
+      g.fillStyle=v>=base?"#10b981":"#f43f5e";
+      g.fillRect(i*w,base?41:21,Math.max(1,w-1),-(v-base)/max*(base?39:20)||-1);
+    });
+  }
 }
 
 function clearDedicatedSignalLines() {
@@ -3563,7 +3879,7 @@ function drawDedicatedSignalLinesAndMarkers(sig, candles, levels) {
   const tp1 = Number(sig.tp1 || 0);
   const tp2 = Number(sig.tp2 || 0);
   const sl = Number(sig.stop_loss || 0);
-  const score = Math.round(Number(sig.confluence_score || 0));
+  const score = (sig.entry_review?.score ?? Math.round(Number(sig.confluence_score || 0)));
   const tp1Pct = Number(sig.tp1_close_pct || 70);
   const roe1 = Number(sig.expected_tp1_roe_pct || 0);
   const roe2 = Number(sig.expected_tp2_roe_pct || 0);
@@ -3577,7 +3893,7 @@ function drawDedicatedSignalLinesAndMarkers(sig, candles, levels) {
         lineWidth: 2,
         lineStyle: 0,
         axisLabelVisible: true,
-        title: `🎯 VÀO ${sideTxt} (${fmtPx(eLow || entryMid)}–${fmtPx(eHigh || entryMid)})`,
+        title: sig.analysis_only ? "ENTRY THAM CHIẾU" : `🎯 VÀO ${sideTxt} (${fmtPx(eLow || entryMid)}–${fmtPx(eHigh || entryMid)})`,
       })
     );
   }
@@ -3665,12 +3981,20 @@ function drawDedicatedSignalLinesAndMarkers(sig, candles, levels) {
         shape:up ? "arrowUp" : "arrowDown",text,color});
     };
     const entryAt = sig.filled_at || Date.parse(sig.created_at)/1000;
-    mark(entryAt,isLong,(sig.filled_at ? "KHỚP " : "TÍN HIỆU ") + sideTxt + " " + score + "đ",
+    mark(entryAt,isLong,(sig.filled_at ? "KHỚP " : "TÍN HIỆU ") + sideTxt + " " + sig.confluence_score + "đ",
       isLong ? "#34D399" : "#FB7185");
+    if (entryCancelled(sig)) {
+      mark(sig.entry_review.end, !isLong, "HỦY ENTRY · " + score + "đ", "#FBBF24");
+    }
+    if (sig.forward?.touch && !entryCancelled(sig)) {
+      mark(sig.forward.touch,isLong,sig.forward.beyond?"ĐẠT GIÁ VƯỢT VÙNG":"CHẠM ENTRY","#38bdf8");
+      if (sig.forward.end) mark(sig.forward.end-(sig.forward.source?0:1),!isLong,signalOutcome(sig).text,"#FBBF24");
+    }
     if (sig.exit_price && sig.resolved_at) {
       mark(sig.resolved_at,!isLong,"ĐÓNG " + fmtPx(sig.exit_price), "#FBBF24");
     }
-    sm.candleSeries.setMarkers(markers);
+    drawStructure(sm,markers);
+    sm.candleSeries.setMarkers(markers.sort((a,b)=>a.time-b.time));
   }
 }
 
@@ -3679,10 +4003,23 @@ function updateDedicatedModalLivePriceBadge(livePx) {
   const sig = state.signalModal.sig;
   if (!elPx || !sig || !(Number(livePx) > 0)) return;
   const px = Number(livePx);
-  if ((sig.analysis_only && Date.now() >= Date.parse(sig.created_at) + Number(sig.ttl_seconds || 120)*1000) || sig.resolved_at || ["CLOSED","UNFILLED","REJECTED","INVALIDATED","MISSED_ENTRY","DATA_GAP"].includes(sig.outcome_status)) {
-    elPx.textContent = "Giá hiện tại $" + fmtPx(px) + (sig.analysis_only ? " · Hết hạn entry" : " · Đã kết thúc");
+  if (sig.analysis_only && sig.forward?.status==="PENDING") {
+    const long = sig.side==="LONG";
+    const beyond = long ? px<sig.entry_low : px>sig.entry_high;
+    const reached = (long ? 1 : -1)*(px-sig.entry_price) <= 8*Number.EPSILON*Math.abs(sig.entry_price);
+    const text = entryCancelled(sig) || journalGroup(sig)==="history" ? signalOutcome(sig).text :
+      beyond ? "Giá biểu đồ vượt vùng · Đối chiếu MEXC" : reached ? "Giá biểu đồ đạt mốc · Đối chiếu MEXC" : signalOutcome(sig).text;
+    elPx.textContent = "Giá biểu đồ $" + fmtPx(px) + " · " + text;
     elPx.className = "scm-live-price mono";
     return;
+  }
+  if (sig.analysis_only || sig.resolved_at || ["CLOSED","UNFILLED","REJECTED","INVALIDATED","MISSED_ENTRY","DATA_GAP"].includes(sig.outcome_status)) {
+    const outcome = signalOutcome(sig);
+    if (!outcome?.until || Date.now() >= outcome.until) {
+      elPx.textContent = "Giá hiện tại $" + fmtPx(px) + " · " + (outcome?.text || "Đã kết thúc");
+      elPx.className = "scm-live-price mono";
+      return;
+    }
   }
   const eLow = Number(sig.entry_low || 0);
   const eHigh = Number(sig.entry_high || 0);
@@ -3734,7 +4071,7 @@ function applyLivePriceToDedicatedModal(livePx, sourceTag = "LIVE") {
         high: Math.max(Number(lastBar.close), px),
         low: Math.min(Number(lastBar.close), px),
         close: px,
-        volume: 0,
+        volume: null,
       };
       sm.candles.push(freshBar);
       if (sm.candles.length > 400) sm.candles.shift();
@@ -3748,7 +4085,7 @@ function applyLivePriceToDedicatedModal(livePx, sourceTag = "LIVE") {
         high: Math.max(Number(lastBar.high), px),
         low: Math.min(Number(lastBar.low), px),
         close: px,
-        volume: Number(lastBar.volume || 0),
+        volume: lastBar.volume ?? null,
       };
       sm.candles[sm.candles.length - 1] = updatedBar;
       try {
@@ -3759,6 +4096,7 @@ function applyLivePriceToDedicatedModal(livePx, sourceTag = "LIVE") {
 }
 
 function stopDedicatedModalLiveTick() {
+  clearInterval(state.signalModal.volumeTimer);
   clearInterval(state.signalModal.outcomeTimer);
   if (state.signalModal.tickTimer) {
     clearInterval(state.signalModal.tickTimer);
@@ -3786,11 +4124,14 @@ function startDedicatedModalLiveTick() {
   };
   refreshModalSignal();
   state.signalModal.outcomeTimer = setInterval(refreshModalSignal, 4000);
+  state.signalModal.volumeTimer = setInterval(() => {
+    if (!document.hidden && state.signalModal.open) loadDedicatedSignalChartCandles(null, true);
+  }, 20000);
   setTimeout(pullTick, 150);
   state.signalModal.tickTimer = setInterval(pullTick, 1500);
 }
 
-async function loadDedicatedSignalChartCandles(tfOverride = null) {
+async function loadDedicatedSignalChartCandles(tfOverride = null, background = false) {
   const sm = state.signalModal;
   const sig = sm.sig;
   if (!sig || !sm.open) return;
@@ -3802,11 +4143,11 @@ async function loadDedicatedSignalChartCandles(tfOverride = null) {
 
   const seq = ++sm.fetchSeq;
   const legend = $("scm-ind-legend");
-  if (legend) legend.textContent = `Đang tải nến MEXC ${sig.symbol} (${tf.toUpperCase()}) & vẽ đường Entry / TP / SL...`;
+  if (!background && legend) legend.textContent = `Đang tải nến MEXC ${sig.symbol} (${tf.toUpperCase()}) & vẽ đường Entry / TP / SL...`;
 
   try {
     const data = await apiFetch(
-      `/api/market/candles?exchange=mexc&symbol=${encodeURIComponent(sig.symbol)}&timeframe=${encodeURIComponent(tf)}&limit=260&prefer_live=true`
+      `/api/market/candles?exchange=mexc&symbol=${encodeURIComponent(sig.symbol)}&timeframe=${encodeURIComponent(tf)}&limit=260&prefer_live=true&structure=true`
     );
     if (seq !== sm.fetchSeq || !sm.open) return;
 
@@ -3816,6 +4157,7 @@ async function loadDedicatedSignalChartCandles(tfOverride = null) {
     sm.candles = candles;
     if (chart && sm.candleSeries) {
       sm.candleSeries.setData(candles);
+      sm.setVolume(candles, data.is_synthetic ? "Mô phỏng" : data.exchange);
       const ind = data.indicators || {};
       if (sm.indSeries) {
         sm.indSeries.vwap.setData(Array.isArray(ind.vwap) ? ind.vwap : []);
@@ -3824,22 +4166,24 @@ async function loadDedicatedSignalChartCandles(tfOverride = null) {
         sm.indSeries.bbUpper.setData(Array.isArray(ind.bb_upper) ? ind.bb_upper : []);
         sm.indSeries.bbLower.setData(Array.isArray(ind.bb_lower) ? ind.bb_lower : []);
       }
+      sm.structure = data.structure;
+      renderFlowPanel(sm.structure);
       sm.levels = data.levels || null;
       drawDedicatedSignalLinesAndMarkers(sm.sig, candles, sm.levels);
       try {
         chart.priceScale("right").applyOptions({ autoScale: true });
       } catch (_) { }
-      chart.timeScale().fitContent();
+      if (!background) chart.timeScale().fitContent();
     }
 
-    if (Number(data.last_price || 0) > 0) {
+    if (!background && Number(data.last_price || 0) > 0) {
       updateDedicatedModalLivePriceBadge(data.last_price);
     }
     if (legend) {
       const ind = data.indicators || {};
       const lv = data.levels || {};
       const lastVal = (arr) => (Array.isArray(arr) && arr.length ? arr[arr.length - 1].value : null);
-      const parts = [`MEXC ${sig.symbol} · ${tf.toUpperCase()}`];
+      const parts = [`${(data.exchange || "mexc").toUpperCase()} ${sig.symbol} · ${tf.toUpperCase()}`];
       const vwapV = lastVal(ind.vwap);
       const ema9V = lastVal(ind.ema9);
       const ema21V = lastVal(ind.ema21);
@@ -3852,7 +4196,7 @@ async function loadDedicatedSignalChartCandles(tfOverride = null) {
       legend.textContent = parts.join(" · ");
     }
   } catch (err) {
-    if (legend) legend.textContent = `Lỗi tải nến ${sig.symbol}: ${err.message}`;
+    if (seq === sm.fetchSeq && legend) legend.textContent = `Lỗi tải nến ${sig.symbol}: ${err.message}`;
   }
 }
 
@@ -3861,9 +4205,9 @@ function renderDedicatedSignalSidebar(sig) {
   if (!host || !sig) return;
   clear(host);
 
-  const score = Math.round(Number(sig.confluence_score || 0));
+  const score = (sig.entry_review?.score ?? Math.round(Number(sig.confluence_score || 0)));
   const isRejected = String(sig.grade || "").toUpperCase() === "REJECTED";
-  const isAPlus = !isRejected && (sig.is_a_plus || score >= 80);
+  const isAPlus = !isRejected && ((!sig.entry_review && sig.is_a_plus) || score >= 80);
   const setupInfo = explainSniperSetup(sig.setup_name);
   const eLow = Number(sig.entry_low || 0);
   const eHigh = Number(sig.entry_high || 0);
@@ -4003,7 +4347,7 @@ function renderDedicatedSignalSidebar(sig) {
       el(
         "div",
         `lr-meta mono ${sig.ai_verdict === "REJECT" ? "neg" : "q-accent"}`,
-        `🤖 AI Bull vs Bear (${sig.ai_verdict}): ${sig.ai_note_vi || ""}`
+        `🤖 AI phản biện (${sig.ai_verdict}): ${sig.ai_note_vi || ""}`
       )
     );
   }
@@ -4013,12 +4357,15 @@ function renderDedicatedSignalSidebar(sig) {
 }
 
 function renderModalOutcome(sig) {
+  if (sig.entry_review && $("scm-score-pill")) {
+    $("scm-score-pill").textContent = sig.confluence_score + " → " + sig.entry_review.score + "đ";
+    $("scm-score-pill").className = "lux-pill mono " + (sig.entry_review.invalid ? "pill-veto" : "pill-warn");
+  }
   const outPill = $("scm-outcome-pill");
   if (outPill) {
     const out = signalOutcome(sig);
     if (out) {
-      outPill.textContent = out.text;
-      outPill.className = `lux-pill mono ${out.cls}`;
+      entryPill(outPill,out);
       outPill.classList.remove("hidden");
     } else {
       outPill.classList.add("hidden");
@@ -4069,11 +4416,11 @@ async function openDedicatedSignalChart(sig, standalone = false) {
   }
   $("sniper-chart-modal")?.classList.remove("hidden");
 
-  const score = Math.round(Number(sig.confluence_score || 0));
-  const gradeUp = String(sig.grade || "").toUpperCase();
+  const score = (sig.entry_review?.score ?? Math.round(Number(sig.confluence_score || 0)));
+  const gradeUp = entryCancelled(sig) || sig.delivery === "PRE_SEND_REJECTED" ? "REJECTED" : sig.entry_review ? "" : String(sig.grade || "").toUpperCase();
   const isRejected = gradeUp === "REJECTED";
   const isSTier = !isRejected && (gradeUp === "S" || score >= 90);
-  const isAPlus = !isRejected && !isSTier && (sig.is_a_plus || score >= 80);
+  const isAPlus = !isRejected && !isSTier && ((!sig.entry_review && sig.is_a_plus) || score >= 80);
   const icon = isSTier ? "💎" : isAPlus ? "🏆" : isRejected ? "🛑" : "🔥";
   if ($("scm-title")) $("scm-title").textContent = `${icon} ${sig.symbol} · ${viSide(sig.side)}`;
   const scPill = $("scm-score-pill");
@@ -4764,7 +5111,12 @@ function sniperEntryStatus(sig) {
   if (sig.analysis_only) {
     const until = Date.parse(sig.created_at) + Number(sig.ttl_seconds || 120)*1000;
     const delivery = sig.telegram_sent ? "Đã gửi Telegram" : viSniperOutcome(sig.delivery || "NOT_SENT")?.text || viSniperCode(sig.delivery);
-    return signalOutcome(sig).text + " · Hạn entry " + fmtVnClock(new Date(until).toISOString()) + " VN · " + delivery;
+    const timing = sig.market_timing;
+    const detail = timing ? " · Entry động " + sig.ttl_seconds + " giây từ lúc đóng nến · Giữ tối đa " +
+      sig.time_exit_minutes + " phút từ khi khớp · Biên độ M1 (5 nến / 24 nến trước) " +
+      Number(timing.speed).toFixed(2) + "×" : "";
+    const out = signalOutcome(sig);
+    return (out.until ? "Hạn entry " : out.text + " · Hạn entry ") + fmtVnClock(new Date(until).toISOString()) + " VN · " + delivery + detail;
   }
   if (sig.outcome_status === "APPROVED") return "Đã duyệt · Chờ giá khớp mô phỏng";
   if (["8.8","9.0","10.0","10.1"].includes(sig.strategy_version) && !["NOT_SENT","SENT"].includes(sig.outcome_status)) {
@@ -5168,6 +5520,7 @@ async function loadCandlesIntoMainChart(exchange, symbol, timeframe, preferLive)
       state.tvEquitySeries.applyOptions({ visible: false });
       state.tvCandleSeries.applyOptions({ visible: true });
       state.tvCandleSeries.setData(data.candles);
+      state.setVolume(data.candles, data.is_synthetic ? "Mô phỏng" : data.exchange);
       const indData = data.indicators || (state.showIndicators ? computeLocalIndicatorsFromCandles(data.candles) : null);
       applyChartIndicators(indData, state.showIndicators);
       // Force right price scale autoScale on every symbol/TF switch so price range never sticks to previous coin
@@ -5326,6 +5679,7 @@ function renderEquityCurveOnMainChart(btResult) {
   const chart = ensureTvChart();
   if (!chart || !state.tvEquitySeries) return;
   applyChartIndicators(null, false);
+  state.setVolume(null);
   state.tvCandleSeries.applyOptions({ visible: false });
   state.tvEquitySeries.applyOptions({ visible: true });
   state.tvEquitySeries.setData(btResult.equity_curve.map((pt) => ({ time: pt.timestamp, value: pt.equity })));
@@ -5492,6 +5846,12 @@ function renderSniperSignalContext(scanItem, symbol, macroResp = state.macro) {
     else if (["NGANG","RANGE","FLAT"].includes(bias)) { label = "↔ Ngang"; cls = "is-flat"; }
     elTrend.textContent = label;
     elTrend.className = cls;
+    const history = $("sniper-session-"+id);
+    if (history) {
+      const trend = scanItem?.session_trends?.[id.toUpperCase()]?.["6"];
+      history.textContent = "6h "+({UP:"↗",DOWN:"↘",RANGE:"↔"}[trend?.direction] || "—");
+      history.title = "6 giờ · "+(trend ? labels[trend.direction]+" · "+trend.change+"%" : "Thiếu nến")+" · Binance · Chỉ tham khảo";
+    }
   });
 
   const macro = macroResp?.macro_feeds || {};
@@ -6134,6 +6494,11 @@ function renderDirectionalDeck() {
 function viSniperCode(code) {
   if (String(code).startsWith("Algorithm · ")) return "Algorithm · " + viSniperCode(code.slice(12));
   const labels = {
+    ADD_STALE:"Thiếu giao dịch mới để xét bồi", ADD_UNCLEAR:"Chưa đồng thuận lãi/lỗ sau phí",
+    ADD_LOSS_SCORE:"Bồi khi lỗ cần ít nhất 85 điểm", ADD_PRICE:"Entry mới chưa tốt hơn hoặc đã vượt SL gốc",
+    ADD_CANDLE:"Bồi khi lỗ cần nến xác nhận và volume đạt trung bình",
+    ADD_BUSY:"Đang chờ Entry hoặc đã có phiếu bồi", ADD_CLOSED:"Phiếu gốc đã thay đổi",
+    ADD_CONFIRMATION:"Chưa đủ xác nhận bồi", ADD_LIMIT:"Đã bồi một lần", ADD_NOT_PROFITABLE:"Chưa xác nhận lãi sau phí bằng giá mới",
     BTC_CONTEXT_UNAVAILABLE:"Chưa đủ dữ liệu BTC để xác nhận xu hướng",
     SIGNAL_EXPIRED:"Phiếu đã hết thời gian vào", SIGNAL_TOO_LATE:"Trễ hạn nến (bản cũ)", SCAN_TIMEOUT:"Lượt quét quá thời gian chờ", RISK_LOCK:"Tạm khóa rủi ro", BELOW_THRESHOLD:"Chưa đủ điểm", SUSPENDED:"Tạm dừng", RECOVERY:"Đang phục hồi",
     SYMBOL_BUSY:"Đã có lệnh cùng cặp", PORTFOLIO_LIMIT:"Hết ngân sách rủi ro", CLUSTER_LIMIT:"Đạt giới hạn nhóm cùng hướng",
@@ -6177,6 +6542,41 @@ function renderSniperPhase(ctx) {
 
 function renderSniperAnalysis(analysis) {
   if (!analysis) return;
+  const summary=$("sniper-forward");
+  clear(summary);
+  if (!analysis.forward?.length) summary.textContent="Đang chờ phiếu mới.";
+  else {
+    const table=el("table");
+    table.style.cssText="width:100%;text-align:right;white-space:nowrap";
+    const row=values=>{
+      const tr=el("tr");
+      for (const v of values) tr.append(el("td","",String(v)));
+      tr.firstChild.style.textAlign="left";
+      table.append(tr);
+    };
+    row(["Nhóm","Tổng","Vùng tick","Chạm","Lỡ","Thiếu/không rõ","Mẫu","TP","SL","Hết giờ","TP/mẫu","EV","EV gần đây"]);
+    for (const r of analysis.forward) row([r.name,r.total,r.zone,r.touch,r.missed,r.missing,r.n,r.tp,r.sl,r.time,r.n?(100*r.tp/r.n).toFixed(1)+"%":"—",r.ev==null?"—":r.ev+"%",r.recent_ev==null?"—":r.recent_ev+"% ("+r.recent_n+")"]);
+    summary.append(table);
+  }
+  const post=$("sniper-post-stop");
+  clear(post);
+  if (!analysis.post_sl?.length) post.textContent="Chưa có cửa sổ đủ thời gian sau SL.";
+  else {
+    const table=el("table");
+    table.style.cssText="width:100%;text-align:right;white-space:nowrap";
+    const add=values=>{
+      const tr=el("tr");
+      for (const v of values) tr.append(el("td","",String(v)));
+      tr.firstChild.style.textAlign="left";
+      table.append(tr);
+    };
+    add(["Chiến lược","Phút","Mẫu","Về Entry","Hòa sau phí","Chạm TP","Vượt SL tối đa","Thiếu"]);
+    for(const r of analysis.post_sl){
+      const pct=k=>r.n?(100*k/r.n).toFixed(1)+"%":"—";
+      add([r.name,r.minutes,r.n,pct(r.entry),pct(r.flat),pct(r.tp),r.max_excess==null?"—":r.max_excess+"%",r.missing]);
+    }
+    post.append(table);
+  }
   const rejects = analysis.rejected || [];
   $("v9-reject-count").textContent = "Nhật ký loại phiếu · " + rejects.length + " gần nhất";
   const log = $("v9-rejected");
@@ -6213,6 +6613,25 @@ function renderSniperAnalysis(analysis) {
       " · Thử lại entry " + (perf.counts.retry_MISSED_ENTRY || 0) +
       " · Tải lại sổ lệnh " + ((perf.counts.scan_depth_retry || 0) + (perf.counts.retry_STALE_QUOTE || 0));
   }
+  const aiQueue = analysis.ai_queue;
+  if (aiQueue?.cooling || aiQueue?.waiting) $("sniper-latency").textContent +=
+    ` · AI chờ ${aiQueue.waiting} · Tạm nghỉ ${aiQueue.cooling} khóa` + (aiQueue.retry_seconds ? " · " + aiQueue.retry_seconds + "s" : "");
+  if (perf?.trade_streams) {
+    const ws=perf.trade_streams;
+    $("sniper-latency").textContent += " · Luồng MEXC " + ws.connected.length + " cặp";
+    if (ws.reconnecting.length) $("sniper-latency").textContent += " · Đang kết nối lại " + ws.reconnecting.join(", ");
+  }
+  if (perf?.counts?.tick_fetch_error) $("sniper-latency").textContent += " · REST dự phòng lỗi " + perf.counts.tick_fetch_error;
+  for (const [name,start,end] of [["Dữ liệu","started_ms","inputs_ms"],["Phân tích","inputs_ms","detected_ms"]]) {
+    const values = (perf?.recent || []).map(x=>x[end]-x[start]).filter(v=>Number.isFinite(v)&&v>=0).sort((a,b)=>a-b);
+    if (values.length) $("sniper-latency").textContent += " · P95 " + name + " " + values[Math.ceil(.95*values.length)-1] + "ms";
+  }
+  if (perf?.counts?.entry_review) $("sniper-latency").textContent += " · Đã rà Entry " + perf.counts.entry_review + " lượt";
+  if (perf?.counts?.review_data_gap) $("sniper-latency").textContent += " · Thiếu nến rà Entry " + perf.counts.review_data_gap + " lượt";
+  if (perf?.counts?.DEPTH_TIMEOUT) $("sniper-latency").textContent += " · Sổ lệnh quá giờ " + perf.counts.DEPTH_TIMEOUT;
+  if (perf?.paused?.length) $("sniper-latency").textContent += " · Tạm nghỉ " + perf.paused.map(
+    p => p.symbol + " (" + (p.reason === "BadSymbol" ? "sàn không hỗ trợ" : "thiếu nến") + ", thử lại sau " + p.seconds + "s)"
+  ).join(", ");
   $("sniper-btc-warning").textContent = analysis.btc_warning
     ? analysis.btc_warning + " · Tạm dừng phát tín hiệu đến khi có đủ nến BTC." : "";
   $("sniper-news-warning").textContent = analysis.news_fresh === false
@@ -6235,7 +6654,17 @@ function renderSniperAutonomousStatus(sn = state.sniper) {
 function renderSniperDeck() {
   const sn = state.sniper;
   const enabled = Boolean(sn && sn.enabled);
-  const signals = (sn && Array.isArray(sn.signals)) ? sn.signals : [];
+  const allSignals = Array.isArray(sn?.signals) ? sn.signals : [];
+  const groups = {waiting:[], tracking:[], history:[]};
+  const now = Date.now();
+  for (const sig of allSignals) groups[journalGroup(sig,now)].push(sig);
+  for (const btn of document.querySelectorAll("[data-journal]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.journal === state.journalTab));
+    btn.querySelector("b").textContent = groups[btn.dataset.journal].length;
+  }
+  const signals = groups[state.journalTab];
+  const waiting = state.journalTab === "waiting";
+  const emptyText = {waiting:"Chưa có phiếu còn hạn Entry.",tracking:"Chưa có phiếu đã chạm Entry đang chờ kết quả.",history:"Chưa có phiếu trong lịch sử."}[state.journalTab];
   const symbols = (sn && Array.isArray(sn.symbols)) ? sn.symbols : [];
 
   renderSniperAnalysis(sn?.analysis);
@@ -6245,10 +6674,8 @@ function renderSniperDeck() {
     statusPill.className = `lux-pill mono ${enabled ? "pill-pass" : "pill-warn"}`;
   }
   if ($("sniper-list-sub")) {
-    const aPlusCnt = signals.filter((s) => Number(s.confluence_score || 0) >= 80 && s.grade !== "REJECTED").length;
-    $("sniper-list-sub").textContent = signals.length
-      ? `${signals.length} kèo đủ điểm đã lưu (${aPlusCnt} A+) · Không tự xóa`
-      : "0 kèo đủ điểm — tự lưu ngay khi phát hiện";
+    $("sniper-list-sub").textContent = allSignals.length + " phiếu · " +
+      (groups.waiting.length + groups.tracking.length) + " đang hoạt động";
   }
   if ($("sniper-quota-pill")) {
     const sent1h = Number(sn ? sn.alerts_sent_last_hour : 0);
@@ -6311,18 +6738,13 @@ function renderSniperDeck() {
     : ((sn && Array.isArray(sn.recent_scan_log)) ? sn.recent_scan_log : []);
 
   const selected = getSelectedSniperSignal();
-  if (signals.length) {
-    const savedHdr = el("div", "lr-meta mono", `── SỔ KÈO đủ điểm ĐÃ LƯU (${signals.length} LỆNH · BẤM XEM · NHÁY ĐÚP MỞ BIỂU ĐỒ RIÊNG) ──`);
-    savedHdr.style.padding = "5px 12px";
-    savedHdr.style.opacity = "0.88";
-    listHost.appendChild(savedHdr);
-  }
+  if (!signals.length) listHost.appendChild(el("div","empty-msg",emptyText));
   signals.forEach((sig) => {
-    const score = Math.round(Number(sig.confluence_score || 0));
-    const gradeUp = String(sig.grade || "").toUpperCase();
+    const score = (sig.entry_review?.score ?? Math.round(Number(sig.confluence_score || 0)));
+    const gradeUp = entryCancelled(sig) || sig.delivery === "PRE_SEND_REJECTED" ? "REJECTED" : sig.entry_review ? "" : String(sig.grade || "").toUpperCase();
     const isRejected = gradeUp === "REJECTED";
     const isSTier = !isRejected && (gradeUp === "S" || score >= 90);
-    const isAPlus = !isRejected && !isSTier && (sig.is_a_plus || score >= 80);
+    const isAPlus = !isRejected && !isSTier && ((!sig.entry_review && sig.is_a_plus) || score >= 80);
     const isLong = String(sig.side || "").toLowerCase() === "long";
     const setupInfo = explainSniperSetup(sig.setup_name);
     const outcome = signalOutcome(sig);
@@ -6339,10 +6761,12 @@ function renderSniperDeck() {
         `${isSTier ? "S-TIER" : isAPlus ? "A+" : isRejected ? "BỊ CHẶN" : "đủ điểm"} · ${score}đ · ${String(sig.timeframe || "5m").toUpperCase()}`
       )
     );
+    if (sig.parent_id) symLine.appendChild(el("span","lux-pill "+(sig.add_mode==="LOSS"?"pill-warn":"pill-pass"),addLabel(sig)));
+    if (sig.opposite?.length) symLine.appendChild(el("span","lux-pill pill-warn","ĐỐI HƯỚNG"));
     if (outcome) {
-      symLine.appendChild(el("span", `lux-pill ${outcome.cls}`, outcome.text));
+      symLine.appendChild(entryPill(el("span"), outcome));
     }
-    if (!isRejected && sig.telegram_sent) {
+    if (sig.telegram_sent) {
       symLine.appendChild(el("span", "lux-pill pill-pass", "✈ Tele"));
     }
     left.appendChild(symLine);
@@ -6391,8 +6815,8 @@ function renderSniperDeck() {
     .sort((a, b) => Number(b.best_score || 0) - Number(a.best_score || 0))
     .slice(0, 3);
 
-  if (approaching.length) {
-    const hdr = el("div", "lr-meta mono", `── ĐANG THEO DÕI (${approaching.length} CẶP) ──`);
+  if (waiting && approaching.length) {
+    const hdr = el("div", "lr-meta mono", `── ĐANG QUÉT · CHƯA PHÁT PHIẾU (${approaching.length} CẶP) ──`);
     hdr.style.padding = "6px 12px";
     hdr.style.opacity = "0.82";
     listHost.appendChild(hdr);
@@ -6463,24 +6887,13 @@ function renderSniperDeck() {
     clearInspectorPriceLines();
     renderSniperDeck();
   });
-  listHost.appendChild(activeCard);
-
-  if (!signals.length && !approaching.length) {
-    const quietFoot = el(
-      "div",
-      "lr-meta mono",
-      "Chưa có phiếu qua các bước kiểm tra giá, phí và rủi ro."
-    );
-    quietFoot.style.padding = "8px 12px";
-    quietFoot.style.opacity = "0.78";
-    listHost.appendChild(quietFoot);
-  }
+  if (waiting) listHost.appendChild(activeCard);
 
   // Render Explainable AI Decision Panel (Full Entry / TP / SL + Detailed WHY for >=70pt signals!)
   const detailHost = $("sniper-detail-body");
   clear(detailHost);
   const sel = getSelectedSniperSignal();
-  const selScan = !sel
+  const selScan = !sel && (waiting || state.selectedSniperId === "__scan__")
     ? (scanLog.find((x) => x.symbol === state.selectedScanSymbol)
       || scanLog.find((x) => x.decision_action === "QUAN SÁT")
       || scanLog[0]
@@ -6492,14 +6905,14 @@ function renderSniperDeck() {
     $("sn-detail-sub").textContent = "Bấm vào kèo đủ điểm bên trái để xem Biểu đồ + Vị trí Vào/TP/SL + Lý do chi tiết";
     $("sn-detail-lev").textContent = "đủ điểm / A+";
     detailHost.appendChild(
-      el("div", "empty-msg", "Đang chờ lượt quét đầu tiên để giải trình chi tiết các cặp coin đang theo dõi...")
+      el("div", "empty-msg", emptyText)
     );
   } else if (sel) {
-    const score = Math.round(Number(sel.confluence_score || 0));
-    const gradeUp = String(sel.grade || "").toUpperCase();
+    const score = (sel.entry_review?.score ?? Math.round(Number(sel.confluence_score || 0)));
+    const gradeUp = entryCancelled(sel) || sel.delivery === "PRE_SEND_REJECTED" ? "REJECTED" : sel.entry_review ? "" : String(sel.grade || "").toUpperCase();
     const isRejected = gradeUp === "REJECTED";
     const isSTier = !isRejected && (gradeUp === "S" || score >= 90);
-    const isAPlus = !isRejected && !isSTier && (sel.is_a_plus || score >= 80);
+    const isAPlus = !isRejected && !isSTier && ((!sel.entry_review && sel.is_a_plus) || score >= 80);
     const setupInfo = explainSniperSetup(sel.setup_name);
     const outcome = signalOutcome(sel);
     const createdClock = sel.created_at ? `${fmtVnClock(sel.created_at)} VN` : "";
@@ -6509,7 +6922,8 @@ function renderSniperDeck() {
     $("sn-detail-sub").textContent =
       `${setupInfo.name} (${String(sel.timeframe || "5m").toUpperCase()}) · ${score}/100đ` +
       `${sel.regime_label ? ` · ${sel.regime_label}` : ""}` +
-      `${createdClock ? ` · Lúc ${createdClock}` : ""}${outcome ? ` · ${outcome.text}` : ""}`;
+      `${createdClock ? ` · Lúc ${createdClock}` : ""}${outcome && !outcome.until ? ` · ${outcome.text}` : ""}`;
+    if (outcome?.until) $("sn-detail-sub").append(entryPill(el("span"),outcome));
     $("sn-detail-lev").textContent = `${sel.suggested_leverage}× ${sel.margin_mode || "Isolated"}`;
 
     // Crisp 1-click Chart Detail button (instant in-page overlay, 0% popup blocker issue on Windows/Mac) + Popout button
@@ -6656,7 +7070,7 @@ function renderSniperDeck() {
         el(
           "div",
           `lr-meta mono ${sel.ai_verdict === "REJECT" ? "neg" : "q-accent"}`,
-          `🤖 AI Bull vs Bear (${sel.ai_verdict}): ${sel.ai_note_vi || ""}`
+          `🤖 AI phản biện (${sel.ai_verdict}): ${sel.ai_note_vi || ""}`
         )
       );
     }
@@ -6669,7 +7083,7 @@ function renderSniperDeck() {
     $("sn-detail-title").textContent = `${selScan.symbol} · ${act}`;
     $("sn-detail-sub").textContent = score > 0
       ? `${selScan.best_setup || "—"} (${selScan.best_tf || "—"}) · ${selScan.preliminary ? "Điểm sơ bộ " : ""}${score.toFixed(1)}/100`
-      : `Giá $${fmtPx(selScan.price)} · Soi 19 setup`;
+      : `Giá $${fmtPx(selScan.price)} · Soi các chiến lược`;
     $("sn-detail-lev").textContent = act.includes("CHỜ") ? "CHỜ ENTRY" : act.includes("ĐỦ CHUẨN A") ? "ENTRY ĐẠT" : act === "QUAN SÁT" ? "RÌNH VÀO" : "ĐỨNG NGOÀI";
 
     // If Sổ Kèo already has >=70pt signals while user is inspecting a live scan pair, keep 1-click access to the latest signal chart!
@@ -6763,7 +7177,7 @@ function updateKineticOverlay() {
     big.textContent = sel ? `${sel.suggested_leverage}× ${sel.margin_mode || "Isolated"}` : (enabled ? "SNIPER ON" : "SNIPER OFF");
     cap.textContent = sel
       ? `${sel.symbol} · ${viSide(sel.side)} · ${sel.timeframe}`
-      : `${curSym} · ${(state.inspector.currentTf || "5m").toUpperCase()} · 19 setup`;
+      : `${curSym} · ${(state.inspector.currentTf || "5m").toUpperCase()} · các chiến lược`;
     pill.textContent = enabled ? "ĐANG CANH" : "CHỜ BẬT";
     pill.className = `lux-pill mono ${enabled ? "pill-pass" : "pill-warn"}`;
     [
@@ -7140,7 +7554,7 @@ function applyLiveTickToChart(prices, sourceTag = "LIVE") {
       high: Math.max(Number(bar.close), livePx),
       low: Math.min(Number(bar.close), livePx),
       close: livePx,
-      volume: 0,
+      volume: null,
     };
     arr.push(bar);
     if (arr.length > 400) arr.shift();
@@ -7940,6 +8354,18 @@ function bindEvents() {
       refreshingAnalysis = false;
     }
   }, 5000);
+  for (const button of document.querySelectorAll("[data-journal]")) {
+    button.addEventListener("click", () => {
+      state.journalTab = button.dataset.journal;
+      state.selectedSniperId = null;
+      state.selectedScanSymbol = null;
+      clearInspectorPriceLines();
+      renderSniperDeck();
+      $("sniper-signal-list").scrollTop = 0;
+      $("sniper-detail-body").scrollTop = 0;
+      updateKineticOverlay();
+    });
+  }
   $("btn-sniper-toggle").addEventListener("click", async () => {
     const next = !(state.sniper && state.sniper.enabled);
     try {

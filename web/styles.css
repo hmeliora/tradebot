@@ -2407,3 +2407,19 @@ body.standalone-report-mode .report-modal {
 .v9-log article { border-top:1px solid var(--accent-border); padding:7px 0; color:var(--text-muted); }
 .v9-warning { color:var(--warn); }
 .sniper-score-value { paint-order:stroke; stroke:var(--surface); stroke-width:3px; stroke-linejoin:round; }
+
+.journal-tabs {
+  display: flex; flex: none; padding: 6px 8px; gap: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.journal-tabs button {
+  flex: 1 1 auto; padding: 7px 3px; border: 1px solid transparent; border-radius: 7px;
+  background: transparent; color: var(--text-secondary); line-height: 1.4;
+  font-family: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.journal-tabs button:hover { background: var(--accent-soft); }
+.journal-tabs button[aria-pressed="true"] {
+  color: var(--accent); background: var(--accent-soft); border-color: var(--accent-border);
+}
+.journal-tabs b { display: inline-block; min-width: 18px; padding: 1px 4px; border-radius: 10px;
+  font-size: 11px; background: rgba(128,140,160,.16); font-variant-numeric: tabular-nums; }

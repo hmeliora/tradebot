@@ -50,21 +50,45 @@ def ticket(plan, at):
              f"📍 Giá MEXC lúc quét  {px('current_price')}",
              f"⛔ {'Không mua trên' if long else 'Không bán dưới'}  {px('chase')}", "",
              f"🎯 TP1  {px('tp1')} — Chốt 100%"]
+    if plan.get("parent_id"):
+        label = {"LOSS":"Bồi khi lỗ","PROFIT":"Bồi khi lãi"}.get(plan.get("add_mode"),"Phiếu bồi")
+        lines.insert(1,f"➕ {label} · Entry gốc {plan['parent_entry']:.8g} · Theo dõi riêng")
+    if plan.get("opposite"):
+        lines.insert(1,"↕ Có phiếu đối hướng · Hai kịch bản độc lập")
+    if plan.get("entry_estimate"):
+        lines.insert(6,"Giá tham chiếu "+("Ask ≤ " if long else "Bid ≥ ")+px("entry_estimate"))
     members = (plan.get("fusion") or {}).get("members", [])
     if len(members) > 1:
         lines[3:3] = [f"🔥 Đồng thuận {len({m['school'] for m in members})} trường phái"] + [
             f"✅ M{m['timeframe'][:-1]} · {_SETUP_LABELS.get(m['setup'],m['setup'])}" for m in members]
+    stop_ctx = plan.get("stop_context") or {}
+    if stop_ctx.get("level") is not None:
+        flags = (" · Cụm thanh khoản" if stop_ctx["cluster"] else "")+(" · Đã quét" if stop_ctx["sweep"] else "")
+        lines.append(f"Đỉnh/đáy MEXC {stop_ctx['level']:.8g} · Đệm SL {stop_ctx['clearance']:.2f} ATR"+flags)
+        if stop_ctx["tight"]:
+            lines.append("⚠ SL chưa vượt cấu trúc đủ 0,25 ATR")
     if plan["show_tp2"]:
         lines.append(f"🎯 TP2  {px('tp2')} — Chỉ tham khảo, có thể đạt nếu đà tiếp diễn")
     lines += [f"🛑 SL  {px('stop')}", sep, "📊 XU HƯỚNG ĐA KHUNG", ""]
     for tf in ("H1","M15","M5","M3","M1"):
         lines.append(f"{tf}  {DIRECTIONS.get(align.get(tf),'⚪ Chưa rõ')}")
+    trends = plan.get("session_trends")
+    if trends:
+        arrows = {"UP":"↑","DOWN":"↓","RANGE":"↔"}
+        lines.append("Bối cảnh 6h · "+" · ".join(
+            tf+" "+arrows.get(trends[tf].get("6",{}).get("direction"),"—") for tf in ("M1","M3","M5")))
     btc = {"calm":"🟢 BTC  Chưa ghi nhận sốc giá", "dump_shock":"🔴 BTC  Giảm đột ngột",
            "pump_shock":"🔴 BTC  Tăng đột ngột"}.get(info["btc"],"⚪ BTC  Chưa rõ")
     lines += ["", "🧭 Pha thị trường  "+PHASES.get(info["phase"],"Chưa xác định"), btc,
               "🟢 Tin tức  Chưa có cảnh báo" if plan["news"]=="CLEAR" else (
                   "🟡 Tin tức  Dữ liệu gián đoạn hoặc quá 15 phút" if plan.get("news_fresh") is False else "🟡 Tin tức  Có cảnh báo"),
               sep, "🧠 LÝ DO PHÁT TÍN HIỆU", ""]
+    corr = plan.get("correlation") or {}
+    if corr.get("peers") or corr.get("btc"):
+        lines.append("📐 Tương quan M1 · 60 phút · Phiếu cách nhau ≤ 5 phút")
+        lines.extend(item["label"] for item in corr["peers"][:3])
+        if corr.get("btc"):
+            lines.append(corr["btc"]["label"])
     check = plan.get("target_check")
     if check:
         lines.append(f"📊 Đủ biên độ tới TP1 trong {check['hits']}/{check['windows']} khoảng trước đó")
@@ -76,5 +100,11 @@ def ticket(plan, at):
     lines += ["✅ Đủ độ sâu cho khối lượng tham chiếu", f"✅ Spread MEXC {info['spread']:.2f} bps",
               f"✅ TP1 ròng {plan['net_rr']:.2f}R · Phí {'giả định' if plan['fee_source']=='MEXC_TAKER_ESTIMATE' else 'theo cặp'} {plan['fee']:.3%}/chiều",
               sep, f"🕐 Phát lúc  {clock(at)} VN", f"⏳ Hết hạn Entry  {clock(plan['expires'])} VN",
-              f"⏱ Giữ tối đa  {plan['duration']//60} phút kể từ khi khớp"]
+              f"⏱ Giữ tối đa  {plan['duration']//60} phút từ khi đạt Entry"]
+    check = plan.get("candle_check")
+    if check:
+        lines.append(f"🕯 {check['label']} · Trừ thêm {check['extra']}đ")
+    timing = plan.get("market_timing")
+    if timing:
+        lines.append(f"📐 Thời hạn động · Biên độ M1 gần đây gấp {timing['speed']:.2f}× mức trước đó")
     return "\n".join(lines)

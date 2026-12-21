@@ -70,6 +70,8 @@ class SniperSignal(_SniperCosts):
     tp1: float
     tp2: float
 
+    candle_check: Optional[dict] = None
+    market_timing: Optional[Dict[str, float]] = None
     ttl_seconds: int = Field(default=120, ge=30, le=600)
     time_exit_minutes: int = Field(default=12, ge=3, le=60)
     suggested_leverage: float = Field(default=10.0, ge=1.0, le=50.0)

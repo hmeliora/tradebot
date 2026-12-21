@@ -453,6 +453,8 @@ class RealtimeMarketStream:
         self._liq_events: Deque[LiquidationEvent] = deque()
         self._tickers: Dict[str, RealtimeTickerPoint] = {}
         self._dirty_tickers: Dict[str, RealtimeTickerPoint] = {}
+        self.minute_delta = {}
+        self.delta_start = {}
         self._trades_by_symbol: Dict[str, Deque[Tuple[float, float]]] = {}
         self._whales_global: Deque[WhaleSweepEvent] = deque(maxlen=150)
         self._whales_by_symbol: Dict[str, Deque[WhaleSweepEvent]] = {}
@@ -603,6 +605,13 @@ class RealtimeMarketStream:
         if dq is None:
             dq = deque()
             self._trades_by_symbol[sym] = dq
+        minute = int(ts_sec//60)*60
+        first = self.delta_start.setdefault(sym,minute)
+        buckets = self.minute_delta.setdefault(sym,{})
+        if minute > first:
+            buckets[minute] = buckets.get(minute,0.) + signed_usd
+        if len(buckets)>600:
+            buckets.pop(min(buckets))
         dq.append((ts_sec, signed_usd))
         self._total_agg_trades += 1
         cutoff = ts_sec - 185.0
@@ -1075,6 +1084,8 @@ class RealtimeMarketStream:
                 self._connected_liq = self._connected_cvd = self._connected_ticker = False
                 self._cvd_subscribed_symbols.clear()
                 self._trades_by_symbol.clear()
+                self.minute_delta.clear()
+                self.delta_start.clear()
             if self._running:
                 await asyncio.sleep(backoff)
             backoff = min(backoff*2,30)

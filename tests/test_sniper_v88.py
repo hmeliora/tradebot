@@ -44,7 +44,7 @@ def ledger(tmp_path):
 
 @pytest.mark.parametrize("field,value,result",[
     ("fee",None,"MISSING_WEB_FEE"),("obi",None,"INSUFFICIENT_DATA"),
-    ("news","HARD_BLOCK","HARD_BLOCK"),("cvd",{},"INSUFFICIENT_DATA"),
+    ("news","HARD_BLOCK","ACTIVE"),("cvd",{},"INSUFFICIENT_DATA"),
     ("budget",22,"RISK_LIMIT")])
 def test_gate(field,value,result):
     snap = snapshot()

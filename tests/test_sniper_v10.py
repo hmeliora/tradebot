@@ -92,7 +92,7 @@ def test_weekly_combinations_purge_gaps_duplicates_and_future(tmp_path):
                  event_time=start,approved_at=start+1,first_executable_at=start+2,simulated_filled_at=start+3,
                  resolved_at=start+10,realized_r=r)
         p.update(extra)
-        db.execute("INSERT INTO paper_trades VALUES('Research',?,'SOL','CLOSED',?)",(str(i),json.dumps(p)))
+        db.execute("INSERT INTO paper_trades VALUES('Algorithm',?,'SOL','CLOSED',?)",(str(i),json.dumps(p)))
     monday = 4*86400
     for i in range(29):
         add(i, i*300)

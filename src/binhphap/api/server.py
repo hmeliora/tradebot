@@ -460,27 +460,28 @@ class TradingPlatform:
         for cand in (ex, "binance", "bybit", "mexc"):
             if cand and cand not in try_order and cand in adapters:
                 try_order.append(cand)
+        from binhphap.exchanges.shared_read import shared_read
+        feed = getattr(getattr(self,"sniper_v8",None),"feed",None)
         for cand_ex in try_order:
+            remaining = timeout-(time.monotonic()-now_mono)
+            if remaining <= 0:
+                break
             adapter = adapters.get(cand_ex)
             if adapter is None:
                 continue
             try:
-                fetched = await asyncio.wait_for(
-                    adapter.fetch_orderbook(sym, MarketType.FUTURES, depth=depth),
-                    timeout=timeout,
-                )
-                if fetched is not None and fetched.bids and fetched.asks:
+                fetched = feed.latest(cand_ex,sym,None) if feed else None
+                if fetched is None:
+                    fetched = await shared_read(self,("l2",cand_ex,sym,depth),
+                        lambda adapter=adapter: adapter.fetch_orderbook(sym, MarketType.FUTURES, depth=depth),
+                        min(remaining,1.5))
+                if (fetched is not None and fetched.bids and fetched.asks
+                        and 0 <= time.time()-fetched.timestamp.timestamp() <= ttl_seconds):
                     book = fetched
                     l2_fresh = True
                     break
             except Exception:
                 continue
-
-        if book is None:
-            for snap in self.latest_snapshots.get(sym, []):
-                if snap.market_type.value == "futures" and snap.orderbook and snap.orderbook.bids and snap.orderbook.asks:
-                    book = snap.orderbook
-                    break
 
         if book is not None and book.bids and book.asks:
             clustered = cluster_l2_liquidity_zones(book, max_dist_pct=0.0065)
@@ -2482,7 +2483,12 @@ def create_app(
                         media_type="application/json",
                     )
 
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except RuntimeError as exc:
+            if str(exc) == "No response returned." and await request.is_disconnected():
+                return Response(status_code=499)
+            raise
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -3684,6 +3690,7 @@ def create_app(
         symbol: str = Query(default="SOL/USDT"),
         timeframe: str = Query(default="15m"),
         limit: int = Query(default=220, ge=60, le=500),
+        structure: bool = Query(default=False),
         prefer_live: bool = Query(default=True),
     ) -> Dict[str, object]:
         assert_synthetic_allowed(prefer_live)
@@ -3787,7 +3794,15 @@ def create_app(
             latest_ind["adx14"] = round(float(regime.adx_value), 1)
             latest_ind["oi_delta_5m_pct"] = platform._oi_delta_cache.get(symbol.upper())
 
+        context = None
+        if structure and not is_synth:
+            from binhphap.sniper.structure import chart_context
+            seconds = int(valid_tf[:-1])*(3600 if valid_tf.endswith("h") else 60)
+            context = chart_context(candles,seconds,time.time(),
+                platform.realtime_stream.minute_delta.get(symbol.upper(),{}),
+                platform._oi_history.get(symbol.upper(),[]))
         return {
+            "structure": context,
             "exchange": actual_exchange,
             "symbol": symbol,
             "timeframe": valid_tf,
@@ -3812,6 +3827,8 @@ def create_app(
         symbol: str = Query(default="SOL/USDT"),
     ) -> Dict[str, object]:
         """Sub-second real live price tick directly from selected exchange (or live WS), 0% mock."""
+        from binhphap.exchanges.shared_read import shared_read
+        deadline = time.monotonic()+3
         sym = symbol.upper().strip()
         ex_id = exchange.lower().strip()
         price: Optional[float] = None
@@ -3820,9 +3837,9 @@ def create_app(
         adapter = platform.hub._adapters.get(ex_id)
         if adapter is not None:
             try:
-                t = await asyncio.wait_for(
-                    adapter.fetch_ticker(sym, MarketType.FUTURES),
-                    timeout=2.0,
+                t = await shared_read(platform,("price",ex_id,sym),
+                    lambda: adapter.fetch_ticker(sym, MarketType.FUTURES),
+                    timeout=min(1.5,deadline-time.monotonic()),
                 )
                 if t is not None and t.last_price > 0.0:
                     price = float(t.last_price)
@@ -3838,15 +3855,17 @@ def create_app(
 
         if price is None:
             for fb_ex in ("binance", "bybit", "mexc"):
+                if time.monotonic() >= deadline:
+                    break
                 if fb_ex == ex_id:
                     continue
                 fb_adapter = platform.hub._adapters.get(fb_ex)
                 if fb_adapter is None:
                     continue
                 try:
-                    t_fb = await asyncio.wait_for(
-                        fb_adapter.fetch_ticker(sym, MarketType.FUTURES),
-                        timeout=2.0,
+                    t_fb = await shared_read(platform,("price",fb_ex,sym),
+                        lambda fb_adapter=fb_adapter: fb_adapter.fetch_ticker(sym, MarketType.FUTURES),
+                        timeout=min(1.5,deadline-time.monotonic()),
                     )
                     if t_fb is not None and t_fb.last_price > 0.0:
                         price = float(t_fb.last_price)

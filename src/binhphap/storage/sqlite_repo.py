@@ -727,26 +727,22 @@ class SQLiteRepository(StorageRepository):
             row = conn.execute(
                 """
                 SELECT
-                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='WHALE_SWEEP' AND side='BUY' THEN notional_usd ELSE 0 END),0) AS whale_buy_15m_usd,
-                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='WHALE_SWEEP' AND side='SELL' THEN notional_usd ELSE 0 END),0) AS whale_sell_15m_usd,
-                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='WHALE_SWEEP' AND side='BUY' THEN notional_usd ELSE 0 END),0) AS whale_buy_60m_usd,
-                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='WHALE_SWEEP' AND side='SELL' THEN notional_usd ELSE 0 END),0) AS whale_sell_60m_usd,
-                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='LIQUIDATION' AND side='LONG' THEN notional_usd ELSE 0 END),0) AS long_liq_15m_usd,
-                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='LIQUIDATION' AND side='SHORT' THEN notional_usd ELSE 0 END),0) AS short_liq_15m_usd,
-                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='LIQUIDATION' AND side='LONG' THEN notional_usd ELSE 0 END),0) AS long_liq_60m_usd,
-                  COALESCE(SUM(CASE WHEN captured_at >= ? AND event_type='LIQUIDATION' AND side='SHORT' THEN notional_usd ELSE 0 END),0) AS short_liq_60m_usd,
-                  SUM(CASE WHEN captured_at >= ? AND event_type='WHALE_SWEEP' THEN 1 ELSE 0 END) AS whale_count_15m,
+                  COALESCE(SUM(CASE WHEN captured_at >= :cutoff_15 AND event_type='WHALE_SWEEP' AND side='BUY' THEN notional_usd ELSE 0 END),0) AS whale_buy_15m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= :cutoff_15 AND event_type='WHALE_SWEEP' AND side='SELL' THEN notional_usd ELSE 0 END),0) AS whale_sell_15m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= :cutoff_60 AND event_type='WHALE_SWEEP' AND side='BUY' THEN notional_usd ELSE 0 END),0) AS whale_buy_60m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= :cutoff_60 AND event_type='WHALE_SWEEP' AND side='SELL' THEN notional_usd ELSE 0 END),0) AS whale_sell_60m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= :cutoff_15 AND event_type='LIQUIDATION' AND side='LONG' THEN notional_usd ELSE 0 END),0) AS long_liq_15m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= :cutoff_15 AND event_type='LIQUIDATION' AND side='SHORT' THEN notional_usd ELSE 0 END),0) AS short_liq_15m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= :cutoff_60 AND event_type='LIQUIDATION' AND side='LONG' THEN notional_usd ELSE 0 END),0) AS long_liq_60m_usd,
+                  COALESCE(SUM(CASE WHEN captured_at >= :cutoff_60 AND event_type='LIQUIDATION' AND side='SHORT' THEN notional_usd ELSE 0 END),0) AS short_liq_60m_usd,
+                  SUM(CASE WHEN captured_at >= :cutoff_15 AND event_type='WHALE_SWEEP' THEN 1 ELSE 0 END) AS whale_count_15m,
                   SUM(CASE WHEN event_type='WHALE_SWEEP' THEN 1 ELSE 0 END) AS whale_count_60m,
-                  SUM(CASE WHEN captured_at >= ? THEN 1 ELSE 0 END) AS event_count_15m,
+                  SUM(CASE WHEN captured_at >= :cutoff_15 THEN 1 ELSE 0 END) AS event_count_15m,
                   COUNT(*) AS event_count_60m
                 FROM orderflow_event_archive_v1
-                WHERE symbol = ? AND captured_at >= ?
+                WHERE symbol = :symbol AND captured_at >= :cutoff_60
                 """,
-                (
-                    cutoff_15, cutoff_15, cutoff_60, cutoff_60,
-                    cutoff_15, cutoff_15, cutoff_60, cutoff_60,
-                    cutoff_15, cutoff_60, cutoff_15, normalized, cutoff_60,
-                ),
+                {"symbol": normalized, "cutoff_15": cutoff_15, "cutoff_60": cutoff_60},
             ).fetchone()
             result = {key: float(row[key] or 0.0) for key in row.keys()} if row is not None else {}
         result["whale_net_15m_usd"] = result.get("whale_buy_15m_usd", 0.0) - result.get("whale_sell_15m_usd", 0.0)

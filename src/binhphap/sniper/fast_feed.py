@@ -2,7 +2,7 @@
 import asyncio
 import logging
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 
 from binhphap.core.domain import OrderBookSnapshot
@@ -38,6 +38,12 @@ class FastFeed:
     def __init__(self, runtime):
         self.runtime = runtime
         self.books = {}
+        self.depth_waiters = {}
+        self.deals = {}
+        self.deal_keys = {}
+        self.deal_started = {}
+        self.deal_connected = {}
+        self.deal_last = {}
         self.symbols = ()
         self.slow = {}
         self.gates = defaultdict(lambda: asyncio.Semaphore(4))
@@ -46,17 +52,45 @@ class FastFeed:
 
     def latest(self, venue, sym, previous):
         item = self.books.get((venue, sym))
-        if item and 0 <= utc()-item.timestamp.timestamp() <= 1 and (
+        if item and item.timestamp_verified and 0 <= utc()-item.timestamp.timestamp() <= 1 and (
                 not previous or not previous.timestamp_verified or item.timestamp>previous.timestamp):
             return item
         return previous
 
     async def depth(self, venue, sym):
         item = self.books.get((venue, sym))
-        if item and 0 <= utc()-item.timestamp.timestamp() <= 1:
+        if item and item.timestamp_verified and 0 <= utc()-item.timestamp.timestamp() <= 1:
             self.hits[venue+"_ws"] += 1
             return item
+        from binhphap.exchanges.shared_read import shared_read
+        return await shared_read(self,(venue,sym),lambda: self._depth(venue,sym),3)
+
+    async def _depth(self,venue,sym):
+        # A fresh stream update can arrive while the adapter is rate-limited.
+        # The shared read owns both branches, including cancellation cleanup.
+        key = venue,sym
+        stream = self.depth_waiters[key] = asyncio.get_running_loop().create_future()
+        rest = asyncio.create_task(self._rest_depth(venue,sym))
+        try:
+            await asyncio.wait({stream,rest},return_when=asyncio.FIRST_COMPLETED)
+            if stream.done():
+                live = self.latest(venue,sym,None)
+                if live is not None:
+                    self.hits[venue+"_ws_recovered"] += 1
+                    return live
+            return await rest
+        finally:
+            self.depth_waiters.pop(key,None)
+            stream.cancel()
+            rest.cancel()
+            await asyncio.gather(rest,return_exceptions=True)
+
+    async def _rest_depth(self,venue,sym):
         async with self.gates[venue]:
+            item = self.latest(venue, sym, None)
+            if item:
+                self.hits[venue+"_ws"] += 1
+                return item
             self.hits[venue+"_rest"] += 1
             adapter = self.runtime.app.hub._adapters[venue]
             return await adapter.fetch_orderbook(sym, MarketType.FUTURES, depth=100)
@@ -99,10 +133,91 @@ class FastFeed:
                 if old and (raw.get("timestamp") or 0) < old.timestamp.timestamp()*1000+100:
                     continue
                 self.books[key] = snapshot(venue,sym,raw,client.market(pair))
+                waiter = self.depth_waiters.get(key)
+                if waiter and not waiter.done() and self.latest(venue,sym,None):
+                    waiter.set_result(None)
             except Exception as exc:
                 self.books.pop((venue,sym),None)
                 log.debug("Depth %s %s: %s",venue,sym,type(exc).__name__)
                 await asyncio.sleep(3)
+
+    async def watch_deals(self,client,sym):
+        pair=sym+":USDT"
+        delay=.5
+        while True:
+            try:
+                # CCXT Pro subscribes to MEXC's public sub.deal channel and
+                # automatically restores its websocket connection.
+                self.deal_started[sym]=utc()
+                self.deal_connected[sym]=False
+                self.deals[sym]=deque(maxlen=20000)
+                self.deal_keys[sym]=set()
+                while True:
+                    rows=await client.watch_trades(pair,limit=1000)
+                    self.deal_connected[sym]=True
+                    for item in rows:
+                        stamp=item.get("timestamp")
+                        price=item.get("price")
+                        if stamp is None or price is None:
+                            continue
+                        stamp=int(stamp)
+                        price=float(price)
+                        if stamp<self.deal_started[sym]*1000-1000 or not math.isfinite(price) or price<=0:
+                            continue
+                        key=str(item.get("id") or (stamp,price,item.get("side"),item.get("amount")))
+                        if key in self.deal_keys[sym]:
+                            continue
+                        self.deal_keys[sym].add(key)
+                        self.deals[sym].append(dict(t=stamp,p=price,id=key))
+                        self.deal_last[sym]=utc()
+                        if len(self.deal_keys[sym])>22000:
+                            self.deal_keys[sym]={x["id"] for x in self.deals[sym]}
+                    delay=.5
+            except asyncio.CancelledError:
+                self.deal_connected[sym]=False
+                raise
+            except Exception as exc:
+                self.deal_connected[sym]=False
+                # A reconnect starts a new coverage interval. Never present
+                # data after the gap as a continuous tape.
+                self.deal_started[sym]=utc()
+                self.deals[sym]=deque(maxlen=20000)
+                self.deal_keys[sym]=set()
+                log.warning("MEXC deal stream %s reconnecting: %s",sym,type(exc).__name__)
+                await asyncio.sleep(delay)
+                delay=min(delay*2,8)
+
+    def deal_snapshot(self,sym,cursor):
+        if not self.deal_connected.get(sym) or sym not in self.deal_started:
+            return None
+        if self.deal_started[sym]*1000 > cursor:
+            return None
+        return list(self.deals.get(sym,()))
+
+    def active_trade_symbols(self):
+        if not self.runtime or not getattr(self.runtime.app,"sniper_enabled",False):
+            return set()
+        return {row[0] for row in self.runtime.store.db.execute("""SELECT DISTINCT json_extract(c.payload,'$.symbol')
+            FROM sniper_forward f JOIN sniper_cards c ON c.id=f.id
+            WHERE json_extract(f.result,'$.status') IN ('PENDING','TRACKING')
+            AND json_extract(f.result,'$.source')='MEXC_TICKS'""")}
+
+    async def sync_deals(self,client,jobs):
+        wanted=self.active_trade_symbols()
+        for sym in set(jobs)-wanted:
+            job=jobs.pop(sym)
+            job.cancel()
+            await asyncio.gather(job,return_exceptions=True)
+            self.deal_connected[sym]=False
+            self.deals.pop(sym,None)
+            self.deal_keys.pop(sym,None)
+            self.deal_last.pop(sym,None)
+            try:
+                await asyncio.wait_for(client.un_watch_trades(sym+":USDT"),2)
+            except Exception:
+                pass
+        for sym in sorted(wanted-set(jobs)):
+            jobs[sym]=asyncio.create_task(self.watch_deals(client,sym))
 
     async def sync_books(self, client, venue, jobs):
         wanted = set(self.symbols)
@@ -124,17 +239,22 @@ class FastFeed:
         while True:
             client = getattr(pro,venue)({"enableRateLimit":True,"options":{"defaultType":"swap"}})
             jobs = {}
+            deal_jobs = {}
             try:
                 await client.load_markets()
                 while True:
                     await self.sync_books(client,venue,jobs)
-                    await asyncio.sleep(1)
+                    if venue=="mexc":
+                        await self.sync_deals(client,deal_jobs)
+                    await asyncio.sleep(.5)
             except Exception as exc:
                 log.warning("Depth %s fallback: %s",venue,type(exc).__name__)
             finally:
-                for job in jobs.values():
+                for job in list(jobs.values())+list(deal_jobs.values()):
                     job.cancel()
-                await asyncio.gather(*jobs.values(), return_exceptions=True)
+                await asyncio.gather(*jobs.values(),*deal_jobs.values(), return_exceptions=True)
+                for sym in deal_jobs:
+                    self.deal_connected[sym]=False
                 await client.close()
             await asyncio.sleep(5)
 
@@ -143,7 +263,7 @@ class FastFeed:
         try:
             while True:
                 app = self.runtime.app
-                self.symbols = tuple(sorted(set(app.hot_money.get_active_universe(self.runtime.env.sniper_symbol_list)[:40]))) if (
+                self.symbols = tuple(sorted({sym for sym in app.hot_money.get_active_universe(self.runtime.env.sniper_symbol_list)[:40] if self.runtime.available(sym)})) if (
                     app.sniper_enabled) else ()
                 if not self.symbols or any(t.done() for t in streams):
                     for task in streams:

@@ -34,7 +34,8 @@ def route(sig, ctx, news, reasons=None):
             reasons.append(reason)
         return "SHADOW"
 
-    if news not in ("CLEAR","WARN") or ctx.get("volatility") not in ("LOW","HIGH","NORMAL") or ctx.get("liquidity")!="GOOD":
+    # News stays visible to the signal grader, but never vetoes a Sniper entry.
+    if ctx.get("volatility") not in ("LOW","HIGH","NORMAL") or ctx.get("liquidity")!="GOOD":
         return "HARD_BLOCK"
     if any(ctx.get("alignment",{}).get(tf) not in ("UP","DOWN","RANGE") for tf in ("H1","M15","M5","M3","M1")):
         return "HARD_BLOCK"

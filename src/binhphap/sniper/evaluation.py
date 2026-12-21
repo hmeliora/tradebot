@@ -79,7 +79,7 @@ def _reproduce(snapshot):
                 market["walls"] != args["orderbook_walls"] or ctx["closed_at"] != expected["created_epoch"]):
             return {"status":"NO_MATCH"}
         plans, checks = fusion.candidates(raw,market,args["candles_m1"],ctx["closed_at"],snapshot["eligible_frames"])
-        raw, evidence, blocked = fusion.select(raw,plans,selection["excluded"],selection["overlap"])
+        raw, evidence, blocked = fusion.select(raw,plans,selection["excluded"],selection["overlap"],selection.get("independent_frames",False))
     if snapshot.get("version") in ("9.0","10.0","10.1"):
         raw.extend(phase_candidates(args["symbol"], args["candles_m1"], ctx))
     for sig in raw:
